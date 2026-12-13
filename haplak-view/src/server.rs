@@ -1,0 +1,1189 @@
+//! Serving live views with axum: the first HTTP render of each route, the
+//! WebSocket at `/live/websocket`, and the JavaScript client under
+//! `/haplak-view/`.
+//!
+//! Each WebSocket runs as one task, holding one process (a mounted view and
+//! its last render) per joined channel.  Messages are handled in order: a
+//! join mounts the view, an event runs `handle_event`, and each is answered
+//! with what changed.  Mailbox letters run `handle_info`, and their changes
+//! are pushed as `diff` messages.
+
+use crate::asset::Assets;
+use crate::core::error::{Panic, Report, status_message, wants_page};
+use crate::error::{ErrorReporter, JournalReporter};
+use crate::panic::catching;
+use axum::body::HttpBody;
+use axum::extract::{MatchedPath, Request};
+use axum::middleware::{self, Next};
+use crate::core::flash::Flash;
+use crate::core::html::escape;
+use crate::core::params::Params;
+use crate::core::protocol::{ChanMsg, SERIALIZER_VSN};
+use crate::core::rendered::{self, Rendered};
+use crate::core::rate::Rate;
+use crate::rate::{Limits, RateLimit};
+use crate::core::route::{Pattern, path_and_query};
+use crate::core::token::{DEFAULT_MAX_AGE_SECS, Signer};
+use crate::core::upload::{decode_binary, EntryMeta, EntryState};
+use crate::core::i18n::{I18n, Lang};
+use crate::upload::{UploadChanged, UploadRef, UploadWriter, io_problem};
+use haplak_message::Message;
+use crate::live_view::{AnyView, Factory, Letter, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
+use crate::session_cookie::SessionCookie;
+use axum::Router;
+use axum::extract::ConnectInfo;
+use axum::extract::connect_info::Connected;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::{mpsc, watch};
+
+/// The LiveView JavaScript client served (and the `liveview_version` sent
+/// on join, which the client compares with its own).
+pub const LIVEVIEW_VERSION: &str = "1.2.0-rc.0";
+/// The Phoenix JavaScript client served beside it.
+pub const PHOENIX_VERSION: &str = "1.8.17";
+
+const PHOENIX_JS: &str = include_str!("../static/phoenix.min.js");
+const LIVEVIEW_JS: &str = include_str!("../static/phoenix_live_view.min.js");
+/// Starts the client: connects to `/live` with the page's CSRF token.
+///
+/// It sends the browser's time zone (`_tz`) when it connects, and keeps it
+/// in a cookie so that the first render of later pages has it too.
+const APP_JS: &str = r#"(function () {
+  var meta = document.querySelector("meta[name='csrf-token']");
+  var tz = "";
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+  if (tz) { document.cookie = "haplak_tz=" + encodeURIComponent(tz) + "; Path=/; Max-Age=31536000; SameSite=Lax"; }
+  var liveSocket = new LiveView.LiveSocket("/live", Phoenix.Socket, {
+    params: { _csrf_token: meta ? meta.getAttribute("content") : null, _tz: tz },
+  });
+  liveSocket.connect();
+  window.liveSocket = liveSocket;
+})();
+"#;
+
+/// haplak-view's scripts, at fingerprinted names under `/haplak-view/`.
+static SCRIPTS: LazyLock<Assets> = LazyLock::new(|| {
+    Assets::new("/haplak-view", &[("phoenix.min.js", PHOENIX_JS.as_bytes()), ("phoenix_live_view.min.js", LIVEVIEW_JS.as_bytes()), ("app.js", APP_JS.as_bytes())])
+});
+
+/// The tags loading them, in every dead render's head.
+static SCRIPT_TAGS: LazyLock<String> = LazyLock::new(|| {
+    ["phoenix.min.js", "phoenix_live_view.min.js", "app.js"].map(|n| format!("<script defer src=\"{}\"></script>", SCRIPTS.href(n).expect("one of ours"))).join("\n")
+});
+
+/// The cookie the client sets to carry flash across a full redirect.
+const FLASH_COOKIE: &str = "__phoenix_flash__";
+
+/// What a layout puts around a page.
+pub struct Page<'a> {
+    /// From [`LiveContext::set_title`], unescaped.
+    pub title: Option<&'a str>,
+    /// The viewer's locale and zone: put [`Lang::tag`] and [`Lang::dir`]
+    /// on `<html>`.
+    pub lang: &'a Lang,
+    /// The CSRF `<meta>` and the `<script>` tags: put them in `<head>`.
+    pub head: &'a str,
+    /// The live view's container, or an error message.
+    pub body: &'a str,
+}
+
+/// A plain HTML page around the view.
+pub fn default_layout(page: &Page) -> String {
+    format!(
+        "<!doctype html>\n<html lang=\"{}\" dir=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n{}\n</head>\n<body>\n{}\n</body>\n</html>\n",
+        escape(page.lang.tag()),
+        page.lang.dir(),
+        escape(page.title.unwrap_or("")),
+        page.head,
+        page.body
+    )
+}
+
+type Hook<S> = Arc<dyn Fn(&Session, &S) -> Result<(), Refusal> + Send + Sync>;
+type AppLayout<S> = Arc<dyn Fn(&LiveContext<S>, Rendered) -> Rendered + Send + Sync>;
+
+/// A group of routes a browser can navigate between over one socket, with
+/// a check (`on_mount`) run before any of them mounts, over HTTP and over
+/// the socket.  Navigating to a route in another session loads the page
+/// afresh, so it passes through that session's checks over HTTP.
+pub struct LiveSession<S> {
+    name: String,
+    on_mount: Option<Hook<S>>,
+    layout: Option<AppLayout<S>>,
+    routes: Vec<Route<S>>,
+    /// Every event in its views, per user (else network).
+    rates: Option<Arc<[Rate]>>,
+}
+
+struct Route<S> {
+    pattern: Pattern,
+    factory: Arc<dyn Factory<S>>,
+}
+
+impl<S: Send + Sync + 'static> LiveSession<S> {
+    pub fn new(name: &str) -> Self {
+        LiveSession { name: name.to_string(), on_mount: None, layout: None, routes: Vec::new(), rates: None }
+    }
+
+    /// Limits every event in this session's views to `rates` (all must
+    /// allow it), per logged-in user (else per network; see
+    /// [`crate::core::rate`]).  Over one, an event is dropped and the view
+    /// shows an error flash saying how long to wait.  A view limits a
+    /// costly action further with [`LiveContext::rate_limited`].  Typing
+    /// into a form sends an event per change, so allow for that:
+    /// `&[Rate::per_second(10)]`, say.
+    pub fn rate_limit(mut self, rates: &[Rate]) -> Self {
+        self.rates = Some(rates.into());
+        self
+    }
+
+    pub fn on_mount(mut self, hook: impl Fn(&Session, &S) -> Result<(), Refusal> + Send + Sync + 'static) -> Self {
+        self.on_mount = Some(Arc::new(hook));
+        self
+    }
+
+    /// The app layout (Phoenix's `layouts/app`): wrapped around every
+    /// view's render in this session, inside the live container, so it is
+    /// diffed and updated like the view.  It gets the view's context (for
+    /// the session, the flash and the app's state) and the view's render.
+    pub fn layout(mut self, layout: impl Fn(&LiveContext<S>, Rendered) -> Rendered + Send + Sync + 'static) -> Self {
+        self.layout = Some(Arc::new(layout));
+        self
+    }
+
+    /// Serves view `V` at `path` (`/accounts/{number}`).
+    pub fn live<V: LiveView<S>>(mut self, path: &str) -> Self {
+        self.routes.push(Route { pattern: Pattern::new(path), factory: Arc::new(ViewFactory::<V>(std::marker::PhantomData)) });
+        self
+    }
+}
+
+type RootLayout = Box<dyn Fn(&Page) -> String + Send + Sync>;
+type SessionFrom<S> = Arc<dyn Fn(&HeaderMap, &S) -> Session + Send + Sync>;
+type ErrorPage = Box<dyn Fn(u16, &Lang) -> Rendered + Send + Sync>;
+type Who = Arc<dyn Fn(&Session) -> Option<String> + Send + Sync>;
+
+/// The live views of an app, and how to serve them.
+pub struct Live<S> {
+    state: Arc<S>,
+    signer: Signer,
+    sessions: Vec<LiveSession<S>>,
+    root_layout: RootLayout,
+    session_from: SessionFrom<S>,
+    i18n: Arc<I18n>,
+    max_age_secs: i64,
+    check_origin: bool,
+    /// WebSockets open now.
+    connections: Arc<AtomicUsize>,
+    reporter: Arc<dyn ErrorReporter>,
+    error_page: Option<ErrorPage>,
+    who: Who,
+    /// Every rate limit's counts on this node.
+    limits: Arc<Limits>,
+}
+
+impl<S: Send + Sync + 'static> Live<S> {
+    /// `secret` signs the page tokens; every node serving the same app must
+    /// share it.
+    pub fn new(state: Arc<S>, secret: &[u8]) -> Self {
+        Live {
+            state,
+            signer: Signer::new(secret),
+            sessions: Vec::new(),
+            root_layout: Box::new(default_layout),
+            session_from: Arc::new(|_, _| Session::new()),
+            i18n: Arc::new(I18n::builtin()),
+            max_age_secs: DEFAULT_MAX_AGE_SECS,
+            check_origin: true,
+            connections: Arc::default(),
+            reporter: Arc::new(JournalReporter::default()),
+            error_page: None,
+            limits: Arc::default(),
+            who: Arc::new(|_| None),
+        }
+    }
+
+    pub fn live_session(mut self, session: LiveSession<S>) -> Self {
+        self.sessions.push(session);
+        self
+    }
+
+    /// The root layout (Phoenix's `layouts/root`): the HTML page around
+    /// the live container, rendered once over HTTP and never updated.
+    pub fn root_layout(mut self, layout: impl Fn(&Page) -> String + Send + Sync + 'static) -> Self {
+        self.root_layout = Box::new(layout);
+        self
+    }
+
+    /// What views see as [`LiveContext::session`], from the request's
+    /// headers (its cookies, say): the HTTP request's for the first render,
+    /// the WebSocket upgrade's when connected.
+    pub fn session_from(mut self, f: impl Fn(&HeaderMap, &S) -> Session + Send + Sync + 'static) -> Self {
+        self.session_from = Arc::new(f);
+        self
+    }
+
+    /// The catalogues and locales pages are rendered in (haplak-view's own,
+    /// in British English, by default).  Each viewer's [`Lang`] is chosen
+    /// by [`request_lang`].
+    pub fn i18n(mut self, i18n: Arc<I18n>) -> Self {
+        self.i18n = i18n;
+        self
+    }
+
+    /// Takes the session from a signed [`SessionCookie`].
+    pub fn session_cookie(self, cookie: SessionCookie) -> Self {
+        self.session_from(move |headers, _| cookie.read(headers))
+    }
+
+    /// How long a page's tokens are accepted for (two weeks by default).
+    pub fn token_max_age(mut self, secs: i64) -> Self {
+        self.max_age_secs = secs;
+        self
+    }
+
+    /// Whether to refuse WebSockets whose `Origin` is not the `Host` they
+    /// connect to (on by default, against cross-site WebSocket hijacking).
+    pub fn check_origin(mut self, on: bool) -> Self {
+        self.check_origin = on;
+        self
+    }
+
+    /// Where panics are reported ([`JournalReporter`] by default).
+    pub fn reporter(mut self, reporter: impl ErrorReporter + 'static) -> Self {
+        self.reporter = Arc::new(reporter);
+        self
+    }
+
+    /// The body of the error page for a status, inside the root layout,
+    /// instead of haplak-view's (a title and a sentence from its catalogue).
+    pub fn error_page(mut self, page: impl Fn(u16, &Lang) -> Rendered + Send + Sync + 'static) -> Self {
+        self.error_page = Some(Box::new(page));
+        self
+    }
+
+    /// Who a session belongs to, for error reports (nobody, by default).
+    /// A limit for plain HTTP routes, `name`d apart from every other: add
+    /// it with `Router::route_layer`.  It counts per logged-in user (by the
+    /// session and [`who`](Self::who)), else per network, and answers
+    /// `429` with `Retry-After` over any of `rates`.
+    pub fn rate_limit(&self, name: &str, rates: &[Rate]) -> RateLimit {
+        let (state, from, who) = (self.state.clone(), self.session_from.clone(), self.who.clone());
+        RateLimit { name: name.into(), rates: rates.into(), limits: self.limits.clone(), user: Arc::new(move |h: &HeaderMap| who(&from(h, &state))) }
+    }
+
+    pub fn who(mut self, who: impl Fn(&Session) -> Option<String> + Send + Sync + 'static) -> Self {
+        self.who = Arc::new(who);
+        self
+    }
+
+    /// The routes: every live view's path, `/live/websocket`, and the
+    /// scripts under `/haplak-view/`, with error pages.  [`Live::router_with`]
+    /// gives the app's own routes error pages too.
+    pub fn router(self) -> Router {
+        self.router_with(Router::new())
+    }
+
+    /// These routes and `more` (the app's own), and for all of them:
+    ///
+    /// - a panic is reported, and answered `500`;
+    /// - unknown paths are `404`;
+    /// - a 4xx or 5xx without a body gets an error page, in the root layout
+    ///   and the visitor's language.
+    pub fn router_with(self, more: Router) -> Router {
+        let inner = Arc::new(self);
+        let errors = inner.clone();
+        let mut r = Router::new();
+        for (si, s) in inner.sessions.iter().enumerate() {
+            for (ri, route) in s.routes.iter().enumerate() {
+                let inner = inner.clone();
+                r = r.route(
+                    route.pattern.as_str(),
+                    get(move |ext: Extensions, uri: Uri, headers: HeaderMap| async move { inner.dead_render(si, ri, uri, headers, client_addr(&ext)).await }),
+                );
+            }
+        }
+        let ws = inner.clone();
+        r.route(
+            "/live/websocket",
+            get(move |ext: Extensions, up: WebSocketUpgrade, uri: Uri, headers: HeaderMap| async move { ws.upgrade(up, uri, headers, client_addr(&ext)) }),
+        )
+        .merge(SCRIPTS.router())
+        .merge(more)
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let errors = errors.clone();
+            async move { errors.errors(req, next).await }
+        }))
+    }
+}
+
+/// A file arriving over the socket, on its `lvu:<entry ref>` channel.
+struct InFlight {
+    /// The view's topic, and its generation (a rejoin is another view).
+    view: String,
+    upload: UploadRef,
+    entry_ref: String,
+    /// `None` once finishing (or gone).
+    writer: Option<Box<dyn UploadWriter>>,
+    received: u64,
+    size: u64,
+    max: u64,
+    joined: bool,
+    mailbox: Option<Mailbox>,
+}
+
+impl InFlight {
+    /// Discards what arrived (off the socket's task).
+    fn abort(&mut self) {
+        if let Some(w) = self.writer.take() {
+            tokio::task::spawn_blocking(move || w.abort());
+        }
+    }
+
+    /// All of it is here: the writer finishes in the background, and the
+    /// view is told when it has stored it (or failed).
+    fn finish(&mut self) {
+        let Some(w) = self.writer.take() else { return };
+        let (upload, entry_ref, mailbox) = (self.upload.clone(), self.entry_ref.clone(), self.mailbox.clone());
+        if let Some(e) = upload.lock().upload.entry_mut(&entry_ref) {
+            e.state = EntryState::Storing;
+            e.progress = 100;
+        }
+        tokio::spawn(async move {
+            let done = tokio::task::spawn_blocking(move || w.finish()).await.unwrap_or_else(|_| Err(io_problem("the writer failed")));
+            {
+                let mut g = upload.lock();
+                let present = g.upload.entry_mut(&entry_ref).is_some();
+                match done {
+                    Ok(result) if present => {
+                        g.upload.entry_mut(&entry_ref).expect("present").state = EntryState::Stored;
+                        g.results.insert(entry_ref.clone(), result);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        if let Some(e) = g.upload.entry_mut(&entry_ref) {
+                            e.state = EntryState::Failed(why);
+                        }
+                    }
+                }
+            }
+            upload.notify();
+            if let Some(m) = mailbox {
+                let _ = m.send(UploadChanged);
+            }
+        });
+    }
+
+    fn fail(&mut self, why: Message) {
+        self.abort();
+        if let Some(e) = self.upload.lock().upload.entry_mut(&self.entry_ref) {
+            e.state = EntryState::Failed(why);
+        }
+        self.upload.notify();
+    }
+}
+
+/// Uploads arriving on one socket, by `lvu:` topic.
+type InFlights = HashMap<String, InFlight>;
+
+/// Discards the uploads of a view that has gone.
+fn drop_view_uploads(inflight: &mut InFlights, view: &str) {
+    inflight.retain(|_, f| {
+        if f.view == view {
+            f.abort();
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// Whether `token` is a CSRF token this app made with `secret` (as live
+/// pages and [`LiveContext::csrf_token`] give), not too old: for plain
+/// HTTP routes that take a form posted from a live page.
+pub fn csrf_valid(secret: &[u8], token: &str) -> bool {
+    Signer::new(secret).verify("csrf", token, now(), DEFAULT_MAX_AGE_SECS).is_ok()
+}
+
+/// A request's `Host` header.
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    headers.get(header::HOST).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// The session key holding a chosen locale (`fr`).
+pub const LOCALE_KEY: &str = "locale";
+/// The session key holding a chosen time zone (`Europe/Paris`).
+pub const ZONE_KEY: &str = "tz";
+/// The cookie `app.js` keeps the browser's time zone in.
+const ZONE_COOKIE: &str = "haplak_tz";
+
+/// The viewer's locale and time zone, for a request: the session's
+/// `locale` if it is one of `i18n`'s, else the best for `Accept-Language`,
+/// else the default; the session's `tz`, else `browser_zone` (sent when
+/// the live socket connects), else the browser's zone as `app.js` keeps
+/// it in a cookie, else UTC.  Plain HTTP routes use it too.
+pub fn request_lang(i18n: &I18n, session: &Session, headers: &HeaderMap, browser_zone: Option<&str>) -> Lang {
+    let accept = headers.get(header::ACCEPT_LANGUAGE).and_then(|v| v.to_str().ok());
+    let locale = i18n.negotiate(session.get(LOCALE_KEY).map(String::as_str), accept);
+    let cookie_zone = cookie(headers, ZONE_COOKIE).map(|z| Params::from_urlencoded(&format!("z={z}")).value("z").to_string());
+    let zone = [session.get(ZONE_KEY).cloned(), browser_zone.map(str::to_string), cookie_zone]
+        .into_iter()
+        .flatten()
+        .find_map(|z| jiff::tz::TimeZone::get(&z).ok())
+        .unwrap_or(jiff::tz::TimeZone::UTC);
+    i18n.lang(locale, zone)
+}
+
+/// What a WebSocket was opened with: the session from its cookie, the
+/// client's address, and the viewer's locale and zone.
+struct Conn {
+    session: Session,
+    client: Option<SocketAddr>,
+    lang: Lang,
+    host: Option<String>,
+}
+
+/// The client's address, for connect info: serve the router with
+/// `router.into_make_service_with_connect_info::<ClientAddr>()`, on a
+/// [`ClientListener`] (a `TcpListener`, or a TLS listener in front of one).
+/// Live views then see it as [`LiveContext::client_addr`], and plain
+/// handlers by [`client_addr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientAddr(pub SocketAddr);
+
+/// A listener whose connections' addresses are the clients' (so it can
+/// give [`ClientAddr`]).  Implement it for a listener wrapping a
+/// `TcpListener`, such as a TLS one.
+pub trait ClientListener: axum::serve::Listener<Addr = SocketAddr> {}
+
+impl ClientListener for tokio::net::TcpListener {}
+
+impl<L: ClientListener> Connected<axum::serve::IncomingStream<'_, L>> for ClientAddr {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, L>) -> Self {
+        ClientAddr(*stream.remote_addr())
+    }
+}
+
+/// The client's address, from a request's extensions: [`ClientAddr`]'s, or
+/// axum's own `ConnectInfo<SocketAddr>`; `None` if the server was started
+/// without connect info.
+pub fn client_addr(ext: &Extensions) -> Option<SocketAddr> {
+    ext.get::<ConnectInfo<ClientAddr>>().map(|c| c.0.0).or_else(|| ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0))
+}
+
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub(crate) fn random_id() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 8];
+    // Only an element id: uniqueness matters, not secrecy.
+    if SystemRandom::new().fill(&mut b).is_err() {
+        b = (now() as u64).to_le_bytes();
+    }
+    format!("phx-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    crate::core::cookie::find(headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()), name)
+}
+
+fn location(path: &str, query: &str) -> String {
+    if query.is_empty() { path.to_string() } else { format!("{path}?{query}") }
+}
+
+/// Counts an open WebSocket for as long as it lives.
+struct Open(Arc<AtomicUsize>);
+
+impl Open {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Open(count.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A joined channel: the mounted view and what the client has of it.
+struct Process<S: Send + Sync + 'static> {
+    join_ref: Option<String>,
+    generation: u64,
+    session: usize,
+    route: usize,
+    view: Box<dyn AnyView<S>>,
+    layout: Option<AppLayout<S>>,
+    ctx: LiveContext<S>,
+    rendered: Rendered,
+    sent_title: Option<String>,
+    /// Dropped with the process, which tells its mailboxes it has gone.
+    _alive: watch::Sender<()>,
+}
+
+impl<S: Send + Sync + 'static> Process<S> {
+    /// Renders again: what changed, with the title if that changed too.
+    fn diff(&mut self) -> Option<Value> {
+        let new = render(self.view.as_ref(), self.layout.as_ref(), &self.ctx);
+        let mut d = rendered::diff(&self.rendered, &new);
+        self.rendered = new;
+        if self.ctx.title != self.sent_title {
+            self.sent_title = self.ctx.title.clone();
+            d.get_or_insert_with(|| json!({}))["t"] = json!(self.sent_title.clone().unwrap_or_default());
+        }
+        d
+    }
+}
+
+/// The view's render, in its session's app layout.
+fn render<S: Send + Sync + 'static>(view: &dyn AnyView<S>, layout: Option<&AppLayout<S>>, ctx: &LiveContext<S>) -> Rendered {
+    let inner = view.render(ctx);
+    match layout {
+        Some(l) => l(ctx, inner),
+        None => inner,
+    }
+}
+
+/// Where a callback asked to go, as the client expects it in a reply or push.
+enum Going {
+    Patch(String),
+    Navigate(Value),
+    Redirect(Value),
+}
+
+impl<S: Send + Sync + 'static> Live<S> {
+    fn find(&self, path: &str) -> Option<(usize, usize, Params)> {
+        self.sessions.iter().enumerate().find_map(|(si, s)| s.routes.iter().enumerate().find_map(|(ri, r)| r.pattern.matches(path).map(|p| (si, ri, p))))
+    }
+
+    fn flash_token(&self, flash: &Flash) -> Option<String> {
+        (!flash.is_empty()).then(|| self.signer.sign("flash", &flash.to_json(), now()))
+    }
+
+    fn verify_flash(&self, token: Option<&str>) -> Flash {
+        token.and_then(|t| self.signer.verify("flash", t, now(), 60).ok()).map(|v| Flash::from_json(&v)).unwrap_or_default()
+    }
+
+    fn page(&self, status: StatusCode, title: Option<&str>, lang: &Lang, head: &str, body: &str) -> Response {
+        (status, [(header::CACHE_CONTROL, "no-store")], Html((self.root_layout)(&Page { title, lang, head, body }))).into_response()
+    }
+
+    /// The error layer: catches a panic, and puts a page on a bodiless error.
+    async fn errors(&self, req: Request, next: Next) -> Response {
+        let headers = req.headers().clone();
+        let path = req.uri().path().to_string();
+        let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string());
+        let reply = match catching(next.run(req)).await {
+            Ok(reply) => reply,
+            Err(panic) => {
+                let user = (self.who)(&(self.session_from)(&headers, &self.state));
+                self.reporter.report(&Report { panic, path: Some(path), route, user });
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        };
+        let status = reply.status();
+        if !wants_page(status.as_u16(), reply.headers().contains_key(header::CONTENT_TYPE), reply.body().size_hint().exact()) {
+            return reply;
+        }
+        let lang = request_lang(&self.i18n, &(self.session_from)(&headers, &self.state), &headers, None);
+        let (mut parts, _) = reply.into_parts();
+        let page = self.render_error(status, &lang);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.extend(page.headers().clone());
+        Response::from_parts(parts, page.into_body())
+    }
+
+    /// The page for an error status, in `lang`.
+    fn render_error(&self, status: StatusCode, lang: &Lang) -> Response {
+        let title = lang.t(&Message::new("view-error-title"));
+        let body = match &self.error_page {
+            Some(page) => page(status.as_u16(), lang).to_html(),
+            None => format!("<main class=\"error-page\"><h1>{}</h1><p class=\"error\">{}</p></main>", escape(&title), escape(&lang.t(&Message::new(status_message(status.as_u16()))))),
+        };
+        self.page(status, Some(&title), lang, "", &body)
+    }
+
+    /// A view panicked: it's reported and dropped, and the client told, so
+    /// it joins again (its other views carry on).
+    fn crashed(&self, procs: &mut HashMap<String, Process<S>>, inflight: &mut InFlights, conn: &Conn, topic: &str, join_ref: Option<String>, panic: Panic) -> Vec<String> {
+        let p = procs.remove(topic);
+        drop_view_uploads(inflight, topic);
+        let path = p.as_ref().map(|p| path_and_query(&p.ctx.url).0.to_string());
+        let route = p.as_ref().map(|p| self.sessions[p.session].routes[p.route].pattern.as_str().to_string());
+        self.reporter.report(&Report { panic, path, route, user: (self.who)(&conn.session) });
+        let join_ref = join_ref.or_else(|| p.and_then(|p| p.join_ref));
+        vec![ChanMsg::push(join_ref.as_deref(), topic, "phx_error", json!({}))]
+    }
+
+    fn refused(&self, r: Refusal, flash: &Flash, lang: &Lang) -> Response {
+        match r {
+            Refusal::Redirect(to) => self.see_other(&to, flash),
+            Refusal::Status(code, msg) => {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let title = lang.t(&Message::new("view-error-title"));
+                self.page(status, Some(&title), lang, "", &format!("<p class=\"error\">{}</p>", escape(&lang.t(&msg))))
+            }
+        }
+    }
+
+    /// A 303 to `to`, carrying `flash` in the client's flash cookie.
+    fn see_other(&self, to: &str, flash: &Flash) -> Response {
+        let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, to.to_string())]).into_response();
+        if let Some(t) = self.flash_token(flash)
+            && let Ok(v) = HeaderValue::from_str(&format!("{FLASH_COOKIE}={t}; Path=/; Max-Age=60; SameSite=Lax"))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+        resp
+    }
+
+    /// The first render, over HTTP: the whole page, with the tokens the
+    /// client joins with.
+    async fn dead_render(&self, si: usize, ri: usize, uri: Uri, headers: HeaderMap, client: Option<SocketAddr>) -> Response {
+        let session = (self.session_from)(&headers, &self.state);
+        let flash_cookie = cookie(&headers, FLASH_COOKIE);
+        let flash = self.verify_flash(flash_cookie);
+        let (ls, route) = (&self.sessions[si], &self.sessions[si].routes[ri]);
+        let query = uri.query().unwrap_or("");
+        let mut params = route.pattern.matches(uri.path()).unwrap_or_default();
+        params.extend_urlencoded(query);
+        let lang = request_lang(&self.i18n, &session, &headers, None);
+        let mut ctx = LiveContext::new(self.state.clone(), session, location(uri.path(), query), flash, lang, None);
+        ctx.csrf = self.signer.sign("csrf", &json!({}), now());
+        ctx.connections = self.connections.clone();
+        ctx.client = client;
+        ctx.host = host_of(&headers);
+        if let Some(h) = &ls.on_mount
+            && let Err(r) = h(&ctx.session, &self.state)
+        {
+            return self.refused(r, &ctx.flash, &ctx.lang);
+        }
+        let mut view = match route.factory.mount(&mut ctx, &params).await {
+            Ok(v) => v,
+            Err(r) => return self.refused(r, &ctx.flash, &ctx.lang),
+        };
+        view.handle_params(&mut ctx, &params).await;
+        if let Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Redirect(to)) = ctx.nav.take() {
+            return self.see_other(&to, &ctx.flash);
+        }
+        let html = render(view.as_ref(), ls.layout.as_ref(), &ctx).to_html();
+        let t = now();
+        let id = random_id();
+        let token = self.signer.sign("session", &json!({"ls": ls.name, "id": id}), t);
+        let csrf = self.signer.sign("csrf", &json!({}), t);
+        let head = format!("<meta name=\"csrf-token\" content=\"{csrf}\">\n{}", *SCRIPT_TAGS);
+        let body = format!("<div id=\"{id}\" data-phx-main data-phx-session=\"{token}\" data-phx-static=\"\">{html}</div>");
+        let mut resp = self.page(StatusCode::OK, ctx.title.as_deref(), &ctx.lang, &head, &body);
+        if flash_cookie.is_some() {
+            resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("__phoenix_flash__=; Path=/; Max-Age=0"));
+        }
+        resp
+    }
+
+    fn same_origin(headers: &HeaderMap) -> bool {
+        let get = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
+        match (get(header::ORIGIN), get(header::HOST)) {
+            (Some(origin), Some(host)) => origin.split_once("://").is_some_and(|(_, o)| o.trim_end_matches('/') == host),
+            _ => false,
+        }
+    }
+
+    fn upgrade(self: Arc<Self>, up: WebSocketUpgrade, uri: Uri, headers: HeaderMap, client: Option<SocketAddr>) -> Response {
+        let q = Params::from_urlencoded(uri.query().unwrap_or(""));
+        if q.get("vsn") != Some(SERIALIZER_VSN) {
+            return (StatusCode::BAD_REQUEST, "unsupported serializer version").into_response();
+        }
+        if self.check_origin && !Self::same_origin(&headers) {
+            return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
+        }
+        if self.signer.verify("csrf", q.value("_csrf_token"), now(), self.max_age_secs).is_err() {
+            return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
+        }
+        let session = (self.session_from)(&headers, &self.state);
+        let lang = request_lang(&self.i18n, &session, &headers, q.get("_tz"));
+        let conn = Conn { session, client, lang, host: host_of(&headers) };
+        up.on_upgrade(move |socket| self.run(socket, conn))
+    }
+
+    async fn run(self: Arc<Self>, socket: WebSocket, conn: Conn) {
+        let _open = Open::new(&self.connections);
+        let (mut sink, mut stream) = socket.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Letter>();
+        let mut procs: HashMap<String, Process<S>> = HashMap::new();
+        let mut inflight = InFlights::new();
+        let mut generation = 0u64;
+        loop {
+            let out = tokio::select! {
+                m = stream.next() => match m {
+                    Some(Ok(WsMessage::Text(t))) => match ChanMsg::parse(t.as_str()) {
+                        Some(msg) => {
+                            let (topic, join_ref) = (msg.topic.clone(), msg.join_ref.clone());
+                            match catching(self.handle(&mut procs, &mut inflight, &conn, &tx, &mut generation, msg)).await {
+                                Ok(out) => out,
+                                Err(panic) => self.crashed(&mut procs, &mut inflight, &conn, &topic, join_ref, panic),
+                            }
+                        }
+                        None => Vec::new(),
+                    },
+                    Some(Ok(WsMessage::Binary(b))) => self.chunk(&mut inflight, &b).await,
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => Vec::new(),
+                },
+                Some(letter) = rx.recv() => {
+                    let topic = letter.topic.clone();
+                    match catching(self.deliver(&mut procs, letter)).await {
+                        Ok(out) => out,
+                        Err(panic) => self.crashed(&mut procs, &mut inflight, &conn, &topic, None, panic),
+                    }
+                }
+            };
+            for o in out {
+                if sink.send(WsMessage::Text(o.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+        // The socket has gone: so have its uploads still arriving.
+        for f in inflight.values_mut() {
+            f.abort();
+        }
+    }
+
+    /// A binary frame: a chunk of a file, on its `lvu:` channel.
+    async fn chunk(&self, inflight: &mut InFlights, bytes: &[u8]) -> Vec<String> {
+        let Some(push) = decode_binary(bytes) else { return Vec::new() };
+        let msg = ChanMsg { join_ref: Some(push.join_ref.clone()), msg_ref: Some(push.msg_ref.clone()), topic: push.topic.clone(), event: push.event.clone(), payload: Value::Null };
+        let Some(f) = inflight.get_mut(&push.topic).filter(|f| f.joined && push.event == "chunk") else {
+            return vec![msg.reply(false, json!({"reason": "not an upload in progress"}))];
+        };
+        let len = push.payload.len() as u64;
+        if f.received + len > f.max || f.received + len > f.size {
+            f.fail(Message::new("view-upload-too-large").arg("size", crate::core::upload::size(f.max.min(f.size))));
+            return vec![msg.reply(false, json!({"reason": "too_large"}))];
+        }
+        let Some(mut w) = f.writer.take() else {
+            return vec![msg.reply(false, json!({"reason": "the upload has ended"}))];
+        };
+        let data = push.payload;
+        let (w, done) = tokio::task::spawn_blocking(move || {
+            let r = w.write_chunk(&data);
+            (w, r)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("an upload writer panicked"));
+        f.writer = Some(w);
+        if let Err(why) = done {
+            let reason = why.key.to_string();
+            f.fail(why);
+            return vec![msg.reply(false, json!({"reason": reason}))];
+        }
+        f.received += len;
+        if f.received == f.size {
+            f.finish();
+        }
+        vec![msg.reply(true, json!({}))]
+    }
+
+    /// Joining an upload's `lvu:` channel, with the token its preflight gave.
+    fn join_upload(&self, inflight: &mut InFlights, msg: &ChanMsg) -> Vec<String> {
+        let token = self.signer.verify("upload", msg.payload["token"].as_str().unwrap_or(""), now(), DEFAULT_MAX_AGE_SECS);
+        let ok = match (token, inflight.get_mut(&msg.topic)) {
+            (Ok(t), Some(f)) if t["t"] == f.view.as_str() && t["e"] == f.entry_ref.as_str() => {
+                f.joined = true;
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            return vec![msg.reply(false, json!({"reason": "invalid upload token"}))];
+        }
+        let finished = inflight.get_mut(&msg.topic).filter(|f| f.size == 0);
+        if let Some(f) = finished {
+            f.finish();
+        }
+        vec![msg.reply(true, json!({}))]
+    }
+
+    /// A preflight: which of the files may be sent, each with a token for
+    /// its `lvu:` channel.  If any may not, none are (as Phoenix does).
+    async fn preflight(&self, p: &mut Process<S>, inflight: &mut InFlights, topic: &str, payload: &Value) -> Value {
+        let upload_ref = payload["ref"].as_str().unwrap_or("");
+        let Some(u) = p.ctx.upload_by_ref(upload_ref) else {
+            return json!({"ref": upload_ref, "error": [[upload_ref, "no such upload"]], "entries": {}});
+        };
+        let metas: Vec<EntryMeta> = payload["entries"].as_array().into_iter().flatten().filter_map(EntryMeta::from_json).collect();
+        let (ok, mut errors) = u.lock().upload.preflight(&metas);
+        let maker = u.lock().maker.clone();
+        let mut made = Vec::new();
+        for m in ok {
+            let maker = maker.clone();
+            let meta = m.clone();
+            match tokio::task::spawn_blocking(move || maker.make(&meta)).await.unwrap_or_else(|_| Err(io_problem("the writer failed"))) {
+                Ok(w) => made.push((m, w)),
+                Err(why) => {
+                    if let Some(e) = u.lock().upload.entry_mut(&m.entry_ref) {
+                        e.errors.push(why.clone());
+                        e.state = EntryState::Chosen;
+                        e.preflighted = false;
+                    }
+                    errors.push((m.entry_ref.clone(), why));
+                }
+            }
+        }
+        let max = u.config().max_file_size;
+        let mut resp = if !errors.is_empty() {
+            for (m, w) in made {
+                if let Some(e) = u.lock().upload.entry_mut(&m.entry_ref) {
+                    e.state = EntryState::Chosen;
+                    e.preflighted = false;
+                }
+                tokio::task::spawn_blocking(move || w.abort());
+            }
+            json!({"ref": upload_ref, "error": errors.iter().map(|(r, why)| json!([r, why.key])).collect::<Vec<_>>(), "entries": {}})
+        } else {
+            let mut tokens = Map::new();
+            for (m, w) in made {
+                let token = self.signer.sign("upload", &json!({"t": topic, "e": m.entry_ref}), now());
+                tokens.insert(m.entry_ref.clone(), json!(token));
+                let key = format!("lvu:{}", m.entry_ref);
+                if let Some(mut old) = inflight.remove(&key) {
+                    old.abort();
+                }
+                inflight.insert(
+                    key,
+                    InFlight { view: topic.into(), upload: u.clone(), entry_ref: m.entry_ref.clone(), writer: Some(w), received: 0, size: m.size, max, joined: false, mailbox: p.ctx.mailbox() },
+                );
+            }
+            json!({"ref": upload_ref, "config": u.lock().upload.config_json(), "entries": tokens})
+        };
+        let (diff, going) = self.settle(p).await;
+        if let (Value::Object(r), Value::Object(b)) = (&mut resp, reply_body(diff, going)) {
+            r.extend(b);
+        }
+        resp
+    }
+
+    async fn handle(
+        &self,
+        procs: &mut HashMap<String, Process<S>>,
+        inflight: &mut InFlights,
+        conn: &Conn,
+        tx: &mpsc::UnboundedSender<Letter>,
+        generation: &mut u64,
+        msg: ChanMsg,
+    ) -> Vec<String> {
+        match msg.event.as_str() {
+            "heartbeat" => vec![msg.reply(true, json!({}))],
+            "phx_join" if msg.topic.starts_with("lvu:") => self.join_upload(inflight, &msg),
+            "phx_join" => {
+                drop_view_uploads(inflight, &msg.topic);
+                self.join(procs, conn, tx, generation, &msg).await
+            }
+            "phx_leave" if msg.topic.starts_with("lvu:") => vec![msg.reply(true, json!({}))],
+            "phx_leave" => {
+                procs.remove(&msg.topic);
+                drop_view_uploads(inflight, &msg.topic);
+                vec![msg.reply(true, json!({}))]
+            }
+            "allow_upload" => {
+                let Some(p) = procs.get_mut(&msg.topic) else {
+                    return vec![msg.reply(false, json!({"reason": "unmatched topic"}))];
+                };
+                let resp = self.preflight(p, inflight, &msg.topic, &msg.payload).await;
+                vec![msg.reply(true, resp)]
+            }
+            "progress" => {
+                let Some(p) = procs.get_mut(&msg.topic) else {
+                    return vec![msg.reply(false, json!({"reason": "unmatched topic"}))];
+                };
+                let pl = &msg.payload;
+                let entry_ref = pl["entry_ref"].as_str().unwrap_or("");
+                if let Some(u) = p.ctx.upload_by_ref(pl["ref"].as_str().unwrap_or("")) {
+                    let reached = u.lock().upload.progress(entry_ref, &pl["progress"]);
+                    let key = format!("lvu:{entry_ref}");
+                    if pl["progress"].get("error").is_some() {
+                        if let Some(mut f) = inflight.remove(&key) {
+                            f.abort();
+                        }
+                    } else if reached && let Some(f) = inflight.get_mut(&key) {
+                        f.finish();
+                    }
+                }
+                let (diff, going) = self.settle(p).await;
+                vec![msg.reply(true, reply_body(diff, going))]
+            }
+            "event" => {
+                let Some(p) = procs.get_mut(&msg.topic) else {
+                    return vec![msg.reply(false, json!({"reason": "unmatched topic"}))];
+                };
+                let pl = &msg.payload;
+                let event = pl["event"].as_str().unwrap_or("");
+                // The files chosen in each upload, as a change event says.
+                if let Some(uploads) = pl["uploads"].as_object() {
+                    for (upload_ref, entries) in uploads {
+                        if let Some(u) = p.ctx.upload_by_ref(upload_ref) {
+                            let metas: Vec<EntryMeta> = entries.as_array().into_iter().flatten().filter_map(EntryMeta::from_json).collect();
+                            u.lock().upload.sync(&metas);
+                        }
+                    }
+                }
+                let mut params = Params::new();
+                if pl["type"] == "form" {
+                    params.extend_urlencoded(pl["value"].as_str().unwrap_or(""));
+                    params.extend_json(&pl["meta"]);
+                } else {
+                    params.extend_json(&pl["value"]);
+                }
+                if event == "lv:clear-flash" {
+                    match params.get("key") {
+                        Some(k) => p.ctx.flash.clear(k),
+                        None => p.ctx.flash.clear_all(),
+                    }
+                } else if let Some(rates) = self.sessions[p.session].rates.clone()
+                    && p.ctx.rate_limited(&format!("session:{}", self.sessions[p.session].name), &rates)
+                {
+                    // Over the session's limit: dropped, with the flash saying so.
+                } else {
+                    p.view.handle_event(&mut p.ctx, event, &params).await;
+                }
+                // Entries cancelled (or consumed) stop arriving.
+                let topic = msg.topic.clone();
+                inflight.retain(|_, f| {
+                    let gone = f.view == topic && f.upload.lock().upload.entries.iter().all(|e| e.meta.entry_ref != f.entry_ref);
+                    if gone {
+                        f.abort();
+                    }
+                    !gone
+                });
+                let (diff, going) = self.settle(p).await;
+                vec![msg.reply(true, reply_body(diff, going))]
+            }
+            "live_patch" => {
+                let Some(p) = procs.get_mut(&msg.topic) else {
+                    return vec![msg.reply(false, json!({"reason": "unmatched topic"}))];
+                };
+                let url = msg.payload["url"].as_str().unwrap_or("");
+                match self.patch(p, url).await {
+                    true => {
+                        let (diff, going) = self.settle(p).await;
+                        vec![msg.reply(true, reply_body(diff, going))]
+                    }
+                    false => vec![msg.reply(true, json!({"link_redirect": true}))],
+                }
+            }
+            _ => vec![msg.reply(true, json!({}))],
+        }
+    }
+
+    /// Moves `p` to `url` if it is the same route, running `handle_params`.
+    async fn patch(&self, p: &mut Process<S>, url: &str) -> bool {
+        let (path, query) = path_and_query(url);
+        let route = &self.sessions[p.session].routes[p.route];
+        let Some(mut params) = route.pattern.matches(path) else {
+            return false;
+        };
+        params.extend_urlencoded(query);
+        p.ctx.url = location(path, query);
+        p.view.handle_params(&mut p.ctx, &params).await;
+        true
+    }
+
+    /// After a callback: follows a patch (running `handle_params`), works
+    /// out where else to go, and renders again.
+    async fn settle(&self, p: &mut Process<S>) -> (Option<Value>, Option<Going>) {
+        let going = match p.ctx.nav.take() {
+            None => None,
+            Some(Nav::Patch(to)) => {
+                if self.patch(p, &to).await {
+                    // A navigation asked for by handle_params is not followed.
+                    p.ctx.nav = None;
+                    Some(Going::Patch(to))
+                } else {
+                    // Another route: navigate there instead.
+                    Some(Going::Navigate(nav_json(&to, self.flash_token(&p.ctx.flash))))
+                }
+            }
+            Some(Nav::Navigate(to)) => Some(Going::Navigate(nav_json(&to, self.flash_token(&p.ctx.flash)))),
+            Some(Nav::Redirect(to)) => Some(Going::Redirect(nav_json(&to, self.flash_token(&p.ctx.flash)))),
+        };
+        (p.diff(), going)
+    }
+
+    async fn join(&self, procs: &mut HashMap<String, Process<S>>, conn: &Conn, tx: &mpsc::UnboundedSender<Letter>, generation: &mut u64, msg: &ChanMsg) -> Vec<String> {
+        let refuse = |resp: Value| vec![msg.reply(false, resp)];
+        let pl = &msg.payload;
+        let data = match self.signer.verify("session", pl["session"].as_str().unwrap_or(""), now(), self.max_age_secs) {
+            Ok(d) => d,
+            Err(_) => return refuse(json!({"reason": "stale"})),
+        };
+        let url = pl["redirect"].as_str().or_else(|| pl["url"].as_str()).unwrap_or("");
+        let (path, query) = path_and_query(url);
+        let Some((si, ri, mut params)) = self.find(path) else {
+            return refuse(json!({"reason": "unauthorized"}));
+        };
+        let ls = &self.sessions[si];
+        if data["ls"] != ls.name.as_str() {
+            // Another live_session: a full page load passes through its checks.
+            return refuse(json!({"reason": "unauthorized"}));
+        }
+        params.extend_urlencoded(query);
+        procs.remove(&msg.topic);
+        *generation += 1;
+        let (alive, alive_rx) = watch::channel(());
+        let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, tx: tx.clone(), alive: alive_rx };
+        let flash = self.verify_flash(pl["flash"].as_str());
+        let mut ctx = LiveContext::new(self.state.clone(), conn.session.clone(), location(path, query), flash, conn.lang.clone(), Some(mailbox));
+        ctx.csrf = self.signer.sign("csrf", &json!({}), now());
+        ctx.connections = self.connections.clone();
+        ctx.client = conn.client;
+        ctx.host = conn.host.clone();
+        ctx.limits = Some(self.limits.clone());
+        ctx.who = crate::core::rate::Who::of((self.who)(&conn.session), conn.client.map(|a| a.ip()));
+        let join_refused = |r: Refusal| match r {
+            Refusal::Redirect(to) => refuse(json!({"redirect": {"to": to}})),
+            Refusal::Status(_, m) => refuse(json!({"reason": conn.lang.t(&m)})),
+        };
+        if let Some(h) = &ls.on_mount
+            && let Err(r) = h(&ctx.session, &self.state)
+        {
+            return join_refused(r);
+        }
+        let mut view = match ls.routes[ri].factory.mount(&mut ctx, &params).await {
+            Ok(v) => v,
+            Err(r) => return join_refused(r),
+        };
+        view.handle_params(&mut ctx, &params).await;
+        match ctx.nav.take() {
+            Some(Nav::Navigate(to) | Nav::Patch(to)) => return refuse(json!({"live_redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
+            Some(Nav::Redirect(to)) => return refuse(json!({"redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
+            None => {}
+        }
+        let rendered = render(view.as_ref(), ls.layout.as_ref(), &ctx);
+        let mut json = rendered.to_json();
+        if let Some(t) = &ctx.title {
+            json["t"] = json!(t);
+        }
+        let sent_title = ctx.title.clone();
+        procs.insert(
+            msg.topic.clone(),
+            Process {
+                join_ref: msg.join_ref.clone(),
+                generation: *generation,
+                session: si,
+                route: ri,
+                view,
+                layout: ls.layout.clone(),
+                ctx,
+                rendered,
+                sent_title,
+                _alive: alive,
+            },
+        );
+        vec![msg.reply(true, json!({"rendered": json, "liveview_version": LIVEVIEW_VERSION}))]
+    }
+
+    /// A mailbox letter: `handle_info`, then whatever changed, pushed.
+    async fn deliver(&self, procs: &mut HashMap<String, Process<S>>, letter: Letter) -> Vec<String> {
+        let Some(p) = procs.get_mut(&letter.topic).filter(|p| p.generation == letter.generation) else {
+            return Vec::new();
+        };
+        p.view.handle_info(&mut p.ctx, letter.message).await;
+        let (diff, going) = self.settle(p).await;
+        let (jr, topic) = (p.join_ref.as_deref(), letter.topic.as_str());
+        let mut out = Vec::new();
+        if let Some(d) = diff {
+            out.push(ChanMsg::push(jr, topic, "diff", d));
+        }
+        match going {
+            Some(Going::Patch(to)) => out.push(ChanMsg::push(jr, topic, "live_patch", json!({"to": to, "kind": "push"}))),
+            Some(Going::Navigate(v)) => out.push(ChanMsg::push(jr, topic, "live_redirect", v)),
+            Some(Going::Redirect(v)) => out.push(ChanMsg::push(jr, topic, "redirect", v)),
+            None => {}
+        }
+        out
+    }
+}
+
+fn nav_json(to: &str, flash: Option<String>) -> Value {
+    let mut m = Map::new();
+    m.insert("to".into(), json!(to));
+    m.insert("kind".into(), json!("push"));
+    if let Some(f) = flash {
+        m.insert("flash".into(), json!(f));
+    }
+    Value::Object(m)
+}
+
+fn reply_body(diff: Option<Value>, going: Option<Going>) -> Value {
+    let mut m = Map::new();
+    if let Some(d) = diff {
+        m.insert("diff".into(), d);
+    }
+    match going {
+        Some(Going::Patch(to)) => {
+            m.insert("live_patch".into(), json!({"to": to, "kind": "push"}));
+        }
+        Some(Going::Navigate(v)) => {
+            m.insert("live_redirect".into(), v);
+        }
+        Some(Going::Redirect(v)) => {
+            m.insert("redirect".into(), v);
+        }
+        None => {}
+    }
+    Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_gets_the_session_s_locale_and_zone_else_the_browser_s() {
+        let i18n = I18n::builtin();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("de-DE, fr;q=0.8"));
+        h.insert(header::COOKIE, HeaderValue::from_static("haplak_tz=Europe%2FParis; other=1"));
+        let mut session = Session::new();
+        let lang = request_lang(&i18n, &session, &h, None);
+        assert_eq!((lang.tag(), lang.zone_name()), ("fr", "Europe/Paris"), "Accept-Language, and app.js's cookie");
+        assert_eq!(request_lang(&i18n, &session, &h, Some("Asia/Tokyo")).zone_name(), "Asia/Tokyo", "the live socket's _tz");
+        session.insert(LOCALE_KEY.into(), "ar".into());
+        session.insert(ZONE_KEY.into(), "America/New_York".into());
+        let lang = request_lang(&i18n, &session, &h, Some("Asia/Tokyo"));
+        assert_eq!((lang.tag(), lang.zone_name(), lang.dir()), ("ar", "America/New_York", "rtl"), "the session's choice comes first");
+        session.insert(ZONE_KEY.into(), "Nowhere/Atlantis".into());
+        assert_eq!(request_lang(&i18n, &session, &HeaderMap::new(), None).zone_name(), "UTC", "an unknown zone falls back");
+    }
+
+    #[test]
+    fn origins_must_match_the_host() {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8090"));
+        assert!(!Live::<()>::same_origin(&h), "no Origin");
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8090"));
+        assert!(Live::<()>::same_origin(&h));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(!Live::<()>::same_origin(&h));
+    }
+
+    #[test]
+    fn element_ids_differ() {
+        assert_ne!(random_id(), random_id());
+        assert!(random_id().starts_with("phx-"));
+    }
+}

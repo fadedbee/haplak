@@ -1,0 +1,24 @@
+<p>
+  <.navigate to={&paths::product(&@product.code)}>
+    {&@product.name}
+  </.navigate>
+</p>
+<h1>{t("app-picture-heading")}</h1>
+<p :if={@product.picture_path().is_some()}>
+  <img src={@product.picture_path().unwrap_or_default()}
+       alt={&@product.name} class="picture">
+</p>
+<p class="muted">{t("app-picture-help")}</p>
+<form phx-change="check" phx-submit="save">
+  <.live_file_input upload={&@picture}/>
+  <ul>
+    <li :for={e <- &@picture.entries()} :key={e.meta.entry_ref}>
+      <.live_img_preview entry={e}/>
+      <span>{&e.meta.name}</span>: <span>{e.status()}</span>
+    </li>
+  </ul>
+  <p :if={@problem.is_some()} class="error" role="alert">
+    {@problem.clone()}
+  </p>
+  <button>{t("app-picture-save")}</button>
+</form>

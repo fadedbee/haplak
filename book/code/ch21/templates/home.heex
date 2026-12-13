@@ -1,0 +1,13 @@
+<h1>{t("app-home-heading")}</h1>
+<p>{t("app-home-text")}</p>
+<p><.navigate to={&paths::products()}>{t("app-home-browse")}</.navigate></p>
+
+<h2>{t("app-brewing-heading")}</h2>
+<p>{t("app-brewing-help")}</p>
+<p class="teas">
+  <button :for={tea <- Tea::ON_PAGE} phx-click="choose"
+          phx-value-tea={tea.name()}>
+    {tea.label()}
+  </button>
+</p>
+<p :if={@chosen.is_some()} id="advice">{self.advice()}</p>

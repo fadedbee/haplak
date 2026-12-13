@@ -1,0 +1,137 @@
+//! [`deliver`]: each node's worker, which takes turns with the other nodes to send what is
+//! due (see [`crate::core::outbox`]).
+//!
+//! It looks every second, and at once whenever the outbox changes. It claims an email (a
+//! transaction), opens its content, sends it, and records the outcome (another), erasing the
+//! content once it is sent or given up on. Delivery is at least once: a node that dies
+//! after sending but before recording leaves its claim to expire, and another sends it
+//! again, with the same `Message-ID`.
+
+use crate::core::message::{Outgoing, message_id};
+use crate::core::outbox::{Email, EmailIndex};
+use crate::mail::now_ms;
+use crate::transport::Transport;
+use haplak_db::{Database, Error, Freshness};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// A running worker: [`stop`](Deliverer::stop) it before the database stops.
+pub struct Deliverer {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Deliverer {
+    /// Stops it, after the email it is sending, if any.
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Deliverer {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// Starts this node's worker: emails go through `transport`, from `from`
+/// (`App <app@example.com>`).
+pub fn deliver(db: Arc<Database>, transport: Arc<dyn Transport>, from: String) -> Deliverer {
+    let stop = Arc::new(AtomicBool::new(false));
+    let halt = stop.clone();
+    let thread = std::thread::Builder::new()
+        .name("haplak-mail".into())
+        .spawn(move || Worker { db, transport, from }.run(&halt))
+        .expect("a thread for the mail worker");
+    Deliverer { stop, thread: Some(thread) }
+}
+
+struct Worker {
+    db: Arc<Database>,
+    transport: Arc<dyn Transport>,
+    from: String,
+}
+
+impl Worker {
+    fn run(&self, stop: &AtomicBool) {
+        let (me, nodes) = (self.db.node().id(), self.db.node().cluster_size());
+        let mut changes = self.db.watch::<Email>(..).ok();
+        while !stop.load(Ordering::Relaxed) {
+            let now = now_ms();
+            let due = self.db.read(Freshness::Local, |tx| tx.range_by(EmailIndex::due_ms, ..=now)).unwrap_or_default();
+            for e in due.into_iter().filter(|e| e.may_claim(me, nodes, now)) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.attempt(&e.id, me, nodes);
+            }
+            // Wait a second, or until the outbox changes.
+            let until = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                if changes.as_mut().is_some_and(|w| w.try_next().is_some()) {
+                    while changes.as_mut().is_some_and(|w| w.try_next().is_some()) {}
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// Claims email `id`, sends it, and records how it went.
+    fn attempt(&self, id: &str, me: u16, nodes: usize) {
+        let claimed = self.db.write(|tx| {
+            let now = now_ms();
+            let mut e: Email = tx.get(id)?.ok_or_else(|| haplak_db::refused("mail-gone"))?;
+            if !e.may_claim(me, nodes, now) {
+                return Err(haplak_db::refused("mail-not-due")); // another node took it
+            }
+            e.claim(me, now);
+            tx.update(e.clone())?;
+            Ok(e)
+        });
+        let e = match claimed {
+            Ok(c) => c.value,
+            Err(Error::Refused(_)) => return,
+            Err(err) => {
+                eprintln!("n{me}: mail {id}: claiming: {err}");
+                return;
+            }
+        };
+        let outcome = e.content.map(|c| {
+            let mail = Outgoing { message_id: message_id(id, &self.from), from: self.from.clone(), to: c.to, subject: c.subject, text: c.text, html: c.html };
+            self.transport.send(&mail)
+        });
+        if let Some(Err(err)) = &outcome {
+            eprintln!("n{me}: mail {id}: {}{}", if err.permanent { "failed for good: " } else { "failed: " }, err.error);
+        }
+        let recorded = self.db.write(|tx| {
+            let now = now_ms();
+            let Some(mut e) = tx.get::<Email, str>(id)? else { return Ok(()) };
+            if !e.claimed_by(me) {
+                return Ok(()); // the claim expired, and another node took it
+            }
+            match &outcome {
+                Some(Ok(provider_id)) => e.sent(me, now, provider_id.clone()),
+                Some(Err(err)) => e.failed(now, err.permanent),
+                None => e.forgotten(now),
+            }
+            if e.done() {
+                e.content = None;
+            }
+            tx.update(e)?;
+            Ok(())
+        });
+        if let Err(err) = recorded {
+            eprintln!("n{me}: mail {id}: recording the outcome: {err}");
+        }
+    }
+}

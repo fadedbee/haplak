@@ -1,0 +1,30 @@
+#!/bin/sh
+# haplak-mux's postinst, written by `haplak package --mux`.
+set -e
+[ "$1" = configure ] || exit 0
+for r in /etc/haplak/*/route.json; do
+    [ -f "$r" ] || continue
+    if grep -q '"form": *"direct"' "$r"; then
+        echo "haplak-mux: a direct-form app is installed here ($r), and it owns ports 53, 80 and 443" >&2
+        exit 1
+    fi
+done
+if getent passwd haplak-mux >/dev/null; then
+    if [ "$(getent passwd haplak-mux | cut -d: -f5)" != "haplak haplak-mux" ]; then
+        echo "haplak-mux: a user named haplak-mux exists, but this package didn't make it" >&2
+        exit 1
+    fi
+else
+    useradd --system --home-dir /nonexistent --no-create-home \
+        --shell /usr/sbin/nologin --comment "haplak haplak-mux" haplak-mux
+fi
+install -d -m 0755 /etc/haplak /etc/haplak/haplak-mux
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable --quiet haplak-mux.socket haplak-mux.service
+    # The sockets are started once, and kept open: restarting only the service
+    # (a new version) makes new connections queue meanwhile, not fail.
+    systemctl start haplak-mux.socket
+    systemctl restart haplak-mux.service
+fi
+exit 0

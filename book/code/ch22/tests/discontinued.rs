@@ -1,0 +1,77 @@
+//! Discontinuing a product: only once none is left, on the shelf or in a
+//! basket; then it leaves the catalogue, its page says it's no longer sold,
+//! and no stock can be added until it's brought back.
+
+mod common;
+
+use haplak::db::Freshness;
+use haplak::testing::{LiveClient, http};
+use shop::models::Product;
+use std::time::Duration;
+
+fn app() -> haplak::App {
+    shop::app().expect("the shop's models")
+}
+
+const BOOK: &str = "baking-at-home"; // one in stock
+
+/// Clicks a button on the stock page, for the book, and waits for `then`.
+async fn click(page: &mut LiveClient, event: &str, by: &str, then: &str) {
+    let fields = [("code", BOOK), ("by", by)];
+    page.click(event, &fields).await.unwrap();
+    let shown = page
+        .wait_until(Duration::from_secs(5), |html| html.contains(then))
+        .await;
+    assert!(shown.is_ok(), "wanted '{then}' in {}", page.html());
+}
+
+// ANCHOR: discontinued
+#[tokio::test(flavor = "multi_thread")]
+async fn a_product_is_discontinued_only_when_none_is_left_anywhere() {
+    let cluster =
+        haplak::testing::cluster("ch08-discontinue", 1, app, shop::router)
+            .await;
+    let addr = cluster.addr(0);
+    let staff = common::admin(&cluster, 0, "staff").await;
+    let mut stock = LiveClient::connect(addr, "/admin/stock", Some(&staff))
+        .await
+        .unwrap();
+
+    // One on the shelf: refused.
+    click(&mut stock, "discontinue", "", "still one in stock").await;
+
+    // The last one in a basket: still refused, since it could come back.
+    let code = [("code", BOOK)];
+    let added = common::post(addr, "/basket/add", None, &code).await;
+    let basket = common::cookie(&added);
+    click(&mut stock, "discontinue", "", "A basket still holds one").await;
+
+    // Put back, and taken off the shelf by an admin: none anywhere.
+    let mut page = LiveClient::connect(addr, "/basket", Some(&basket))
+        .await
+        .unwrap();
+    page.click("remove", &code).await.unwrap();
+    click(&mut stock, "adjust", "-1", "Out of stock").await;
+    click(&mut stock, "discontinue", "", "Discontinued").await; // <1>
+
+    // Gone from the catalogue; its page says so, with no basket button.
+    let list = http(addr, "GET", "/products", None, &[]).await.unwrap();
+    assert!(!list.body.contains("Baking at Home"), "{}", list.body);
+    let path = format!("/products/{BOOK}");
+    let own = http(addr, "GET", &path, None, &[]).await.unwrap().body;
+    assert!(own.contains("No longer sold"), "{own}"); // <2>
+    assert!(!own.contains("Put one in the basket"), "{own}");
+
+    // No stock until it's brought back.
+    click(&mut stock, "adjust", "1", "bring it back before").await; // <3>
+    click(&mut stock, "bring-back", "", "Out of stock").await;
+    click(&mut stock, "adjust", "1", "One in stock").await;
+    let db = &cluster.nodes[0].context.db;
+    let book = db
+        .read(Freshness::Local, |tx| tx.get::<Product, _>(BOOK))
+        .unwrap()
+        .unwrap();
+    assert!(!book.discontinued && book.stock == 1);
+    cluster.stop().await;
+}
+// ANCHOR_END: discontinued

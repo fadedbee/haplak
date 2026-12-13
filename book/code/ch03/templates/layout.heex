@@ -1,0 +1,13 @@
+<header class="bar">
+  <.navigate to={&paths::home()}>
+    <img src={haplak::asset!("logo.svg")} alt="" width="32" height="32">
+    <strong>{t("app-name")}</strong>
+  </.navigate>
+  <nav>
+    <.navigate to={&paths::home()}>{t("app-nav-home")}</.navigate>
+    <.navigate to={&paths::products()}>{t("app-nav-products")}</.navigate>
+    <.navigate to={&paths::about()}>{t("app-nav-about")}</.navigate>
+  </nav>
+</header>
+<main>{@inner}</main>
+<footer class="muted">{t("app-served-by", node = @node)}</footer>

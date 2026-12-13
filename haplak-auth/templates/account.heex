@@ -1,0 +1,57 @@
+<h1>{t("auth-title-account")}</h1>
+<p :if={@username.is_some()}>{t("auth-account-who", name = @name.as_str(), username = @username.as_deref().unwrap_or(""))}</p>
+<p :if={@username.is_none()}>{t("auth-account-who-email", name = @name.as_str())}</p>
+<p :if={@notice.is_some()} class="notice" role="status">{@notice.as_deref().unwrap_or("")}</p>
+
+<section :if={@may_rename} id="username">
+  <h2>{t("auth-username-heading")}</h2>
+  <p class="muted">{t("auth-username-change-help")}</p>
+  <form method="post" action={paths::account_username()}>
+    <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <label>{t("auth-field-username")} <input name="username" value={@username.as_deref().unwrap_or("")} maxlength="32" autocomplete="username"></label>
+    <button>{t("auth-username-button")}</button>
+  </form>
+</section>
+
+<h2>{t("auth-change-password")}</h2>
+<form method="post" action={paths::account_password()} phx-change="validate" phx-submit="change" phx-trigger-action={@trigger}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form_problem form={&@form}/>
+  <.input form={&@form} name="current" label={t("auth-field-current-password")} type="password" required autocomplete="current-password"/>
+  <.input form={&@form} name="password" label={t("auth-field-new-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <button>{t("auth-change-password-button")}</button>
+</form>
+
+<section :if={@totp} id="two-factor">
+  <h2>{t("auth-2fa-heading")}</h2>
+  <p :if={@two_factor}>{t("auth-2fa-is-on")}</p>
+  <p :if={!@two_factor} class="muted">{t("auth-2fa-help")}</p>
+  <p><.navigate to={&paths::two_factor()}>{t("auth-2fa-manage")}</.navigate></p>
+</section>
+
+<section :if={@mail} id="email">
+  <h2>{t("auth-email-heading")}</h2>
+  <p class="muted">{t("auth-email-help")}</p>
+  <p :if={@email.is_none()}>{t("auth-email-none")}</p>
+  <p :if={@email.is_some()}>{t("auth-email-is", address = @email.as_deref().unwrap_or(""))}
+    <span :if={@email_confirmed}>{t("auth-email-confirmed")}</span>
+    <span :if={!@email_confirmed}>{t("auth-email-unconfirmed")}</span>
+  </p>
+  <form method="post" action={paths::account_email()}>
+    <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <label>{t("auth-field-email")} <input type="email" name="email" required maxlength="254" autocomplete="email"></label>
+    <button>{t("auth-email-button")}</button>
+  </form>
+  <form :if={@email.is_some() && @may_remove_email} method="post" action={paths::account_email_remove()}>
+    <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <button>{t("auth-email-remove-button")}</button>
+  </form>
+</section>
+
+<h2>{t("auth-sessions")}</h2>
+<p class="muted">{t("auth-logout-everywhere-help")}</p>
+<form method="post" action={paths::logout_everywhere()}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <button>{t("auth-logout-everywhere-button")}</button>
+</form>

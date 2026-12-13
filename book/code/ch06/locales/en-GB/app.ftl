@@ -1,0 +1,111 @@
+# The app's messages. Every key starts "app-".
+
+# ANCHOR: name
+app-name = Kettle & Crumb
+# ANCHOR_END: name
+app-served-by = Served by node { $node }
+app-nav-home = Home
+app-nav-products = Shop
+app-nav-basket = Basket
+app-nav-about = About us
+app-unavailable = The shop can't be reached just now. Try again in a moment.
+
+## The home page
+
+app-home-title = Home
+app-home-heading = Welcome to Kettle & Crumb
+app-home-text =
+    Teapots, kettles and books on baking, from a small shop that loves
+    all three.
+app-home-browse = See everything we sell
+
+# ANCHOR: brewing
+app-brewing-heading = How to brew it
+app-brewing-help = Choose a tea, and we'll tell you how to brew it.
+app-tea-black = Black
+app-tea-green = Green
+app-tea-white = White
+app-tea-oolong = Oolong
+app-tea-herbal = Herbal
+app-tea-pu-erh = Pu-erh
+app-tea-jasmine = Jasmine
+app-tea-rooibos = Rooibos
+app-brew = { $tea } tea: brew it at { $celsius } °C for { $minutes ->
+    [one] one minute
+   *[other] { $minutes } minutes
+}.
+# ANCHOR_END: brewing
+
+## The about page
+
+app-about-title = About us
+app-about-heading = About Kettle & Crumb
+app-about-text =
+    We sell the things we use in our own kitchen: teapots that pour
+    without dripping, kettles that last, and the books that taught us
+    to bake.
+app-about-back = Back to the shop
+
+## The products
+
+app-products-title = Shop
+app-products-heading = Everything we sell
+# ANCHOR: stock
+app-in-stock = { $count ->
+    [0] Out of stock
+    [one] One in stock
+   *[other] { $count } in stock
+}
+# ANCHOR_END: stock
+app-product-back = Back to everything we sell
+app-no-such-product = We don't sell that, or no longer do.
+app-stock-heading = Stock taking
+app-stock-help =
+    For the shop's staff: one more arrived, or one fewer is on the shelf.
+    (Anyone can use these buttons until the shop has staff accounts.)
+app-stock-less = One fewer
+app-stock-more = One more
+# ANCHOR: problems
+app-stock-below-none = There are none left to take away.
+app-not-changed =
+    That couldn't be changed just now: the shop can't reach enough of its
+    servers. Try again in a moment.
+# ANCHOR_END: problems
+
+## The product form (for the shop's staff)
+
+app-products-add = Add a product
+app-product-edit = Change this product
+app-form-new-title = New product
+app-form-edit-title = Change a product
+app-form-new-heading = A new product
+app-form-edit-heading = Change this product
+app-form-code = Code (in the product's address)
+app-form-name = Name
+app-form-price = Price, £
+app-form-stock = In stock
+app-form-description = Description
+app-form-save = Save
+# ANCHOR: problems
+app-form-code-bad = Use 3 to 40 lower-case letters, digits and hyphens.
+app-form-code-taken = Another product has this code.
+app-form-name-missing = Give the product a name.
+app-form-name-long = Keep the name to 80 characters.
+app-form-price-bad = Give the price in pounds, such as 24 or 24.50.
+app-form-price-zero = A product can't be free.
+app-form-stock-bad = Give a whole number, 0 or more.
+# ANCHOR_END: problems
+
+## Baskets
+
+app-basket-add = Put one in the basket
+app-sold-out = Sorry: someone else has just taken the last one.
+app-basket-title = Your basket
+app-basket-heading = Your basket
+app-basket-empty = Your basket is empty.
+app-basket-remove = Put one back
+app-basket-line = { $quantity } × { $name }, at { $price } each
+app-basket-total = Total: { $total }
+app-basket-held =
+    We're keeping these for you: nobody else can take them while they're in
+    your basket.

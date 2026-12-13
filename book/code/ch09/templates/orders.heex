@@ -1,0 +1,10 @@
+<h1>{t("app-orders-heading")}</h1>
+<p :if={@orders.is_empty()}>{t("app-orders-none")}</p>
+<ul class="products">
+  <li :for={order <- &@orders} :key={order.id}>
+    <.navigate to={&paths::order(order.id)}>
+      {t("app-order-number", id = order.id.to_string(), at = placed(order))}
+    </.navigate>
+    <span class="price">{pounds(order.total_pence)}</span>
+  </li>
+</ul>

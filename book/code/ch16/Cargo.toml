@@ -1,0 +1,28 @@
+[package]
+name = "shop-ch16"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "shop"
+
+[[bin]]
+name = "shop"
+path = "src/main.rs"
+
+[dependencies]
+haplak = { path = "../../../haplak", default-features = false, features = [
+    "auth",
+    "export",
+] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+haplak = { path = "../../../haplak", default-features = false, features = [
+    "auth",
+    "export",
+    "testing",
+] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

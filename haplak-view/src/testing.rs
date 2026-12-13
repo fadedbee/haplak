@@ -1,0 +1,527 @@
+//! A client that speaks LiveView's protocol over real sockets, as the
+//! JavaScript client does, for tests: it loads a page over HTTP, joins its
+//! view over the WebSocket, sends events, and merges diffs exactly as the
+//! browser merges them ([`ClientTree`]), so [`LiveClient::html`] is what a
+//! browser would show.  It follows live navigation; a full redirect is
+//! reported, not followed.
+
+use crate::core::client::ClientTree;
+use crate::core::params::encode;
+use crate::core::protocol::{ChanMsg, SERIALIZER_VSN};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+/// How long to wait for any one reply.
+pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+pub struct HttpReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl HttpReply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn location(&self) -> Option<&str> {
+        self.header("location")
+    }
+
+    /// The value cookie `name` is set to (`Set-Cookie: name=value; ...`).
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .filter_map(|(_, v)| v.split(';').next()?.split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    }
+}
+
+/// One HTTP/1.1 request (`Connection: close`).  A form body is sent as
+/// `application/x-www-form-urlencoded`.
+pub async fn http(addr: SocketAddr, method: &str, path: &str, cookie: Option<&str>, form: &[(&str, &str)]) -> Result<HttpReply, String> {
+    let body = urlencode(form);
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(c) = cookie {
+        head += &format!("Cookie: {c}\r\n");
+    }
+    if method != "GET" {
+        head += &format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", body.len());
+    }
+    let mut tcp = TcpStream::connect(addr).await.map_err(|e| format!("connecting to {addr}: {e}"))?;
+    tcp.write_all(format!("{head}\r\n{body}").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    tokio::time::timeout(TIMEOUT, tcp.read_to_end(&mut raw)).await.map_err(|_| format!("{method} {path}: timed out"))?.map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").ok_or_else(|| format!("{method} {path}: no headers in {raw:?}"))?;
+    let mut lines = head.lines();
+    let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).ok_or("no status")?;
+    let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect();
+    Ok(HttpReply { status, headers, body: body.to_string() })
+}
+
+pub fn urlencode(form: &[(&str, &str)]) -> String {
+    form.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect::<Vec<_>>().join("&")
+}
+
+/// `name="value"` in `html`, after `after` (the first match).
+fn attr_after<'a>(html: &'a str, after: &str, name: &str) -> Option<&'a str> {
+    let start = html.find(after)?;
+    let rest = &html[start..];
+    let key = format!("{name}=\"");
+    let i = rest.find(&key)? + key.len();
+    let end = rest[i..].find('"')?;
+    Some(&rest[i..i + end])
+}
+
+/// A file for [`LiveClient::upload`].
+#[derive(Clone, Copy, Debug)]
+pub struct TestFile<'a> {
+    pub name: &'a str,
+    pub media_type: &'a str,
+    pub content: &'a [u8],
+}
+
+/// What a call fails with when its view panicked (the server sent
+/// `phx_error`).
+pub const CRASHED: &str = "the view crashed";
+
+/// What an event (or a push) led to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Stayed,
+    /// Patched to this URL (same view).
+    Patched(String),
+    /// Navigated to this path, and joined its view.
+    Navigated(String),
+    /// A full page load of this path was asked for (not followed).
+    Redirected(String),
+}
+
+pub struct LiveClient {
+    addr: SocketAddr,
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    topic: String,
+    join_ref: String,
+    next_ref: u64,
+    session: String,
+    tree: ClientTree,
+    title: Option<String>,
+    url: String,
+    /// What pushes asked for, since the last call.
+    pushed: Option<Outcome>,
+    /// A pushed `live_redirect` not yet followed, with its flash token.
+    to_follow: Option<(String, Option<String>)>,
+    /// The next file's ref (counted for the whole page, as the client does).
+    next_file: u64,
+}
+
+impl LiveClient {
+    /// Loads `path` over HTTP (it must be a live view, served 200), then
+    /// connects and joins it, as a browser would.
+    pub async fn connect(addr: SocketAddr, path: &str, cookie: Option<&str>) -> Result<LiveClient, String> {
+        let page = http(addr, "GET", path, cookie, &[]).await?;
+        if page.status != 200 {
+            return Err(format!("GET {path}: {} {}", page.status, page.location().unwrap_or("")));
+        }
+        let csrf = attr_after(&page.body, "name=\"csrf-token\"", "content").ok_or("no CSRF token in the page")?.to_string();
+        let id = attr_after(&page.body, "data-phx-main", "id").or_else(|| {
+            let i = page.body.find("data-phx-main")?;
+            let before = &page.body[..i];
+            let j = before.rfind("id=\"")? + 4;
+            before[j..].split('"').next()
+        });
+        let id = id.ok_or("no live view container in the page")?.to_string();
+        let session = attr_after(&page.body, "data-phx-main", "data-phx-session").ok_or("no data-phx-session")?.to_string();
+        let mut req = format!("ws://{addr}/live/websocket?_csrf_token={}&vsn={SERIALIZER_VSN}", encode(&csrf)).into_client_request().map_err(|e| e.to_string())?;
+        let h = req.headers_mut();
+        h.insert("Origin", format!("http://{addr}").parse().map_err(|_| "bad origin")?);
+        if let Some(c) = cookie {
+            h.insert("Cookie", c.parse().map_err(|_| "bad cookie")?);
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("WebSocket: {e}"))?;
+        let mut c = LiveClient {
+            addr,
+            ws,
+            topic: format!("lv:{id}"),
+            join_ref: String::new(),
+            next_ref: 0,
+            session,
+            tree: ClientTree::new(json!({"s": [""]})),
+            title: None,
+            url: path.to_string(),
+            pushed: None,
+            to_follow: None,
+            next_file: 0,
+        };
+        match c.join(json!({"url": format!("http://{addr}{path}")}), None).await? {
+            Outcome::Stayed => Ok(c),
+            other => Err(format!("joining {path}: {other:?}")),
+        }
+    }
+
+    /// Joins the view again on the same socket, as the browser does after
+    /// a `phx_error` (a call whose view panicked fails with [`CRASHED`]).
+    pub async fn rejoin(&mut self) -> Result<Outcome, String> {
+        self.tree = ClientTree::new(json!({"s": [""]}));
+        let url = format!("http://{}{}", self.addr, self.url);
+        self.join(json!({"url": url}), None).await
+    }
+
+    /// The view's HTML, as the browser has it.
+    pub fn html(&self) -> String {
+        self.tree.to_html()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// The path (and query) of the view now joined.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn take_ref(&mut self) -> String {
+        self.next_ref += 1;
+        self.next_ref.to_string()
+    }
+
+    async fn send(&mut self, join_ref: Option<String>, topic: &str, event: &str, payload: Value) -> Result<String, String> {
+        let r = self.take_ref();
+        let m = ChanMsg { join_ref, msg_ref: Some(r.clone()), topic: topic.into(), event: event.into(), payload };
+        self.ws.send(Message::Text(m.encode().into())).await.map_err(|e| e.to_string())?;
+        Ok(r)
+    }
+
+    async fn recv(&mut self, timeout: Duration) -> Result<ChanMsg, String> {
+        loop {
+            let m = tokio::time::timeout(timeout, self.ws.next()).await.map_err(|_| "timed out waiting for the server".to_string())?;
+            match m {
+                Some(Ok(Message::Text(t))) => return ChanMsg::parse(t.as_str()).ok_or_else(|| format!("not a channel message: {t}")),
+                Some(Ok(Message::Close(_))) | None => return Err("the server closed the socket".into()),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(e.to_string()),
+            }
+        }
+    }
+
+    /// Takes a pushed message for this view.
+    fn on_push(&mut self, m: ChanMsg) {
+        if m.topic != self.topic {
+            return;
+        }
+        match m.event.as_str() {
+            "diff" => self.merge(m.payload),
+            "live_redirect" => {
+                let to = m.payload["to"].as_str().unwrap_or("").to_string();
+                self.to_follow = Some((to, m.payload["flash"].as_str().map(String::from)));
+            }
+            "live_patch" => {
+                let to = m.payload["to"].as_str().unwrap_or("").to_string();
+                self.url = to.clone();
+                self.pushed = Some(Outcome::Patched(to));
+            }
+            "redirect" => self.pushed = Some(Outcome::Redirected(m.payload["to"].as_str().unwrap_or("").into())),
+            _ => {}
+        }
+    }
+
+    fn merge(&mut self, diff: Value) {
+        if let Some(t) = diff.get("t").and_then(Value::as_str) {
+            self.title = Some(t.to_string());
+        }
+        self.tree.merge(diff);
+    }
+
+    /// Sends `event` and waits for its reply, merging pushes meanwhile.
+    async fn call(&mut self, event: &str, payload: Value) -> Result<Value, String> {
+        let topic = self.topic.clone();
+        let r = self.send(Some(self.join_ref.clone()), &topic, event, payload).await?;
+        loop {
+            let m = self.recv(TIMEOUT).await?;
+            if m.event == "phx_reply" && m.msg_ref.as_deref() == Some(r.as_str()) {
+                return match m.payload["status"].as_str() {
+                    Some("ok") => Ok(m.payload["response"].clone()),
+                    _ => Err(format!("{event} refused: {}", m.payload["response"])),
+                };
+            }
+            if m.event == "phx_error" && m.topic == topic {
+                return Err(format!("{event}: {CRASHED}"));
+            }
+            self.on_push(m);
+        }
+    }
+
+    async fn join(&mut self, how: Value, flash: Option<&str>) -> Result<Outcome, String> {
+        // Where live navigation was going, if it was.
+        let prefix = format!("http://{}", self.addr);
+        let going = how["redirect"].as_str().map(|u| u.strip_prefix(&prefix).unwrap_or(u).to_string());
+        let mut payload = how;
+        payload["session"] = json!(self.session);
+        payload["static"] = Value::Null;
+        payload["params"] = json!({"_mounts": 0});
+        payload["flash"] = flash.map_or(Value::Null, |f| json!(f));
+        let jr = self.take_ref();
+        self.join_ref = jr.clone();
+        let topic = self.topic.clone();
+        let r = {
+            let m = ChanMsg { join_ref: Some(jr.clone()), msg_ref: Some(jr.clone()), topic: topic.clone(), event: "phx_join".into(), payload };
+            self.ws.send(Message::Text(m.encode().into())).await.map_err(|e| e.to_string())?;
+            jr
+        };
+        loop {
+            let m = self.recv(TIMEOUT).await?;
+            if !(m.event == "phx_reply" && m.msg_ref.as_deref() == Some(r.as_str())) {
+                continue;
+            }
+            let resp = &m.payload["response"];
+            if m.payload["status"] == "ok" {
+                let rendered = resp["rendered"].clone();
+                self.title = rendered.get("t").and_then(Value::as_str).map(String::from);
+                self.tree = ClientTree::new(rendered);
+                return Ok(Outcome::Stayed);
+            }
+            if let Some(to) = resp["live_redirect"]["to"].as_str() {
+                let flash = resp["live_redirect"]["flash"].as_str().map(String::from);
+                return Box::pin(self.follow(to, flash.as_deref())).await;
+            }
+            if let Some(to) = resp["redirect"]["to"].as_str() {
+                return Ok(Outcome::Redirected(to.into()));
+            }
+            // A page of another live session (or of a newer build): LiveView's client loads
+            // it in full instead, which is what this reports.
+            if let (Some("unauthorized" | "stale"), Some(to)) = (resp["reason"].as_str(), &going) {
+                return Ok(Outcome::Redirected(to.clone()));
+            }
+            return Err(format!("join refused: {resp}"));
+        }
+    }
+
+    /// Leaves this view and joins the one at `to`, as the client does for
+    /// `live_redirect` (the page's session token goes with it).
+    async fn follow(&mut self, to: &str, flash: Option<&str>) -> Result<Outcome, String> {
+        let topic = self.topic.clone();
+        let jr = self.join_ref.clone();
+        self.send(Some(jr), &topic, "phx_leave", json!({})).await?;
+        let full = format!("http://{}{to}", self.addr);
+        match self.join(json!({"redirect": full}), flash).await? {
+            Outcome::Stayed => {
+                self.url = to.to_string();
+                Ok(Outcome::Navigated(to.to_string()))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// What a reply (and pushes before it) led to; live navigation is followed.
+    async fn settle(&mut self, resp: Value) -> Result<Outcome, String> {
+        if let Some(d) = resp.get("diff") {
+            self.merge(d.clone());
+        }
+        if let Some(to) = resp["live_redirect"]["to"].as_str() {
+            let flash = resp["live_redirect"]["flash"].as_str().map(String::from);
+            return self.follow(to, flash.as_deref()).await;
+        }
+        if let Some(to) = resp["redirect"]["to"].as_str() {
+            return Ok(Outcome::Redirected(to.into()));
+        }
+        if let Some(to) = resp["live_patch"]["to"].as_str() {
+            self.url = to.to_string();
+            return Ok(Outcome::Patched(to.into()));
+        }
+        if let Some((to, flash)) = self.to_follow.take() {
+            return self.follow(&to, flash.as_deref()).await;
+        }
+        Ok(self.pushed.take().unwrap_or(Outcome::Stayed))
+    }
+
+    /// A `phx-click` with `phx-value-*` values.
+    pub async fn click(&mut self, event: &str, values: &[(&str, &str)]) -> Result<Outcome, String> {
+        let value: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let resp = self.call("event", json!({"type": "click", "event": event, "value": value})).await?;
+        self.settle(resp).await
+    }
+
+    /// A `phx-change` on a form: `form` holds every field, `target` the one
+    /// just changed; fields not yet touched are in `unused`.
+    pub async fn change(&mut self, event: &str, form: &[(&str, &str)], target: &str, unused: &[&str]) -> Result<Outcome, String> {
+        let mut fields: Vec<(String, String)> = unused.iter().map(|u| (format!("_unused_{u}"), String::new())).collect();
+        fields.extend(form.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        let value = fields.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect::<Vec<_>>().join("&");
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": value, "meta": {"_target": target}})).await?;
+        self.settle(resp).await
+    }
+
+    /// A `phx-submit`.
+    pub async fn submit(&mut self, event: &str, form: &[(&str, &str)]) -> Result<Outcome, String> {
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": urlencode(form), "meta": {}})).await?;
+        self.settle(resp).await
+    }
+
+    /// Clicks a `<.navigate to>` link.
+    pub async fn navigate(&mut self, to: &str) -> Result<Outcome, String> {
+        self.follow(to, None).await
+    }
+
+    /// Clicks a `<.patch to>` link.
+    pub async fn patch(&mut self, to: &str) -> Result<Outcome, String> {
+        let url = format!("http://{}{to}", self.addr);
+        let resp = self.call("live_patch", json!({"url": url})).await?;
+        if resp["link_redirect"] == true {
+            return self.follow(to, None).await;
+        }
+        self.url = to.to_string();
+        self.settle(resp).await.map(|o| if o == Outcome::Stayed { Outcome::Patched(to.into()) } else { o })
+    }
+
+    /// Waits for pushed diffs until the HTML satisfies `pred`, following any
+    /// live navigation pushed meanwhile.
+    pub async fn wait_until(&mut self, timeout: Duration, pred: impl Fn(&str) -> bool) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if pred(&self.html()) {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(format!("timed out; the page is {}", self.html()));
+            }
+            let m = self.recv(left).await?;
+            self.on_push(m);
+            if let Some((to, flash)) = self.to_follow.take() {
+                self.follow(&to, flash.as_deref()).await?;
+            }
+        }
+    }
+
+    /// The upload ref (the file input's id) of the file input named `name`.
+    pub fn upload_ref(&self, name: &str) -> Option<String> {
+        attr_after(&self.html(), &format!("name=\"{name}\" accept="), "data-phx-upload-ref").map(String::from)
+    }
+
+    /// Chooses `files` in the file input named `name`, as a `phx-change`
+    /// (`event`) on its form says, and returns their entry refs.
+    pub async fn choose(&mut self, event: &str, name: &str, files: &[TestFile<'_>]) -> Result<Vec<String>, String> {
+        let upload_ref = self.upload_ref(name).ok_or_else(|| format!("no file input named {name}"))?;
+        let mut refs = Vec::new();
+        let metas: Vec<Value> = files
+            .iter()
+            .map(|f| {
+                let r = self.next_file.to_string();
+                self.next_file += 1;
+                refs.push(r.clone());
+                json!({"path": name, "ref": r, "name": f.name, "relative_path": "", "type": f.media_type, "size": f.content.len(), "last_modified": 0})
+            })
+            .collect();
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": "", "meta": {"_target": name}, "uploads": {upload_ref: metas}})).await?;
+        self.settle(resp).await?;
+        Ok(refs)
+    }
+
+    /// The preflight for chosen files: their tokens by entry ref, or the
+    /// errors (entry ref and reason) the server refused them with.
+    pub async fn preflight(&mut self, name: &str, refs: &[String], files: &[TestFile<'_>]) -> Result<Result<Vec<(String, String, usize)>, Vec<(String, String)>>, String> {
+        let upload_ref = self.upload_ref(name).ok_or_else(|| format!("no file input named {name}"))?;
+        let entries: Vec<Value> =
+            refs.iter().zip(files).map(|(r, f)| json!({"ref": r, "name": f.name, "relative_path": "", "type": f.media_type, "size": f.content.len(), "last_modified": 0})).collect();
+        let resp = self.call("allow_upload", json!({"ref": upload_ref, "entries": entries})).await?;
+        if let Some(d) = resp.get("diff") {
+            self.merge(d.clone());
+        }
+        if let Some(errors) = resp["error"].as_array() {
+            return Ok(Err(errors.iter().map(|e| (e[0].as_str().unwrap_or("").to_string(), e[1].as_str().unwrap_or("").to_string())).collect()));
+        }
+        let chunk = resp["config"]["chunk_size"].as_u64().unwrap_or(64_000) as usize;
+        Ok(Ok(refs.iter().map(|r| (r.clone(), resp["entries"][r].as_str().unwrap_or("").to_string(), chunk)).collect()))
+    }
+
+    /// Joins entry `entry_ref`'s `lvu:` channel with `token`, returning
+    /// the channel's join ref.
+    pub async fn join_upload(&mut self, entry_ref: &str, token: &str) -> Result<String, String> {
+        let topic = format!("lvu:{entry_ref}");
+        let jr = self.take_ref();
+        let m = ChanMsg { join_ref: Some(jr.clone()), msg_ref: Some(jr.clone()), topic: topic.clone(), event: "phx_join".into(), payload: json!({"token": token}) };
+        self.ws.send(Message::Text(m.encode().into())).await.map_err(|e| e.to_string())?;
+        loop {
+            let r = self.recv(TIMEOUT).await?;
+            if r.topic == topic && r.msg_ref.as_deref() == Some(jr.as_str()) {
+                return if r.payload["status"] == "ok" { Ok(jr) } else { Err(format!("upload join refused: {}", r.payload["response"])) };
+            }
+            self.on_push(r);
+        }
+    }
+
+    /// Sends one chunk on an upload's channel, as a binary frame, and waits
+    /// for its reply.
+    pub async fn send_chunk(&mut self, entry_ref: &str, join_ref: &str, data: &[u8]) -> Result<(), String> {
+        let topic = format!("lvu:{entry_ref}");
+        let r = self.take_ref();
+        let push = crate::core::upload::BinaryPush { join_ref: join_ref.into(), msg_ref: r.clone(), topic: topic.clone(), event: "chunk".into(), payload: data.to_vec() };
+        self.ws.send(Message::Binary(crate::core::upload::encode_binary(&push).into())).await.map_err(|e| e.to_string())?;
+        loop {
+            let m = self.recv(TIMEOUT).await?;
+            if m.topic == topic && m.msg_ref.as_deref() == Some(r.as_str()) {
+                return if m.payload["status"] == "ok" { Ok(()) } else { Err(format!("chunk refused: {}", m.payload["response"])) };
+            }
+            self.on_push(m);
+        }
+    }
+
+    /// Reports an entry's progress (0 to 100), as the client does after
+    /// each chunk.
+    pub async fn progress(&mut self, name: &str, entry_ref: &str, progress: u64) -> Result<(), String> {
+        let upload_ref = self.upload_ref(name).ok_or_else(|| format!("no file input named {name}"))?;
+        let resp = self.call("progress", json!({"event": null, "ref": upload_ref, "entry_ref": entry_ref, "progress": progress})).await?;
+        self.settle(resp).await.map(|_| ())
+    }
+
+    /// Uploads `files` through the file input named `name`, as the client
+    /// does: chooses them (`event` is its form's `phx-change`), preflights
+    /// them, and sends each in chunks on its own channel, with progress.
+    /// `Err` holds the preflight's refusals (entry ref and reason).
+    pub async fn upload(&mut self, event: &str, name: &str, files: &[TestFile<'_>]) -> Result<Result<(), Vec<(String, String)>>, String> {
+        let refs = self.choose(event, name, files).await?;
+        let tokens = match self.preflight(name, &refs, files).await? {
+            Ok(t) => t,
+            Err(errors) => return Ok(Err(errors)),
+        };
+        for ((entry_ref, token, chunk), f) in tokens.iter().zip(files) {
+            let jr = self.join_upload(entry_ref, token).await?;
+            let total = f.content.len().max(1);
+            let mut sent = 0;
+            for part in f.content.chunks(*chunk) {
+                self.send_chunk(entry_ref, &jr, part).await?;
+                sent += part.len();
+                self.progress(name, entry_ref, (sent * 100 / total) as u64).await?;
+            }
+            if f.content.is_empty() {
+                self.progress(name, entry_ref, 100).await?;
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// A heartbeat, answered by the server.
+    pub async fn heartbeat(&mut self) -> Result<(), String> {
+        let r = self.send(None, "phoenix", "heartbeat", json!({})).await?;
+        loop {
+            let m = self.recv(TIMEOUT).await?;
+            if m.topic == "phoenix" && m.msg_ref.as_deref() == Some(r.as_str()) {
+                return if m.payload["status"] == "ok" { Ok(()) } else { Err(m.payload.to_string()) };
+            }
+            self.on_push(m);
+        }
+    }
+}

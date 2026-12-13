@@ -1,0 +1,12 @@
+<h1>{t("auth-title-reset")}</h1>
+<p :if={@link_problem.is_some()} class="error" role="alert">{@link_problem.as_deref().unwrap_or("")}</p>
+<p :if={@link_problem.is_some()}><.navigate to={&paths::forgot()}>{t("auth-forgot-link")}</.navigate></p>
+<p :if={@link_problem.is_none()} class="muted">{t("auth-reset-help")}</p>
+<form :if={@link_problem.is_none()} method="post" action={paths::reset()} phx-change="validate" phx-submit="reset" phx-trigger-action={@trigger}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <input type="hidden" name="token" value={&@token}>
+  <.form_problem form={&@form}/>
+  <.input form={&@form} name="password" label={t("auth-field-new-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <button>{t("auth-reset-button")}</button>
+</form>

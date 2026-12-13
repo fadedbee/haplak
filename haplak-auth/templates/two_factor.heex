@@ -1,0 +1,46 @@
+<h1>{t("auth-2fa-heading")}</h1>
+<p :if={@required} class="error" role="alert">{t("auth-2fa-required")}</p>
+<p :if={@problem.is_some()} class="error" role="alert">{@problem.as_deref().unwrap_or("")}</p>
+<p :if={@notice.is_some()} class="notice" role="status">{@notice.as_deref().unwrap_or("")}</p>
+
+<section :if={!@codes.is_empty()} id="recovery-codes">
+  <h2>{t("auth-2fa-codes-heading")}</h2>
+  <p>{t("auth-2fa-codes-help")}</p>
+  <ul class="codes">
+    <li :for={c <- &@codes} :key={c.clone()}><code>{c.as_str()}</code></li>
+  </ul>
+</section>
+
+<section :if={!@on && @qr.is_none()} id="begin">
+  <p class="muted">{t("auth-2fa-help")}</p>
+  <form phx-submit="begin">
+    <label>{t("auth-field-current-password")} <input type="password" name="password" required autocomplete="current-password"></label>
+    <button>{t("auth-2fa-begin")}</button>
+  </form>
+</section>
+
+<section :if={@qr.is_some()} id="enrol">
+  <p>{t("auth-2fa-scan")}</p>
+  <div class="qr">{@qr.clone().unwrap_or(Safe(String::new()))}</div>
+  <p class="muted">{t("auth-2fa-type-in")} <code id="secret">{@secret.as_deref().unwrap_or("")}</code></p>
+  <form phx-submit="confirm">
+    <label>{t("auth-field-code")} <input name="code" required autocomplete="one-time-code" inputmode="numeric" maxlength="6"></label>
+    <button>{t("auth-2fa-confirm")}</button>
+  </form>
+</section>
+
+<section :if={@on} id="on">
+  <p>{t("auth-2fa-is-on")}</p>
+  <p :if={@left <= 2} class="error">{t("auth-2fa-codes-left", count = @left)}</p>
+  <p :if={@left > 2} class="muted">{t("auth-2fa-codes-left", count = @left)}</p>
+  <form phx-submit="recovery">
+    <label>{t("auth-field-current-password")} <input type="password" name="password" required autocomplete="current-password"></label>
+    <label>{t("auth-field-code")} <input name="code" required autocomplete="one-time-code" inputmode="numeric" maxlength="6"></label>
+    <button name="do" value="recovery">{t("auth-2fa-new-codes")}</button>
+  </form>
+  <form phx-submit="disable">
+    <label>{t("auth-field-current-password")} <input type="password" name="password" required autocomplete="current-password"></label>
+    <label>{t("auth-field-code")} <input name="code" required autocomplete="one-time-code" inputmode="numeric" maxlength="6"></label>
+    <button>{t("auth-2fa-disable")}</button>
+  </form>
+</section>

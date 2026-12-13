@@ -1,0 +1,4 @@
+# The book's pages fit 76 columns of code. Format the stages with plain
+# `cargo fmt` here: never `cargo fmt --all`, which follows the path dependencies into
+# the framework's own crates and reformats them.
+max_width = 76

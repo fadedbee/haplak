@@ -1,0 +1,419 @@
+//! A small app served on a real socket, driven through the protocol by the
+//! test client as the JavaScript client would drive it.
+
+use haplak_view::testing::{LiveClient, Outcome, http};
+use haplak_view::{Form, Live, Message, LiveContext, LiveSession, LiveView, Mailbox, Params, Refusal, Rendered, Session, SessionCookie, Template};
+use std::any::Any;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The app's shared state: the mailboxes of mounted counters, so the test
+/// can push to them.
+#[derive(Default)]
+struct Demo {
+    counters: Mutex<Vec<Mailbox>>,
+    reports: haplak_view::MemoryReporter,
+}
+
+/// A letter that makes the counter panic.
+struct Boom;
+
+#[derive(Clone)]
+struct Tick(u64);
+
+struct Counter {
+    count: u64,
+}
+
+#[derive(Template)]
+#[template("tests/counter.heex")]
+struct CounterPage {
+    count: u64,
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for Counter {
+    async fn mount(ctx: &mut LiveContext<Demo>, _params: &Params) -> Result<Self, Refusal> {
+        if let Some(m) = ctx.mailbox() {
+            ctx.state().counters.lock().unwrap().push(m);
+        }
+        ctx.set_title("Count 0");
+        Ok(Counter { count: 0 })
+    }
+
+    async fn handle_event(&mut self, ctx: &mut LiveContext<Demo>, event: &str, params: &Params) {
+        match event {
+            "inc" => {
+                self.count += params.value("by").parse::<u64>().unwrap_or(0);
+                ctx.set_title(format!("Count {}", self.count));
+            }
+            "go" => {
+                ctx.put_flash("info", Message::new("Hello from the counter"));
+                ctx.push_navigate("/form");
+            }
+            "boom" => panic!("the counter blew up at {}", self.count),
+            _ => {}
+        }
+    }
+
+    async fn handle_info(&mut self, _ctx: &mut LiveContext<Demo>, message: Box<dyn Any + Send>) {
+        if message.is::<Boom>() {
+            panic!("a letter blew the counter up");
+        }
+        if let Ok(t) = message.downcast::<Tick>() {
+            self.count = t.0;
+        }
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        CounterPage { count: self.count }.render(ctx.lang())
+    }
+}
+
+struct FormView {
+    form: Form,
+    saved: Option<String>,
+}
+
+#[derive(Template)]
+#[template("tests/form.heex")]
+struct FormPage<'a> {
+    info: Option<String>,
+    saved: Option<&'a str>,
+    form: &'a Form,
+}
+
+impl FormView {
+    fn check(&mut self) {
+        if self.form.trimmed("name").len() < 3 {
+            self.form.set_error("name", Message::new("at least 3 letters"));
+        }
+    }
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for FormView {
+    async fn mount(_ctx: &mut LiveContext<Demo>, _params: &Params) -> Result<Self, Refusal> {
+        Ok(FormView { form: Form::new(), saved: None })
+    }
+
+    async fn handle_params(&mut self, _ctx: &mut LiveContext<Demo>, params: &Params) {
+        self.saved = params.get("saved").map(String::from);
+    }
+
+    async fn handle_event(&mut self, ctx: &mut LiveContext<Demo>, event: &str, params: &Params) {
+        self.form.update(params, event == "save");
+        self.check();
+        if event == "save" && !self.form.has_errors() {
+            let name = self.form.trimmed("name").to_string();
+            self.form.reset();
+            ctx.push_patch(format!("/form?saved={name}"));
+        }
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        FormPage { info: ctx.flash().info().map(|m| ctx.t(m)), saved: self.saved.as_deref(), form: &self.form }.render(ctx.lang())
+    }
+}
+
+struct Private {
+    user: String,
+}
+
+#[derive(Template)]
+#[template("tests/private.heex")]
+struct PrivatePage<'a> {
+    user: &'a str,
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for Private {
+    async fn mount(ctx: &mut LiveContext<Demo>, _params: &Params) -> Result<Self, Refusal> {
+        Ok(Private { user: ctx.session().get("user").cloned().unwrap_or_default() })
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        PrivatePage { user: &self.user }.render(ctx.lang())
+    }
+}
+
+/// Shows how many WebSockets are open, read again every 10 ms.
+#[derive(Template)]
+#[template("tests/connections.heex")]
+struct Connections {
+    count: usize,
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for Connections {
+    async fn mount(ctx: &mut LiveContext<Demo>, _params: &Params) -> Result<Self, Refusal> {
+        ctx.send_interval(Duration::from_millis(10), Tick(0));
+        Ok(Connections { count: ctx.open_connections() })
+    }
+
+    async fn handle_info(&mut self, ctx: &mut LiveContext<Demo>, message: Box<dyn Any + Send>) {
+        if message.is::<Tick>() {
+            self.count = ctx.open_connections();
+        }
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        Template::render(self, ctx.lang())
+    }
+}
+
+/// The private session's app layout, around each of its views.
+#[derive(Template)]
+#[template("tests/shell.heex")]
+struct Shell<'a> {
+    user: &'a str,
+    inner: Rendered,
+}
+
+const SECRET: &[u8] = b"a test secret";
+
+fn sessions() -> SessionCookie {
+    SessionCookie::new(SECRET, "s")
+}
+
+/// The `Cookie` request header for a session as `user`.
+fn logged_in(user: &str) -> String {
+    let [(_, set)] = sessions().put(&[("user", user)]);
+    set.split(';').next().unwrap().to_string()
+}
+
+async fn serve() -> (SocketAddr, Arc<Demo>) {
+    let state = Arc::new(Demo::default());
+    let live = Live::new(state.clone(), SECRET)
+        .session_cookie(sessions())
+        .reporter(state.reports.clone())
+        .who(|s: &Session| s.get("user").cloned())
+        .live_session(LiveSession::new("public").live::<Counter>("/counter").live::<FormView>("/form").live::<Connections>("/connections"))
+        .live_session(
+            LiveSession::new("private")
+                .on_mount(|s: &Session, _: &Demo| if s.contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/counter".into())) })
+                .layout(|ctx: &LiveContext<Demo>, inner| Shell { user: ctx.session().get("user").map_or("", String::as_str), inner }.render(ctx.lang()))
+                .live::<Private>("/private"),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // The app's own routes: one panics, one answers with a bare status, one says why.
+    let more = axum::Router::new()
+        .route("/explode", axum::routing::get(|| async {
+            if true {
+                panic!("kaboom");
+            }
+            "unreachable"
+        }))
+        .route("/gone", axum::routing::get(|| async { axum::http::StatusCode::GONE }))
+        .route("/busy", axum::routing::get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy\n") }));
+    tokio::spawn(async move { axum::serve(listener, live.router_with(more)).await });
+    (addr, state)
+}
+
+#[tokio::test]
+async fn the_first_render_is_a_whole_page_with_the_tokens_to_join_by() {
+    let (addr, _) = serve().await;
+    let page = http(addr, "GET", "/counter", None, &[]).await.unwrap();
+    assert_eq!(page.status, 200);
+    for part in ["<title>Count 0</title>", "<meta name=\"csrf-token\" content=\"", "data-phx-main data-phx-session=\"", "Count: <b>0</b>", "<script defer src=\"/haplak-view/phoenix_live_view.min-"] {
+        assert!(page.body.contains(part), "{part:?} missing from {}", page.body);
+    }
+    // The scripts are fingerprinted, so kept for a year.
+    let src = &page.body[page.body.find("/haplak-view/phoenix_live_view.min-").unwrap()..];
+    let src = &src[..src.find('"').unwrap()];
+    let js = http(addr, "GET", src, None, &[]).await.unwrap();
+    assert!(js.status == 200 && js.body.contains("1.2.0-rc.0"));
+    assert_eq!((js.header("content-type"), js.header("cache-control")), (Some("text/javascript; charset=utf-8"), Some("public, max-age=31536000, immutable")));
+    // Compressed when the browser accepts it.
+    for (accept, encoding) in [("gzip, deflate, br", Some("br")), ("gzip", Some("gzip")), ("identity", None)] {
+        let (head, body) = raw_get(addr, src, accept).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let got = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-encoding: ").map(String::from));
+        assert_eq!(got.as_deref(), encoding, "{accept}");
+        let mut plain = Vec::new();
+        match encoding {
+            Some("br") => brotli::BrotliDecompress(&mut &body[..], &mut plain).unwrap(),
+            Some(_) => std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&body[..]), &mut plain).map(|_| ()).unwrap(),
+            None => plain = body.clone(),
+        }
+        assert_eq!(String::from_utf8(plain).unwrap(), js.body, "{accept}");
+        if encoding.is_some() {
+            assert!(body.len() * 3 < js.body.len(), "{accept}: {} of {} bytes", body.len(), js.body.len());
+        }
+    }
+    // live_session checks run over HTTP too.
+    assert_eq!(http(addr, "GET", "/private", None, &[]).await.unwrap().location(), Some("/counter"));
+    let private = http(addr, "GET", "/private", Some(&logged_in("ann")), &[]).await.unwrap();
+    assert!(private.body.contains("<main><p class=\"who\">Logged in as ann</p><p>Hello, ann.</p></main>"), "{}", private.body);
+    let forged = logged_in("ann").replacen("s=", "s=x", 1);
+    assert_eq!(http(addr, "GET", "/private", Some(&forged), &[]).await.unwrap().location(), Some("/counter"));
+}
+
+#[tokio::test]
+async fn events_change_the_page_and_only_the_change_is_sent() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert!(c.html().contains("Count: <b>0</b>"));
+    assert_eq!(c.title(), Some("Count 0"));
+    assert_eq!(c.click("inc", &[("by", "2")]).await.unwrap(), Outcome::Stayed);
+    assert!(c.html().contains("Count: <b>2</b>"), "{}", c.html());
+    assert_eq!(c.title(), Some("Count 2"));
+    c.heartbeat().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_server_pushes_changes_from_elsewhere() {
+    let (addr, state) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    let mailbox = state.counters.lock().unwrap().last().cloned().unwrap();
+    mailbox.send(Tick(42)).unwrap();
+    c.wait_until(Duration::from_secs(5), |h| h.contains("Count: <b>42</b>")).await.unwrap();
+    // Once the view has gone, its mailbox says so.
+    c.navigate("/form").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(mailbox.send(Tick(1)).is_err());
+}
+
+#[tokio::test]
+async fn navigation_carries_flash_and_forms_validate_as_you_type() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert_eq!(c.click("go", &[]).await.unwrap(), Outcome::Navigated("/form".into()));
+    assert!(c.html().contains("<p class=\"info\">Hello from the counter</p>"), "{}", c.html());
+
+    // An untouched field shows no error; a touched one does.
+    c.change("validate", &[("name", "")], "name", &["name"]).await.unwrap();
+    assert!(!c.html().contains("class=\"error\""), "{}", c.html());
+    c.change("validate", &[("name", "Bo")], "name", &[]).await.unwrap();
+    assert!(c.html().contains("<span class=\"error\">at least 3 letters</span>"), "{}", c.html());
+    assert!(c.html().contains("value=\"Bo\""));
+
+    assert_eq!(c.submit("save", &[("name", "Bob")]).await.unwrap(), Outcome::Patched("/form?saved=Bob".into()));
+    assert!(c.html().contains("Saved Bob") && !c.html().contains("class=\"error\""), "{}", c.html());
+    assert_eq!(c.patch("/form?saved=Cy").await.unwrap(), Outcome::Patched("/form?saved=Cy".into()));
+    assert!(c.html().contains("Saved Cy"));
+}
+
+#[tokio::test]
+async fn another_live_session_needs_a_full_page_load() {
+    let (addr, _) = serve().await;
+    let ann = logged_in("ann");
+    let mut c = LiveClient::connect(addr, "/counter", Some(&ann)).await.unwrap();
+    // The join is refused ("unauthorized"), so the client loads the page in full instead.
+    assert_eq!(c.navigate("/private").await.unwrap(), Outcome::Redirected("/private".into()));
+    // Connected, the session comes from the upgrade's cookie, and the app
+    // layout is part of the live render.
+    let p = LiveClient::connect(addr, "/private", Some(&ann)).await.unwrap();
+    assert!(p.html().contains("<main><p class=\"who\">Logged in as ann</p><p>Hello, ann.</p></main>"), "{}", p.html());
+}
+
+#[tokio::test]
+async fn sockets_from_other_sites_or_without_a_token_are_refused() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (addr, _) = serve().await;
+    let page = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+    let i = page.find("csrf-token\" content=\"").unwrap() + "csrf-token\" content=\"".len();
+    let csrf = &page[i..i + page[i..].find('"').unwrap()];
+    let attempt = |origin: &str, token: &str| {
+        let mut req = format!("ws://{addr}/live/websocket?_csrf_token={token}&vsn=2.0.0").into_client_request().unwrap();
+        req.headers_mut().insert("Origin", origin.parse().unwrap());
+        tokio_tungstenite::connect_async(req)
+    };
+    assert!(attempt(&format!("http://{addr}"), csrf).await.is_ok());
+    assert!(attempt("http://evil.example", csrf).await.is_err(), "another origin");
+    assert!(attempt(&format!("http://{addr}"), "forged").await.is_err(), "a bad CSRF token");
+}
+
+#[tokio::test]
+async fn views_can_count_the_open_websockets_on_a_timer() {
+    let (addr, _) = serve().await;
+    let mut a = LiveClient::connect(addr, "/connections", None).await.unwrap();
+    assert!(a.html().contains("<p>1 open</p>"), "{}", a.html());
+    let b = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    a.wait_until(Duration::from_secs(5), |h| h.contains("<p>2 open</p>")).await.unwrap();
+    drop(b);
+    a.wait_until(Duration::from_secs(5), |h| h.contains("<p>1 open</p>")).await.unwrap();
+}
+
+/// A GET with `Accept-Encoding`, as raw bytes: the head, and the body (the
+/// server closes the connection, so no chunking).
+async fn raw_get(addr: SocketAddr, path: &str, accept: &str) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept-Encoding: {accept}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    (String::from_utf8_lossy(&raw[..end]).into_owned(), raw[end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn errors_get_a_page_in_the_layout_and_panics_are_reported() {
+    let (addr, state) = serve().await;
+    // An unknown path, and a bare status from a handler: haplak-view's page.
+    for (path, status, says) in [("/nowhere", 404, "There&#39;s no such page."), ("/gone", 410, "There&#39;s no such page.")] {
+        let r = http(addr, "GET", path, None, &[]).await.unwrap();
+        assert_eq!(r.status, status, "{path}");
+        assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"), "{path}");
+        assert_eq!(r.header("cache-control"), Some("no-store"), "{path}");
+        assert!(r.body.contains("<!doctype html>") && r.body.contains("<title>Error</title>") && r.body.contains(says), "{path}: {}", r.body);
+    }
+    // In the visitor's language.
+    let fr = http_with(addr, "/nowhere", "Accept-Language: fr").await;
+    assert!(fr.contains("Cette page n&#39;existe pas."), "{fr}");
+    // A reply that says why is left alone.
+    let busy = http(addr, "GET", "/busy", None, &[]).await.unwrap();
+    assert_eq!((busy.status, busy.body.as_str()), (503, "busy\n"));
+    assert!(state.reports.reports().is_empty());
+
+    // A panicking handler: a 500 page, and a report, with the path and who.
+    let r = http(addr, "GET", "/explode?token=secret", Some(&logged_in("ann")), &[]).await.unwrap();
+    assert_eq!(r.status, 500);
+    assert!(r.body.contains("Something went wrong. It has been reported."), "{}", r.body);
+    let reports = state.reports.reports();
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report.panic.message, "kaboom");
+    assert!(report.panic.location.as_deref().is_some_and(|l| l.contains("socket.rs")), "{report:?}");
+    assert!(!report.panic.backtrace.is_empty());
+    assert_eq!((report.path.as_deref(), report.route.as_deref(), report.user.as_deref()), (Some("/explode"), Some("/explode"), Some("ann")), "never the query");
+    assert!(report.journal("test").starts_with("test: panicked at "));
+}
+
+#[tokio::test]
+async fn a_view_that_panics_is_rejoined_and_the_socket_lives_on() {
+    let (addr, state) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    c.click("inc", &[("by", "2")]).await.unwrap();
+    // The event panics: the client is told, the view dropped, the socket kept.
+    assert_eq!(c.click("boom", &[]).await, Err(format!("event: {}", haplak_view::testing::CRASHED)));
+    let reports = state.reports.reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].panic.message, "the counter blew up at 2");
+    assert_eq!((reports[0].path.as_deref(), reports[0].route.as_deref()), (Some("/counter"), Some("/counter")));
+    c.heartbeat().await.unwrap();
+    // Joining again mounts it afresh, on the same socket.
+    assert_eq!(c.rejoin().await, Ok(Outcome::Stayed));
+    assert!(c.html().contains("Count: <b>0</b>"), "{}", c.html());
+    c.click("inc", &[("by", "3")]).await.unwrap();
+    assert!(c.html().contains("Count: <b>3</b>"));
+    // A letter that panics is reported too, and the view goes the same way.
+    let mailbox = state.counters.lock().unwrap().last().cloned().unwrap();
+    let _ = mailbox.send(Boom);
+    assert!(c.click("inc", &[("by", "1")]).await.is_err(), "the view has gone");
+    assert_eq!(state.reports.reports().len(), 2);
+    assert_eq!(state.reports.reports()[1].panic.message, "a letter blew the counter up");
+    assert_eq!(c.rejoin().await, Ok(Outcome::Stayed));
+}
+
+/// A GET with one extra header, as text.
+async fn http_with(addr: SocketAddr, path: &str, header: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{header}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    String::from_utf8_lossy(&raw).into_owned()
+}

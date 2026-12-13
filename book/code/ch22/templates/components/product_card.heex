@@ -1,0 +1,5 @@
+<img :if={@product.picture_path().is_some()} class="thumbnail" alt=""
+     src={@product.picture_path().unwrap_or_default()}>
+<.navigate to={&paths::product(&@product.code)}>{&@product.name}</.navigate>
+<span class="price">{@product.price()}</span>
+<span class="muted">{t("app-in-stock", count = @product.stock)}</span>

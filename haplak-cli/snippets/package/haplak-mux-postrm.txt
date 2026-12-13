@@ -1,0 +1,14 @@
+#!/bin/sh
+# haplak-mux's postrm, written by `haplak package --mux`. Purged, its config
+# and firewall go (the firewall table is deleted: the host's own firewall, if
+# any, is left as it was).
+set -e
+[ -d /run/systemd/system ] && systemctl daemon-reload || true
+if [ "$1" = purge ]; then
+    if [ -f /etc/haplak/haplak-mux/firewall.nft ] && command -v nft >/dev/null; then
+        nft delete table inet haplak 2>/dev/null || true
+        sed -i '\#/etc/haplak/haplak-mux/firewall.nft#d' /etc/nftables.conf 2>/dev/null || true
+    fi
+    rm -rf /etc/haplak/haplak-mux
+fi
+exit 0

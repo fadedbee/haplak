@@ -1,0 +1,45 @@
+# The Haplak book. Its listings come from book/code (filters/include.lua).
+title: "Building Fault-Tolerant Web Applications with Haplak"
+subtitle: "Live Pages, a Replicated Database and Consensus in One Rust Binary"
+author: "fadedbee"
+# The book's version is the haplak crate's, shown on the title page (with the build's date
+# while it's a draft).
+version_from: ../haplak/Cargo.toml
+draft: true
+lang: en-GB
+
+# The book's terms: all rights reserved (decided 2026-12-12), unlike the framework's code.
+# `rights` is the EPUB's metadata; `include-before` prints the notice after the title page.
+rights: "Copyright © 2026 fadedbee. All rights reserved."
+include-before: |
+  Copyright © 2026 fadedbee. All rights reserved. You may read this book, but not copy,
+  share or adapt it, in whole or in part, without the author's permission. The shop's code
+  (the stages the listings come from) is not covered by this notice: it is under the MIT No
+  Attribution licence (MIT-0), given in the Preface.
+
+  Haplak itself, the framework the book is about, is free software, licensed under the MIT
+  licence or the Apache License, Version 2.0, at your option.
+
+# Feature toggles (read by the Makefile).
+toc: true      # a table of contents (all formats)
+index: true    # a back-of-book index (PDF only, via makeindex)
+
+# Print-on-demand: which market editions to build, and the trim per market, in inches.
+print: true
+countries: UK US
+trim_US: 7 9.1875   # O'Reilly's computing trim
+trim_UK: 7 9.1875
+
+# LaTeX / PDF appearance (Pandoc XeLaTeX template variables).
+documentclass: book
+# Chapters numbered (and appendices lettered, after the first appendix's \appendix), but
+# not their sections, as O'Reilly's books are; the Preface is unnumbered.
+numbersections: true
+secnumdepth: 0
+fontsize: 10pt
+mainfont: "DejaVu Serif"
+monofont: "DejaVu Sans Mono"
+monofontoptions: "Scale=0.85"
+# The reading PDFs' text is as wide as the printed page's (5.5 in), so listings break alike.
+geometry:
+  - textwidth=5.5in

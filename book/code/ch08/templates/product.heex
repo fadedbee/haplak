@@ -1,0 +1,27 @@
+<p>
+  <.navigate to={&paths::products()}>{t("app-product-back")}</.navigate>
+</p>
+<h1>{&@product.name}</h1>
+<p class="price">{@product.price()}</p>
+<p>{&@product.description}</p>
+<p :if={@admin}>
+  <.navigate to={&paths::edit_product(&@product.code)}>
+    {t("app-product-edit")}
+  </.navigate>
+</p>
+<p :if={@product.discontinued} class="muted" id="stock">
+  {t("app-product-discontinued")}
+</p>
+<p :if={!@product.discontinued} class="muted" id="stock">
+  {t("app-in-stock", count = @product.stock)}
+</p>
+<form :if={!@product.discontinued} method="post"
+      action={paths::add_to_basket()}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <input type="hidden" name="code" value={&@product.code}>
+  <button disabled={@product.stock == 0}>{t("app-basket-add")}</button>
+</form>
+<p :if={@problem.is_some()} class="error" role="alert">
+  {@problem.clone()}
+</p>
+

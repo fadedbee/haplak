@@ -1,0 +1,18 @@
+[package]
+name = "haplak-view-macros"
+version = "0.1.0"
+edition.workspace = true
+description = "#[derive(Template)] for haplak-view: compiles HEEx-like template files"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+fluent-syntax = "0.12.0"
+proc-macro-crate = "3"
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+sha2 = "0.10"
+syn = { version = "2.0.119", features = ["full", "visit-mut"] }

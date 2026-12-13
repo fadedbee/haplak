@@ -1,0 +1,5 @@
+{t("auth-mail-hello", name = @name)}
+
+{@body}
+
+{t("auth-mail-2fa-end")}

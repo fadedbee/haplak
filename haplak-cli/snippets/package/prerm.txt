@@ -1,0 +1,8 @@
+#!/bin/sh
+# {{package}}'s prerm, written by `haplak package`: stops it when it's removed
+# (an upgrade restarts it in postinst instead).
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now --quiet {{package}} || true
+fi
+exit 0

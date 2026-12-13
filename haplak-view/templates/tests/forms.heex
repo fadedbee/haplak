@@ -1,0 +1,7 @@
+<.flash_group flash={@flash}/>
+<form :for={(key, label) <- @kinds} :key={key} :let={f = @forms.get(key)} phx-submit="save">
+  <.form_problem form={f}/>
+  <.input form={f} name="amount" label={label} required inputmode="decimal" data-kind={*key}/>
+  <.input form={f} name="memo" maxlength="200"/>
+</form>
+<p :let={n = @kinds.len()}>{n} forms</p>

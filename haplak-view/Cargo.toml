@@ -1,0 +1,51 @@
+[package]
+name = "haplak-view"
+version = "0.1.0"
+edition.workspace = true
+description = "A Phoenix LiveView server in Rust, for the unmodified LiveView JavaScript client"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[features]
+# The protocol-level test client (haplak_view::testing).
+testing = ["dep:tokio-tungstenite"]
+
+[dependencies]
+async-trait = "0.1"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.22"
+fixed_decimal = "0.7.3"
+fluent-bundle = "0.16.0"
+fluent-syntax = "0.12.0"
+icu_calendar = "2.4.0"
+icu_datetime = "2.4.0"
+icu_decimal = "2.4.0"
+icu_locale_core = "2.4.0"
+# Formatters shared between threads.
+icu_provider = { version = "2.4.0", features = ["sync"] }
+icu_time = "2.4.0"
+intl-memoizer = "0.5.3"
+jiff = "0.2.39"
+haplak-message = { path = "../haplak-message", version = "0.1.0" }
+unic-langid = "0.9.6"
+writeable = "0.6"
+getrandom = "0.3"
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
+futures-util = "0.3"
+ring = "0.17.14"
+haplak-view-macros = { path = "../haplak-view-macros", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
+tokio-tungstenite = { version = "0.30", optional = true }
+brotli = "9.1.3"
+flate2 = "1.1.11"
+
+[dev-dependencies]
+# The tests use the protocol-level test client.
+haplak-view = { path = ".", features = ["testing"] }
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

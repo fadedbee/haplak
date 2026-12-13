@@ -1,0 +1,18 @@
+<h1>{t("app-forget-heading")}</h1>
+<p>{t("app-forget-what")}</p>
+<ul>
+  <li>{t("app-forget-email")}</li>
+  <li>{t("app-forget-addresses")}</li>
+  <li>{t("app-forget-account")}</li>
+  <li>{t("app-forget-orders")}</li>
+</ul>
+<p class="muted">{t("app-forget-kept")}</p>
+<form method="post" action={paths::forget()}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <label for="confirm">{t("app-forget-confirm")}</label>
+  <input id="confirm" name="confirm" autocomplete="off" required>
+  <p :if={@problem.is_some()} class="error" role="alert">
+    {@problem.clone()}
+  </p>
+  <button>{t("app-forget-button")}</button>
+</form>

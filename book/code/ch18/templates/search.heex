@@ -1,0 +1,16 @@
+<h1>{t("app-search-heading")}</h1>
+<form method="get" action={paths::search()} phx-change="search"
+      phx-submit="search">
+  <label for="q">{t("app-search-label")}</label>
+  <input id="q" name="q" type="search" value={&@query} autocomplete="off"
+         placeholder={t("app-search-example")} phx-debounce="200">
+</form>
+<p :if={!@query.is_empty() && @found.is_empty()}>{t("app-search-none")}</p>
+<p :if={!@found.is_empty()} class="muted">
+  {t("app-search-found", count = @found.len())}
+</p>
+<ul class="products">
+  <li :for={p <- &@found} :key={p.code.clone()}>
+    <.product_card product={p}/>
+  </li>
+</ul>

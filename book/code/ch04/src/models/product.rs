@@ -1,0 +1,31 @@
+//! A product the shop sells.
+
+use haplak::view::Money;
+use serde::{Deserialize, Serialize};
+
+// ANCHOR: product
+/// A product the shop sells.
+#[haplak::model(table_id = 1, version = 1)] // <1>
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] // <2>
+pub struct Product {
+    /// Its code, on its label and in its address: `brown-betty-4`.
+    #[primary_key] // <3>
+    pub code: String,
+    pub name: String,
+    /// Its price, in pence.
+    #[index] // <4>
+    pub price_pence: u64,
+    /// How many the shop has.
+    pub stock: u32,
+    pub description: String,
+}
+// ANCHOR_END: product
+
+// ANCHOR: price
+impl Product {
+    /// Its price, shown in the viewer's language: `£24.00`.
+    pub fn price(&self) -> Money {
+        Money::gbp(self.price_pence as i64)
+    }
+}
+// ANCHOR_END: price

@@ -1,0 +1,4 @@
+Hello {@name} & <friends>,
+
+You have {@count} "messages", {format!("{}!", @name)}
+{t("view-rate-limited", secs = 2)}

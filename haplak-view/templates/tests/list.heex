@@ -1,0 +1,8 @@
+<h1 class="title">{@title}</h1>
+<ul>
+<li :for={item <- @items} :key={item.id} :if={item.shown} class={item.class}>{item.name}: <.badge count={item.count}/></li>
+</ul>
+<p :if={@items.is_empty()}>Nothing yet.</p>
+<input name="q" value={@query} disabled={@busy}>
+<.navigate to={&format!("/items/{}", @title)}>More & more</.navigate>
+<style>p { color: red }</style>

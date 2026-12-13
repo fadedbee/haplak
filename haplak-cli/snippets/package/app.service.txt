@@ -1,0 +1,31 @@
+# {{package}}: one node of its cluster, run by systemd. Installed by its
+# package, written by `haplak package`.
+[Unit]
+Description={{package}}, one node of its cluster
+After=network-online.target{{after}}
+Wants=network-online.target
+
+[Service]
+User={{package}}
+Group={{package}}
+ExecStart=/usr/bin/{{package}} --config /etc/haplak/{{package}}/config.json
+# Its data, in /var/lib/haplak/{{package}}: made for it, and only it may read it.
+StateDirectory=haplak/{{package}}
+StateDirectoryMode=0700
+{{capabilities}}
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+{{resources}}
+# Stopped as Ctrl-C stops it (it finishes what it's doing); started again
+# if it fails.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

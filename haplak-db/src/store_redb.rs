@@ -1,0 +1,590 @@
+//! The redb [`Store`] (used by the applier, inside one write transaction) and [`Snapshot`]
+//! (a read transaction, for transactions running on this node).
+//!
+//! Tables, all prefixed `haplak_db:` so an app may keep its own in the same file:
+//!
+//! | Table | Key | Value |
+//! |---|---|---|
+//! | `meta` | `"format"`, `"next_slot"`, `"next_index"`, `"last_time"` (the last applied slot's effective time), `"aborted_from"` (the first slot `aborted` covers) | `u64` |
+//! | `table_versions` | `rows:<model>` or `index:<model>:<name>` | the highest version written |
+//! | `rows:<model>` | encoded primary key | the row ([`crate::core::rowcodec`]) |
+//! | `index:<model>:<name>` (multimap) | encoded secondary key | primary keys |
+//! | `schema` | model id | its definition (JSON) |
+//! | `schema_history` | (model id, version) | every definition recorded (JSON), for tools |
+//! | `aborted` | slot | the positions (`u32`s, big-endian) of the slot's commands that did not commit, if any (duplicates aside) |
+//! | `digest` | `"rolling"` | the rolling digest after `next_slot` slots (32 bytes) |
+//! | `outcomes` | the command's key | its slot, index and outcome (JSON) |
+//! | `outcome_order` | global index | the command's key (to forget the oldest) |
+//!
+//! The core's traits cannot fail, so a redb error is kept (the first one) and reads return
+//! nothing after it. Whoever uses the store must check [`RedbStore::error`] before
+//! committing, and abandon the transaction if there is one: decisions taken after an error
+//! are never committed.
+
+use crate::core::envelope::{KeyRange, TableId};
+use crate::core::key::Key;
+use crate::core::rowcodec;
+use crate::core::schema::{ModelDef, Schema};
+use crate::core::store::{Row, Snapshot, Store, Table};
+use redb::{
+    MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable, TableDefinition, TableError,
+    WriteTransaction,
+};
+use std::cell::RefCell;
+use std::ops::Bound;
+
+pub(crate) const META: TableDefinition<&str, u64> = TableDefinition::new("haplak_db:meta");
+pub(crate) const VERSIONS: TableDefinition<&str, u64> = TableDefinition::new("haplak_db:table_versions");
+pub(crate) const SCHEMA: TableDefinition<u32, &[u8]> = TableDefinition::new("haplak_db:schema");
+pub(crate) const DIGEST: TableDefinition<&str, &[u8]> = TableDefinition::new("haplak_db:digest");
+pub(crate) const OUTCOMES: TableDefinition<&str, &[u8]> = TableDefinition::new("haplak_db:outcomes");
+pub(crate) const OUTCOME_ORDER: TableDefinition<u64, &str> = TableDefinition::new("haplak_db:outcome_order");
+pub(crate) const HISTORY: TableDefinition<(u32, u32), &[u8]> = TableDefinition::new("haplak_db:schema_history");
+pub(crate) const ABORTED: TableDefinition<u64, &[u8]> = TableDefinition::new("haplak_db:aborted");
+/// Each blob rows hold (its 32-byte commitment), and how many rows hold it (8 bytes,
+/// big-endian).
+pub(crate) const BLOB_REFS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:blob_refs");
+/// Each row that holds blobs (its model id, 4 bytes big-endian, then its key), and
+/// their commitments (32 bytes each, in order).
+pub(crate) const ROW_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:row_items");
+
+pub const FORMAT_KEY: &str = "format";
+pub(crate) const NEXT_SLOT: &str = "next_slot";
+pub(crate) const NEXT_INDEX: &str = "next_index";
+pub(crate) const LAST_TIME: &str = "last_time";
+pub(crate) const ABORTED_FROM: &str = "aborted_from";
+/// 1 once some row may hold blobs that no write declared (see `BLOB_REFS`).
+pub(crate) const ITEMS_INCOMPLETE: &str = "items_incomplete";
+
+/// The on-disk format of the database file (its tables and row layout). Format 3 added the
+/// blobs rows hold (`blob_refs`, `row_items`).
+pub const DB_FORMAT: u64 = 3;
+
+/// A commitment's 32 bytes, from its hex (which `apply` has checked).
+fn commitment_bytes(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or(0);
+    }
+    out
+}
+
+fn row_items_key(model: TableId, key: &Key) -> Vec<u8> {
+    [model.to_be_bytes().as_slice(), key.as_bytes()].concat()
+}
+
+fn rows_name(model: TableId) -> String {
+    format!("haplak_db:rows:{model}")
+}
+
+fn index_name(model: TableId, index: &str) -> String {
+    format!("haplak_db:index:{model}:{index}")
+}
+
+fn bounds(range: &KeyRange) -> (Bound<&[u8]>, Bound<&[u8]>) {
+    (
+        range.from.as_ref().map_or(Bound::Unbounded, |k| Bound::Included(k.as_bytes())),
+        range.to.as_ref().map_or(Bound::Unbounded, |k| Bound::Excluded(k.as_bytes())),
+    )
+}
+
+/// The first error met, if any.
+#[derive(Default)]
+struct FirstError(RefCell<Option<String>>);
+
+impl FirstError {
+    fn keep<T: Default, E: std::fmt::Display>(&self, r: Result<T, E>) -> T {
+        r.unwrap_or_else(|e| {
+            self.0.borrow_mut().get_or_insert_with(|| e.to_string());
+            T::default()
+        })
+    }
+
+    fn failed(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
+    fn take(&self) -> Option<String> {
+        self.0.borrow_mut().take()
+    }
+}
+
+/// The applier's view of the database: every change goes into `txn`.
+pub struct RedbStore<'t> {
+    txn: &'t WriteTransaction,
+    error: FirstError,
+}
+
+impl<'t> RedbStore<'t> {
+    pub fn new(txn: &'t WriteTransaction) -> Self {
+        RedbStore { txn, error: FirstError::default() }
+    }
+
+    /// The first redb error met, if any: the transaction must then not be committed.
+    pub fn error(&self) -> Option<String> {
+        self.error.take()
+    }
+
+    pub fn meta(&self, key: &str) -> Option<u64> {
+        let r = self.txn.open_table(META).and_then(|t| Ok(t.get(key)?.map(|v| v.value()))).map_err(redb::Error::from);
+        self.error.keep(r)
+    }
+
+    /// The rolling digest after `next_slot` slots (zeros before any).
+    pub fn digest(&self) -> [u8; 32] {
+        let r = (|| -> Result<[u8; 32], redb::Error> {
+            let t = self.txn.open_table(DIGEST)?;
+            Ok(t.get("rolling")?.and_then(|v| v.value().try_into().ok()).unwrap_or([0; 32]))
+        })();
+        self.error.keep(r)
+    }
+
+    pub fn set_digest(&self, d: &[u8; 32]) {
+        let r = (|| -> Result<(), redb::Error> {
+            self.txn.open_table(DIGEST)?.insert("rolling", d.as_slice())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    pub fn set_meta(&self, key: &str, value: u64) {
+        let r = self.txn.open_table(META).and_then(|mut t| Ok(t.insert(key, value).map(|_| ())?)).map_err(redb::Error::from);
+        self.error.keep(r)
+    }
+}
+
+impl Store for RedbStore<'_> {
+    fn get(&self, model: TableId, key: &Key) -> Option<Row> {
+        if self.error.failed() {
+            return None;
+        }
+        let name = rows_name(model);
+        let r = (|| -> Result<Option<Row>, String> {
+            let t = self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)).map_err(|e| e.to_string())?;
+            let Some(v) = t.get(key.as_bytes()).map_err(|e| e.to_string())? else { return Ok(None) };
+            rowcodec::decode(v.value()).map(Some)
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_owners(&self, model: TableId, index: &str, key: &Key) -> Vec<Key> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let name = index_name(model, index);
+        let r = (|| -> Result<Vec<Key>, redb::Error> {
+            let t = self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?;
+            t.get(key.as_bytes())?.map(|v| Ok(Key(v?.value().to_vec()))).collect()
+        })();
+        self.error.keep(r)
+    }
+
+    fn rows_in(&self, model: TableId, range: &KeyRange) -> Vec<(Key, Row)> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let name = rows_name(model);
+        let r = (|| -> Result<Vec<(Key, Row)>, String> {
+            let t = self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)).map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for item in t.range(bounds(range)).map_err(|e| e.to_string())? {
+                let (k, v) = item.map_err(|e| e.to_string())?;
+                out.push((Key(k.value().to_vec()), rowcodec::decode(v.value())?));
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_entries(&self, model: TableId, index: &str) -> Vec<(Key, Key)> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let name = index_name(model, index);
+        let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
+            let t = self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?;
+            let mut out = Vec::new();
+            for item in t.iter()? {
+                let (k, values) = item?;
+                for v in values {
+                    out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
+                }
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn table_version(&self, table: &Table) -> Option<u64> {
+        if self.error.failed() {
+            return None;
+        }
+        let r = self.txn.open_table(VERSIONS).and_then(|t| Ok(t.get(table.to_string().as_str())?.map(|v| v.value()))).map_err(redb::Error::from);
+        self.error.keep(r)
+    }
+
+    fn put(&mut self, model: TableId, key: Key, row: Row) {
+        let name = rows_name(model);
+        let r = (|| -> Result<(), redb::Error> {
+            let mut t = self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name))?;
+            t.insert(key.as_bytes(), rowcodec::encode(&row).as_slice())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn remove(&mut self, model: TableId, key: &Key) {
+        let name = rows_name(model);
+        let r = (|| -> Result<(), redb::Error> {
+            self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name))?.remove(key.as_bytes())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_insert(&mut self, model: TableId, index: &str, key: Key, primary: Key) {
+        let name = index_name(model, index);
+        let r = (|| -> Result<(), redb::Error> {
+            self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?.insert(key.as_bytes(), primary.as_bytes())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_remove(&mut self, model: TableId, index: &str, key: &Key, primary: &Key) {
+        let name = index_name(model, index);
+        let r = (|| -> Result<(), redb::Error> {
+            self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?.remove(key.as_bytes(), primary.as_bytes())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_table_version(&mut self, table: Table, version: u64) {
+        let r = (|| -> Result<(), redb::Error> {
+            self.txn.open_table(VERSIONS)?.insert(table.to_string().as_str(), version)?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_applied_index(&mut self, next: u64) {
+        self.set_meta(NEXT_INDEX, next)
+    }
+
+    fn row_items(&self, model: TableId, key: &Key) -> Vec<String> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let r = (|| -> Result<Vec<String>, redb::Error> {
+            let t = self.txn.open_table(ROW_ITEMS)?;
+            let Some(v) = t.get(row_items_key(model, key).as_slice())? else { return Ok(Vec::new()) };
+            Ok(v.value().chunks_exact(32).map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect())
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_row_items(&mut self, model: TableId, key: &Key, items: &[String]) {
+        let r = (|| -> Result<(), redb::Error> {
+            let mut t = self.txn.open_table(ROW_ITEMS)?;
+            let k = row_items_key(model, key);
+            if items.is_empty() {
+                t.remove(k.as_slice())?;
+            } else {
+                let v: Vec<u8> = items.iter().flat_map(|c| commitment_bytes(c)).collect();
+                t.insert(k.as_slice(), v.as_slice())?;
+            }
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn item_refs(&self, c: &str) -> u64 {
+        if self.error.failed() {
+            return 0;
+        }
+        let r = (|| -> Result<u64, redb::Error> {
+            let t = self.txn.open_table(BLOB_REFS)?;
+            Ok(t.get(commitment_bytes(c).as_slice())?.and_then(|v| v.value().try_into().ok()).map(u64::from_be_bytes).unwrap_or(0))
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_item_refs(&mut self, c: &str, n: u64) {
+        let r = (|| -> Result<(), redb::Error> {
+            let mut t = self.txn.open_table(BLOB_REFS)?;
+            let k = commitment_bytes(c);
+            if n == 0 {
+                t.remove(k.as_slice())?;
+            } else {
+                t.insert(k.as_slice(), n.to_be_bytes().as_slice())?;
+            }
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_items_incomplete(&mut self) {
+        if self.meta(ITEMS_INCOMPLETE) != Some(1) {
+            self.set_meta(ITEMS_INCOMPLETE, 1);
+        }
+    }
+
+    fn model(&self, model: TableId) -> Option<ModelDef> {
+        if self.error.failed() {
+            return None;
+        }
+        let r = (|| -> Result<Option<ModelDef>, String> {
+            let t = self.txn.open_table(SCHEMA).map_err(|e| e.to_string())?;
+            let Some(v) = t.get(model).map_err(|e| e.to_string())? else { return Ok(None) };
+            serde_json::from_slice(v.value()).map(Some).map_err(|e| e.to_string())
+        })();
+        self.error.keep(r)
+    }
+
+    fn define(&mut self, model: TableId, def: ModelDef) {
+        let r = (|| -> Result<(), redb::Error> {
+            let json = serde_json::to_vec(&def).expect("a definition always serialises");
+            self.txn.open_table(SCHEMA)?.insert(model, json.as_slice())?;
+            // Every version's definition, for tools that compare versions.
+            self.txn.open_table(HISTORY)?.insert((model, def.version), json.as_slice())?;
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn recorded_schema(&self) -> Schema {
+        if self.error.failed() {
+            return Schema::default();
+        }
+        let r = (|| -> Result<Schema, String> {
+            let t = self.txn.open_table(SCHEMA).map_err(|e| e.to_string())?;
+            let mut schema = Schema::default();
+            for item in t.iter().map_err(|e| e.to_string())? {
+                let (id, def) = item.map_err(|e| e.to_string())?;
+                schema.models.insert(id.value(), serde_json::from_slice(def.value()).map_err(|e| e.to_string())?);
+            }
+            Ok(schema)
+        })();
+        self.error.keep(r)
+    }
+}
+
+/// A consistent, read-only view of the database at some applied position. Holding one
+/// keeps its pages alive, so drop it when the transaction is done.
+pub struct RedbSnapshot {
+    txn: ReadTransaction,
+    next_slot: u64,
+    next_index: u64,
+    error: FirstError,
+}
+
+impl RedbSnapshot {
+    pub fn new(db: &impl ReadableDatabase) -> Result<RedbSnapshot, String> {
+        let txn = db.begin_read().map_err(|e| e.to_string())?;
+        let meta = |key: &str| -> Result<u64, String> {
+            match txn.open_table(META) {
+                Ok(t) => Ok(t.get(key).map_err(|e| e.to_string())?.map_or(0, |v| v.value())),
+                Err(TableError::TableDoesNotExist(_)) => Ok(0),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let (next_slot, next_index) = (meta(NEXT_SLOT)?, meta(NEXT_INDEX)?);
+        Ok(RedbSnapshot { txn, next_slot, next_index, error: FirstError::default() })
+    }
+
+    /// The number of slots applied when this snapshot was taken.
+    pub fn next_slot(&self) -> u64 {
+        self.next_slot
+    }
+
+    /// A value from the `meta` table (0 if absent).
+    pub fn meta(&self, key: &str) -> Result<u64, String> {
+        match self.txn.open_table(META) {
+            Ok(t) => Ok(t.get(key).map_err(|e| e.to_string())?.map_or(0, |v| v.value())),
+            Err(TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The effective time of the last slot applied (ms since the Unix epoch; 0 before any,
+    /// or if applied by code that didn't record it).
+    pub fn last_time(&self) -> Result<u64, String> {
+        self.meta(LAST_TIME)
+    }
+
+    /// The first slot whose aborted commands are recorded ([`aborted`](Self::aborted)).
+    pub fn aborted_from(&self) -> Result<u64, String> {
+        self.meta(ABORTED_FROM)
+    }
+
+    /// The positions of slot `slot`'s commands that did not commit (duplicates aside), for a
+    /// slot at or after [`aborted_from`](Self::aborted_from) and before
+    /// [`next_slot`](Self::next_slot).
+    pub fn aborted(&self, slot: u64) -> Result<Vec<u32>, String> {
+        let t = match self.txn.open_table(ABORTED) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let Some(v) = t.get(slot).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+        Ok(v.value().chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    /// Every model definition recorded since this table existed, by (model, version).
+    pub fn schema_history(&self) -> Result<std::collections::BTreeMap<(TableId, u32), ModelDef>, String> {
+        let t = match self.txn.open_table(HISTORY) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(Default::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for item in t.iter().map_err(|e| e.to_string())? {
+            let (k, v) = item.map_err(|e| e.to_string())?;
+            out.insert(k.value(), serde_json::from_slice(v.value()).map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Calls `f` with each of a model's rows, in key order, without holding them all in
+    /// memory (unlike [`Snapshot::scan`]). Stops at `f`'s first error.
+    pub fn for_each_row(&self, model: TableId, mut f: impl FnMut(Key, Row) -> Result<(), String>) -> Result<(), String> {
+        let t = match self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&rows_name(model))) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        for item in t.iter().map_err(|e| e.to_string())? {
+            let (k, v) = item.map_err(|e| e.to_string())?;
+            f(Key(k.value().to_vec()), rowcodec::decode(v.value())?)?;
+        }
+        Ok(())
+    }
+
+    /// The first redb error met while reading, if any: reads after it returned nothing,
+    /// so a transaction that met one must not be submitted.
+    pub fn error(&self) -> Option<String> {
+        self.error.take()
+    }
+
+    fn rows(&self, model: TableId) -> Option<redb::ReadOnlyTable<&'static [u8], &'static [u8]>> {
+        let name = rows_name(model);
+        match self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)) {
+            Ok(t) => Some(t),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(e) => self.error.keep::<Option<_>, _>(Err(e)),
+        }
+    }
+}
+
+impl Snapshot for RedbSnapshot {
+    fn applied_index(&self) -> u64 {
+        self.next_index
+    }
+
+    fn get(&self, model: TableId, key: &Key) -> Option<Row> {
+        let t = self.rows(model)?;
+        let r = (|| -> Result<Option<Row>, String> {
+            let Some(v) = t.get(key.as_bytes()).map_err(|e| e.to_string())? else { return Ok(None) };
+            rowcodec::decode(v.value()).map(Some)
+        })();
+        self.error.keep(r)
+    }
+
+    fn scan(&self, model: TableId, range: &KeyRange) -> Vec<(Key, Row)> {
+        self.scan_first(model, range, usize::MAX)
+    }
+
+    fn scan_first(&self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, Row)> {
+        let Some(t) = self.rows(model) else { return Vec::new() };
+        let r = (|| -> Result<Vec<(Key, Row)>, String> {
+            let mut out = Vec::new();
+            for item in t.range(bounds(range)).map_err(|e| e.to_string())?.take(limit) {
+                let (k, v) = item.map_err(|e| e.to_string())?;
+                out.push((Key(k.value().to_vec()), rowcodec::decode(v.value())?));
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn scan_last(&self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, Row)> {
+        let Some(t) = self.rows(model) else { return Vec::new() };
+        let r = (|| -> Result<Vec<(Key, Row)>, String> {
+            let mut out = Vec::new();
+            for item in t.range(bounds(range)).map_err(|e| e.to_string())?.rev().take(limit) {
+                let (k, v) = item.map_err(|e| e.to_string())?;
+                out.push((Key(k.value().to_vec()), rowcodec::decode(v.value())?));
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_scan(&self, model: TableId, index: &str, range: &KeyRange) -> Vec<(Key, Key)> {
+        self.index_scan_first(model, index, range, usize::MAX)
+    }
+
+    fn index_scan_last(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+        let name = index_name(model, index);
+        let t = match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
+            Err(e) => return self.error.keep::<Vec<_>, _>(Err(e)),
+        };
+        let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
+            let mut out = Vec::new();
+            for item in t.range(bounds(range))?.rev() {
+                let (k, values) = item?;
+                for v in values.rev() {
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                    out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
+                }
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn index_scan_first(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+        let name = index_name(model, index);
+        let t = match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
+            Err(e) => return self.error.keep::<Vec<_>, _>(Err(e)),
+        };
+        let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
+            let mut out = Vec::new();
+            for item in t.range(bounds(range))? {
+                let (k, values) = item?;
+                for v in values {
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                    out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
+                }
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn schema(&self) -> Schema {
+        let t = match self.txn.open_table(SCHEMA) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Schema::default(),
+            Err(e) => return self.error.keep::<Schema, _>(Err(e)),
+        };
+        let r = (|| -> Result<Schema, String> {
+            let mut schema = Schema::default();
+            for item in t.iter().map_err(|e| e.to_string())? {
+                let (id, def) = item.map_err(|e| e.to_string())?;
+                schema.models.insert(id.value(), serde_json::from_slice(def.value()).map_err(|e| e.to_string())?);
+            }
+            Ok(schema)
+        })();
+        self.error.keep(r)
+    }
+}

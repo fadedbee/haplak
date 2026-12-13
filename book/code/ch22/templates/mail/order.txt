@@ -1,0 +1,9 @@
+{t("app-mail-order-hello", name = &@name)}
+
+{t("app-mail-order-body", number = &@number)}
+
+{@lines}
+
+{t("app-mail-order-total", total = @total)}
+
+{t("app-mail-order-end")}

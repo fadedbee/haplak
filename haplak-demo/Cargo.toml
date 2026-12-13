@@ -1,0 +1,14 @@
+[package]
+name = "haplak-demo"
+version = "0.1.0"
+edition.workspace = true
+description = "The smallest web app on Haplak (haplak-consensus, haplak-db and haplak-view): register, log in and log out, on any node of a cluster"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+haplak = { path = "../haplak", features = ["export"] }
+
+[dev-dependencies]
+haplak = { path = "../haplak", features = ["export", "testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

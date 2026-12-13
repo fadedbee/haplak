@@ -1,0 +1,8 @@
+% Boxes and sidebars (filters/boxes.lua), and listings whose long lines wrap. needspace
+% keeps a listing's numbered notes with it (filters/boxes.lua).
+\usepackage{needspace}
+\usepackage[most]{tcolorbox}
+\newtcolorbox{haplakbox}[2]{breakable, enhanced, colback=black!3, colframe=#1,
+  fonttitle=\bfseries\sffamily\small, title={#2}, before skip=1em, after skip=1em}
+\usepackage{fvextra}
+\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}

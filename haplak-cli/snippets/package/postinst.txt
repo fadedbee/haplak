@@ -1,0 +1,75 @@
+#!/bin/sh
+# {{package}}'s postinst, written by `haplak package`: makes its user, checks
+# and installs its route, and (re)starts it, if its config and secrets are
+# in /etc/haplak/{{package}}/ (deploy.sh puts them there).
+set -e
+P={{package}}
+FORM={{form}}
+ETC=/etc/haplak/$P
+[ "$1" = configure ] || exit 0
+
+# A user of its own, with no shell, owning only its data. A user of that
+# name that this package didn't make is someone else's: refuse.
+if getent passwd "$P" >/dev/null; then
+    if [ "$(getent passwd "$P" | cut -d: -f5)" != "haplak $P" ]; then
+        echo "$P: a user named $P exists, but this package didn't make it" >&2
+        exit 1
+    fi
+else
+    useradd --system --home-dir "/var/lib/haplak/$P" --no-create-home \
+        --shell /usr/sbin/nologin --comment "haplak $P" "$P"
+fi
+
+# Direct form owns ports 53, 80 and 443: alone on its host.
+if [ "$FORM" = direct ]; then
+    if [ -x /usr/bin/haplak-mux ]; then
+        echo "$P: haplak-mux is installed here, and a direct-form app can't share its ports" >&2
+        exit 1
+    fi
+    for r in /etc/haplak/*/route.json; do
+        [ -f "$r" ] && [ "$r" != "$ETC/route.json" ] || continue
+        echo "$P: another Haplak app is installed here ($r): a direct-form app must be alone" >&2
+        exit 1
+    done
+fi
+
+install -d -m 0755 /etc/haplak
+install -d -m 0750 -g "$P" "$ETC"
+missing=""
+for f in config.json secret node-secret; do
+    [ -f "$ETC/$f" ] || missing="$missing $ETC/$f"
+done
+if [ -n "$missing" ]; then
+    echo "$P: installed, but not started: it needs$missing (deploy.sh copies them)" >&2
+    exit 0
+fi
+chgrp "$P" "$ETC/config.json" "$ETC/secret" "$ETC/node-secret"
+chmod 0640 "$ETC/config.json" "$ETC/secret" "$ETC/node-secret"
+
+# Its route, for haplak-mux (and, in direct form, to keep others off the host).
+"/usr/bin/$P" route --config "$ETC/config.json" >"$ETC/route.json.new"
+if [ "$FORM" = mux ] && ! haplak-mux check "$ETC/route.json.new"; then
+    rm -f "$ETC/route.json.new"
+    exit 1
+fi
+chmod 0644 "$ETC/route.json.new"
+mv "$ETC/route.json.new" "$ETC/route.json"
+
+# The firewall, once it's been turned on (deploy.sh --firewall), kept up to
+# date with every install.
+if [ "$FORM" = mux ] && [ -f /etc/haplak/haplak-mux/firewall.nft ]; then
+    haplak-mux firewall --apply
+elif [ "$FORM" = direct ] && [ -f "$ETC/firewall.nft" ]; then
+    nft -f "$ETC/firewall.nft"
+    grep -qs "$ETC/firewall.nft" /etc/nftables.conf ||
+        echo "include \"$ETC/firewall.nft\"" >>/etc/nftables.conf
+    systemctl enable --quiet nftables || true
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    [ "$FORM" = mux ] && systemctl reload haplak-mux || true
+    systemctl enable --quiet "$P"
+    systemctl restart "$P"
+fi
+exit 0

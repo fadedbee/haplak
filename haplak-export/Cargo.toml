@@ -1,0 +1,43 @@
+[package]
+name = "haplak-export"
+version = "0.1.0"
+edition.workspace = true
+description = "Exports a haplak-db database as MariaDB SQL, PostgreSQL SQL or JSON (snapshots, changes since a slot, and a live stream), and imports JSON backups"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[features]
+default = ["json"]
+# JSON Lines exports, and importing them (backups).
+json = []
+mariadb = []
+postgres = []
+# `myapp export` and `myapp import` subcommands (clap), sharing a struct with the JSON config.
+cli = ["dep:clap"]
+# An admin download route (axum), streaming an export behind the app's own check.
+view = ["dep:axum", "dep:futures-util"]
+
+[dependencies]
+axum = { version = "0.8.9", optional = true }
+base64 = "0.22.1"
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+haplak-db = { path = "../haplak-db", version = "0.1.0", default-features = false }
+flate2 = "1.1.11"
+futures-util = { version = "0.3", optional = true }
+haplak-consensus = { path = "../haplak-consensus", version = "0.1.0", default-features = false }
+redb = "5.0.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+haplak-db = { path = "../haplak-db", features = ["chrono", "time"] }
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
+time = { version = "0.3.55", features = ["serde", "serde-human-readable"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

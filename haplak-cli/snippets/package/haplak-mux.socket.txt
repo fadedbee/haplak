@@ -1,0 +1,18 @@
+# haplak-mux's sockets, held by systemd: the mux needs no privilege, and new
+# connections queue while it restarts. Written by `haplak package --mux`.
+# deploy.sh adds a drop-in (haplak-mux.socket.d/dns.conf) giving port 53 the
+# host's own address, so it never clashes with a local resolver's.
+[Unit]
+Description=haplak-mux's sockets: HTTPS, HTTP and DNS for every Haplak app here
+
+[Socket]
+ListenStream=443
+ListenStream=80
+ListenStream=53
+ListenDatagram=53
+BindIPv6Only=both
+NoDelay=true
+Service=haplak-mux.service
+
+[Install]
+WantedBy=sockets.target

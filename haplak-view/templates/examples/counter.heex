@@ -1,0 +1,11 @@
+<h1>Count: {@count}</h1>
+<p>
+<button phx-click="add" phx-value-by="-1">−1</button>
+<button phx-click="add" phx-value-by="1">+1</button>
+</p>
+<form phx-change="name" phx-submit="name">
+<label>Your name <input name="name" value={@name} autocomplete="off"></label>
+</form>
+<p :if={!@name.is_empty()}>Hello, {@name}.</p>
+<p>Every tab counts alone; the tick below is pushed from the server each second.</p>
+<p>Ticks since this page joined: {@ticks}</p>

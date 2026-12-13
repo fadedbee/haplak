@@ -1,0 +1,14 @@
+# The book's stages: the shop as it stands at the end of each chapter that changes it, each
+# a complete crate. They share this workspace (so the framework is compiled once for all of
+# them, not once each) and the main workspace's target directory (see .cargo/config.toml).
+#
+# Each stage's package is named after its chapter (shop-ch02), so they can share the
+# workspace, but its library and binary are called `shop`, as the reader's are.
+[workspace]
+resolver = "3"
+members = ["ch02", "ch03", "ch04", "ch05", "ch06", "ch07", "ch08", "ch09", "ch10", "ch11", "ch12", "ch13", "ch14", "ch15", "ch16", "ch17", "ch18", "ch19", "ch20", "ch21", "ch22"]
+
+# Line tables only, not full debug information: the stages' binaries are a quarter of the
+# size, and the disk is short. Backtraces still name files and lines.
+[profile.dev]
+debug = "line-tables-only"

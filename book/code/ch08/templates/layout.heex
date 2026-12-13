@@ -1,0 +1,34 @@
+<header class="bar">
+  <.navigate to={&paths::home()}>
+    <img src={haplak::asset!("logo.svg")} alt="" width="32" height="32">
+    <strong>{t("app-name")}</strong>
+  </.navigate>
+  <nav>
+    <.navigate to={&paths::home()}>{t("app-nav-home")}</.navigate>
+    <.navigate to={&paths::products()}>{t("app-nav-products")}</.navigate>
+    <.navigate to={&paths::basket()}>{t("app-nav-basket")}</.navigate>
+    <.navigate to={&paths::about()}>{t("app-nav-about")}</.navigate>
+  </nav>
+  <nav :if={@user.is_some()}>
+    <span>{t("app-signed-in", name = @user.unwrap_or(""))}</span>
+    <a href={haplak::auth::paths::account()}>{t("app-account")}</a>
+    <a :if={@admin} href={paths::stock()}>{t("app-nav-stock")}</a>
+    <a :if={@admin} href={haplak::auth::paths::users()}>
+      {t("app-nav-users")}
+    </a>
+    <a :if={@may_add} href={haplak::auth::paths::invite()}>
+      {t("app-nav-add-people")}
+    </a>
+    <form method="post" action={haplak::auth::paths::logout()}>
+      <input type="hidden" name="_csrf_token" value={@csrf}>
+      <button>{t("app-logout")}</button>
+    </form>
+  </nav>
+  <nav :if={@user.is_none()}>
+    <a href={haplak::auth::paths::login()}>{t("app-login")}</a>
+    <a href={haplak::auth::paths::register()}>{t("app-register")}</a>
+  </nav>
+</header>
+<.flash_group flash={@flash}/>
+<main>{@inner}</main>
+<footer class="muted">{t("app-served-by", node = @node)}</footer>

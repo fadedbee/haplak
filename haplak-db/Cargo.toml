@@ -1,0 +1,46 @@
+[package]
+name = "haplak-db"
+version = "0.1.0"
+edition.workspace = true
+description = "A clustered, Rust-native database: transactions are decided by haplak-consensus's replicated log, so every node holds the same contents"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[[bin]]
+name = "haplak-db"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# clap derives on DbConfig, so an app's command line can share it with its config file.
+cli = ["dep:clap"]
+# Field descriptions for these crates' time types (they become timestamp columns in exports).
+chrono = ["dep:chrono"]
+time = ["dep:time"]
+
+[dependencies]
+base64 = "0.22.1"
+chrono = { version = "0.4", default-features = false, optional = true }
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+haplak-db-macros = { path = "../haplak-db-macros", version = "0.1.0" }
+getrandom = "0.3"
+haplak-message = { path = "../haplak-message", version = "0.1.0" }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+haplak-consensus = { path = "../haplak-consensus", version = "0.1.0", default-features = false }
+redb = "5.0.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+time = { version = "0.3.55", default-features = false, optional = true }
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+# The simulator harness (haplak_consensus::sim), behind haplak-consensus's `cli` feature.
+haplak-consensus = { path = "../haplak-consensus", features = ["cli"] }
+clap = { version = "4.6.7", features = ["derive"] }
+proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

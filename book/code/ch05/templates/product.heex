@@ -1,0 +1,23 @@
+<p>
+  <.navigate to={&paths::products()}>{t("app-product-back")}</.navigate>
+</p>
+<h1>{&@product.name}</h1>
+<p class="price">{@product.price()}</p>
+<p>{&@product.description}</p>
+<p>
+  <.navigate to={&paths::edit_product(&@product.code)}>
+    {t("app-product-edit")}
+  </.navigate>
+</p>
+<p class="muted" id="stock">{t("app-in-stock", count = @product.stock)}</p>
+
+<h2>{t("app-stock-heading")}</h2>
+<p class="muted">{t("app-stock-help")}</p>
+<p>
+  <button phx-click="adjust" phx-value-by="-1">
+    {t("app-stock-less")}
+  </button>
+  <button phx-click="adjust" phx-value-by="1">
+    {t("app-stock-more")}
+  </button>
+</p>

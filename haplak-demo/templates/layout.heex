@@ -1,0 +1,20 @@
+<header class="bar">
+  <strong><.navigate to="/">{t("demo-app-name")}</.navigate></strong>
+  <nav :if={@user.is_some()}>
+    <span>{t("demo-signed-in", name = @user.unwrap_or(""))}</span>
+    <.navigate to={&haplak::auth::paths::account()}>{t("demo-account")}</.navigate>
+    <.navigate :if={@may_add} to={&haplak::auth::paths::invite()}>{t("demo-add-people")}</.navigate>
+    <.navigate :if={@admin} to={&haplak::auth::paths::users()}>{t("demo-users")}</.navigate>
+    <a :if={@admin} href={haplak::export::web::PATH} download="">{t("demo-export")}</a>
+    <form method="post" action={haplak::auth::paths::logout()}>
+      <input type="hidden" name="_csrf_token" value={@csrf}>
+      <button>{t("demo-logout")}</button>
+    </form>
+  </nav>
+  <nav :if={@user.is_none()}>
+    <.navigate to={&haplak::auth::paths::login()}>{t("demo-login")}</.navigate>
+    <.navigate to={&haplak::auth::paths::register()}>{t("demo-register")}</.navigate>
+  </nav>
+</header>
+<main>{@inner}</main>
+<footer class="muted">{t("demo-served-by", node = @node)}</footer>

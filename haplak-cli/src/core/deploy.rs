@@ -1,0 +1,230 @@
+//! `haplak deploy init`'s files, from a [`DeployConfig`], for one package: `deploy/production/`
+//! for the app, or `deploy/staging/` for its `staging-` package. Each node's config
+//! (through haplak-config, as the app's `cluster-config` writes a local cluster's), the
+//! deploy script, and a README saying what each is for. The unit and install scripts are
+//! in the package `haplak package` builds; the secrets are made by `deploy.rs`, around
+//! this, since they're random.
+
+use haplak_config::{DeployConfig, Form, Layout, RouteConfig};
+
+/// One file, under the package's directory: its path there, its text, and whether it's a
+/// script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub text: String,
+    pub executable: bool,
+}
+
+const DEPLOY_SH: &str = include_str!("../../snippets/deploy/deploy.sh.txt");
+const README: &str = include_str!("../../snippets/deploy/README.md.txt");
+
+/// The secrets every node shares, in the package's directory, made by `deploy.rs`.
+pub const SECRETS: [&str; 2] = ["secret", "node-secret"];
+
+/// The package's directory under `deploy/`.
+pub fn dir_name(staging: bool) -> &'static str {
+    if staging { "staging" } else { "production" }
+}
+
+/// Every file `deploy init` writes for the app `app` (its binary's name), but the secrets.
+/// `deploy.json` records the port block, chosen now if not given, so it never changes by
+/// itself.
+pub fn files(app: &str, deploy: &DeployConfig) -> Result<Vec<File>, String> {
+    let package = deploy.package(app)?;
+    let deploy = &DeployConfig { port_base: Some(deploy.port_base_for(&package)), ..deploy.clone() };
+    let layout = haplak_config::deploy_layout(deploy, app)?;
+    let file = |path: String, text: String, executable| File { path, text, executable };
+    let mut files = vec![file("deploy.json".into(), json(&serde_json::to_value(deploy).map_err(|e| e.to_string())?), false)];
+    let configs = haplak_config::configs(&layout);
+    for (name, config) in &configs {
+        // `n0.json` is node 0's: on its host, `/etc/haplak/<package>/config.json`.
+        let dir = name.trim_end_matches(".json");
+        files.push(file(format!("{dir}/config.json"), json(config), false));
+    }
+    // One line per host, which each names.
+    let targets: Vec<String> = deploy.hosts.iter().map(|h| format!("    {} # {h}", deploy.target_of(h))).collect();
+    let kind = dir_name(deploy.staging);
+    let fill = |template: &str| {
+        template
+            .replace("{{app}}", app)
+            .replace("{{package}}", &package)
+            .replace("{{kind}}", kind)
+            .replace("{{form}}", deploy.form.as_str())
+            .replace("{{staging_flag}}", if deploy.staging { "--staging" } else { "" })
+            .replace("{{ssh_user}}", deploy.ssh_user.as_deref().unwrap_or(""))
+            .replace("{{hosts}}", &deploy.hosts.join(" "))
+            .replace("{{targets}}", &targets.join("\n"))
+            .replace("{{zone}}", &deploy.zone)
+            .replace("{{port_base}}", &deploy.port_base_for(&package).to_string())
+    };
+    files.push(file("deploy.sh".into(), fill(DEPLOY_SH), true));
+    if deploy.form == Form::Direct {
+        // A direct-form host runs this app alone, so its firewall has only its route.
+        let route = RouteConfig::of_config(&configs[0].1)?;
+        files.push(file("firewall.nft".into(), haplak_config::core::firewall::ruleset(&[route], 22), false));
+    }
+    files.push(file("README.md".into(), readme(&fill(README), &layout, deploy), false));
+    files.push(file(".gitignore".into(), "# The cluster's secrets: keep them out of the repository.\n/secret\n/node-secret\n".into(), false));
+    Ok(files)
+}
+
+/// JSON as the files hold it: pretty, with a last newline.
+fn json(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).expect("JSON") + "\n"
+}
+
+/// The README, with the records the zone's parent needs, and what differs by form and
+/// certificates.
+fn readme(template: &str, layout: &Layout, deploy: &DeployConfig) -> String {
+    let mut records = Vec::new();
+    for (place, host) in layout.places.iter().zip(&deploy.hosts) {
+        let name = format!("node{}.{}.", place.id, deploy.zone);
+        let kind = if host.contains(':') { "AAAA" } else { "A" };
+        records.push(format!("    {}.  NS    {name}", deploy.zone));
+        records.push(format!("    {name}  {kind}  {host}"));
+    }
+    let https = match deploy.acme.as_str() {
+        "none" => "Without HTTPS (`--acme none`), the nodes serve plain HTTP only.".to_string(),
+        "staging" => "Each node orders its own certificate from Let's Encrypt's ACME test server \
+             (`--acme staging`), through the cluster's DNS. Browsers don't trust its \
+             certificates: once a deployment works, delete the nodes' configs and run \
+             `haplak deploy init` again without `--acme staging`."
+            .to_string(),
+        _ => "Each node orders its own certificate from Let's Encrypt, through the cluster's \
+             DNS: nothing is needed on port 80, and no proxy."
+            .to_string(),
+    };
+    let form = match deploy.form {
+        Form::Mux => "These nodes run behind **haplak-mux**, which deploy.sh installs on each host \
+             the first time. It owns ports 53, 80 and 443, and forwards each connection or \
+             query to the Haplak app on the host that claims its name, so other apps (and \
+             a `staging-` package) can share these hosts: give each its own `--port-base`. \
+             The nodes listen only on loopback, but for their peer port."
+            .to_string(),
+        Form::Direct => "These nodes are in **direct form** (`--direct`): each binds ports 53, 80 and \
+             443 itself, with nothing in between, and must have its host to itself. No \
+             other Haplak app, `staging-` package or haplak-mux can be installed beside it \
+             (each refuses). To share the hosts later, run `haplak deploy init` again \
+             without `--direct` (after deleting the nodes' configs), and deploy node by \
+             node: the cluster keeps serving, but each host's ports change hands in its \
+             turn."
+            .to_string(),
+    };
+    template.replace("{{records}}", &records.join("\n")).replace("{{https}}", &wrap(&https, 76)).replace("{{form_text}}", &wrap(&form, 76))
+}
+
+/// `text`, its words filled into lines of at most `width` characters.
+fn wrap(text: &str, width: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.len() + 1 + word.len() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines.join("\n")
+}
+
+/// The app's binary's name, from its `Cargo.toml`: its first `[[bin]]`'s, else its
+/// package's.
+pub fn app_name(cargo_toml: &str) -> Option<String> {
+    let mut section = "";
+    let (mut bin, mut package) = (None, None);
+    for line in cargo_toml.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        let Some(value) = line.strip_prefix("name").map(str::trim).and_then(|l| l.strip_prefix('=')) else { continue };
+        let value = value.trim().trim_matches('"').to_string();
+        match section {
+            "[[bin]]" if bin.is_none() => bin = Some(value),
+            "[package]" if package.is_none() => package = Some(value),
+            _ => {}
+        }
+    }
+    bin.or(package)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn deploy() -> DeployConfig {
+        DeployConfig {
+            hosts: vec!["192.0.2.10".into(), "198.51.100.20".into(), "2001:db8::30".into()],
+            zone: "shop.example".into(),
+            agree_tos: true,
+            contact: vec!["mailto:ops@shop.example".into()],
+            host_targets: vec![("198.51.100.20".into(), "aarch64-unknown-linux-musl".into())],
+            ..DeployConfig::default()
+        }
+    }
+
+    fn text<'a>(files: &'a [File], path: &str) -> &'a str {
+        &files.iter().find(|f| f.path == path).unwrap_or_else(|| panic!("no {path}")).text
+    }
+
+    #[test]
+    fn every_file_for_three_hosts() {
+        let files = files("shop", &deploy()).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["deploy.json", "n0/config.json", "n1/config.json", "n2/config.json", "deploy.sh", "README.md", ".gitignore"]);
+        for f in &files {
+            assert!(!f.text.contains("{{"), "{} has a placeholder left", f.path);
+            assert_eq!(f.executable, f.path.ends_with(".sh"), "{}", f.path);
+        }
+        assert!(text(&files, "n1/config.json").contains("\"id\": 1"));
+        let sh = text(&files, "deploy.sh");
+        assert!(sh.contains("HOSTS=(192.0.2.10 198.51.100.20 2001:db8::30)"), "{sh}");
+        assert!(sh.contains("TARGETS=(\n    x86_64-unknown-linux-musl # 192.0.2.10\n    aarch64-unknown-linux-musl # 198.51.100.20\n"), "{sh}");
+        assert!(sh.contains("PACKAGE=shop\n") && sh.contains("FORM=mux\n"));
+        // The port block, chosen once, is kept in deploy.json.
+        let again: DeployConfig = serde_json::from_str(text(&files, "deploy.json")).unwrap();
+        let base = haplak_config::suggest_port_base("shop");
+        assert_eq!(again, DeployConfig { port_base: Some(base), ..deploy() });
+        assert!(text(&files, "n0/config.json").contains(&format!("\"127.0.0.1:{}\"", base + 1)));
+    }
+
+    #[test]
+    fn staging_is_another_package() {
+        let files = files("shop", &DeployConfig { staging: true, zone: "staging-shop.example".into(), ..deploy() }).unwrap();
+        let sh = text(&files, "deploy.sh");
+        assert!(sh.contains("PACKAGE=staging-shop\n") && sh.contains("STAGING=--staging\n") && sh.contains("DIR=deploy/staging\n"), "{sh}");
+        assert!(text(&files, "n0/config.json").contains("/etc/haplak/staging-shop/secret"));
+    }
+
+    #[test]
+    fn direct_form_has_its_own_firewall() {
+        let files = files("shop", &DeployConfig { form: Form::Direct, ..deploy() }).unwrap();
+        let nft = text(&files, "firewall.nft");
+        let base = haplak_config::suggest_port_base("shop");
+        assert!(nft.contains("table inet haplak {"), "the table haplak-mux would own: {nft}");
+        assert!(nft.contains("elements = { 192.0.2.10, 198.51.100.20 }"), "{nft}");
+        assert!(nft.contains(&format!("ip6 saddr @peers0_6 meta l4proto {{ tcp, udp }} th dport {base} accept")), "{nft}");
+        assert!(text(&files, "README.md").contains("**direct form**"));
+        assert!(text(&files, "n0/config.json").contains("\"[::]:443\""));
+    }
+
+    #[test]
+    fn the_readme_has_the_delegation() {
+        let files = files("shop", &deploy()).unwrap();
+        let readme = text(&files, "README.md");
+        assert!(readme.contains("shop.example.  NS    node0.shop.example."));
+        assert!(readme.contains("node2.shop.example.  AAAA  2001:db8::30"));
+        assert!(readme.contains("**haplak-mux**"));
+        assert!(readme.lines().filter(|l| !l.starts_with('|')).all(|l| l.len() <= 78), "{readme}");
+        assert!(!readme.contains("test server"), "browser-trusted certificates by default");
+    }
+
+    #[test]
+    fn the_apps_name() {
+        assert_eq!(app_name("[package]\nname = \"shop-ch20\"\n\n[lib]\nname = \"shop\"\n\n[[bin]]\nname = \"shop\"\n").as_deref(), Some("shop"));
+        assert_eq!(app_name("[package]\nname = \"shop\"\nversion = \"0.1.0\"\n").as_deref(), Some("shop"));
+        assert_eq!(app_name("[lib]\nname = \"x\"\n"), None);
+    }
+}

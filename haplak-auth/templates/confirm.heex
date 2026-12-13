@@ -1,0 +1,9 @@
+<h1>{t("auth-title-confirm")}</h1>
+<p :if={@confirmed} class="notice" role="status">{t("auth-done-email-confirmed")}</p>
+<p :if={@problem.is_some()} class="error" role="alert">{@problem.as_deref().unwrap_or("")}</p>
+<form :if={!@confirmed} method="post" action={paths::confirm_email()}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <input type="hidden" name="token" value={&@token}>
+  <p>{t("auth-confirm-help")}</p>
+  <button>{t("auth-confirm-button")}</button>
+</form>

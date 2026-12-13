@@ -1,0 +1,7 @@
+{t("auth-mail-hello", name = @name)}
+
+{t("auth-mail-reset-body", app = @app)}
+
+{@link}
+
+{t("auth-mail-reset-end")}

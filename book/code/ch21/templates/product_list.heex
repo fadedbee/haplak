@@ -1,0 +1,12 @@
+<h1>{t("app-products-heading")}</h1>
+<ul class="products">
+  <li :for={p <- &@products} :key={p.code.clone()}>
+    <.product_card product={p}/>
+  </li>
+</ul>
+<p :if={@admin}>
+  <.navigate to={&paths::new_product()}>{t("app-products-add")}</.navigate>
+</p>
+<p :if={@more}>
+  <.patch to={&self.more_path()}>{t("app-products-more")}</.patch>
+</p>

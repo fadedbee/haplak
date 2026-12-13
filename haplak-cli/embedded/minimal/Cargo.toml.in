@@ -1,0 +1,16 @@
+[package]
+name = "haplak-starter-minimal"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own, even when written inside another.
+[workspace]
+
+[dependencies]
+# mimalloc: a quicker allocator than musl's, for the static Linux builds of `haplak package`.
+haplak = { path = "../../../haplak", default-features = false, features = ["mimalloc"] }
+
+[dev-dependencies]
+haplak = { path = "../../../haplak", default-features = false, features = ["testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

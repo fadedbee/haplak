@@ -1,0 +1,12 @@
+# For the book's stages (book/code/chNN), each a crate of its own (not in the main
+# workspace). They build into the main workspace's target directory, so they reuse the
+# framework's compiled crates, with the patched clap_builder the main workspace uses (see
+# its Cargo.toml). Paths are relative to book/code/.
+[build]
+target-dir = "../../target"
+# No incremental caches: they would hold a copy of the framework per stage, and the disk is
+# short.
+incremental = false
+
+[patch.crates-io]
+clap_builder = { git = "https://github.com/fadedbee/clap", branch = "name-conflicting-options" }

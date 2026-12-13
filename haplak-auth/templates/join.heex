@@ -1,0 +1,29 @@
+<h1>{t("auth-title-join")}</h1>
+<p :if={@link_problem.is_some()} class="error" role="alert">{@link_problem.as_deref().unwrap_or("")}</p>
+<p :if={@inviter.is_some()}>{t("auth-join-invited", by = @inviter.as_deref().unwrap_or(""))}</p>
+<form :if={@inviter.is_some()} method="post" action={paths::join()} phx-change="validate" phx-submit="join" phx-trigger-action={@trigger}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <input type="hidden" name="token" value={&@token}>
+  <.form_problem form={&@form}/>
+  <div :if={@ask_name && !@ask_email}>
+    <.input form={&@form} name="username" label={t("auth-field-username")} required autofocus autocomplete="username" maxlength="32"/>
+    <p class="muted">{t("auth-username-help")}</p>
+  </div>
+  <div :if={@ask_name && @ask_email}>
+    <.input form={&@form} name="username" label={t("auth-field-username")} autofocus autocomplete="username" maxlength="32"/>
+    <p class="muted">{t("auth-username-help")}</p>
+  </div>
+  <div :if={@ask_email && !@ask_name}>
+    <.input form={&@form} name="email" label={t("auth-field-email")} type="email" required autofocus autocomplete="email" maxlength="254"/>
+  </div>
+  <div :if={@ask_email && @ask_name}>
+    <.input form={&@form} name="email" label={t("auth-field-email")} type="email" autocomplete="email" maxlength="254"/>
+    <p class="muted">{t("auth-either-help")}</p>
+  </div>
+  <div :if={@ask_email}>
+    <.input form={&@form} name="display_name" label={t("auth-field-display-name")} autocomplete="name" maxlength="100"/>
+  </div>
+  <.input form={&@form} name="password" label={t("auth-field-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
+  <button>{t("auth-join-button")}</button>
+</form>

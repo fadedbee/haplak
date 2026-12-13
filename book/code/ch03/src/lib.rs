@@ -1,0 +1,127 @@
+//! The app: its models, its pages and the layout around them.
+//!
+//! `main.rs` runs it with `haplak::App`; [`app`] and [`router`] are here,
+//! in the library, so the tests in `tests/` can start it too.
+
+pub mod core;
+pub mod models;
+mod pages;
+mod seed;
+
+pub use seed::seed;
+
+use crate::core::paths;
+use haplak::db::{Database, Models};
+use haplak::view::{
+    Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered,
+    Template, escape,
+};
+use std::sync::{Arc, LazyLock};
+
+/// The app's messages, from `locales/` (every key starts `app-`).
+pub const CATALOGUE: Catalogue = haplak::catalogue!();
+
+/// The files in `assets/`, embedded in the binary.
+static ASSETS: LazyLock<Assets> = LazyLock::new(|| haplak::assets!());
+
+/// The app's models: the tables its database holds.
+// ANCHOR: models
+pub fn models() -> Result<Models, haplak::db::Error> {
+    let models = Models::new().define::<models::Product>()?;
+    // haplak: models
+    Ok(models)
+}
+// ANCHOR_END: models
+
+// ANCHOR: app
+/// The app, ready to run or to start in a test.
+pub fn app() -> haplak::Result<haplak::App> {
+    Ok(haplak::App::new(models()?).catalogue(CATALOGUE))
+}
+// ANCHOR_END: app
+
+// ANCHOR: state
+/// What every page can reach: the database, and which node this is.
+pub struct App {
+    pub db: Arc<Database>,
+    pub node: u16,
+}
+// ANCHOR_END: state
+
+// ANCHOR: layout
+/// The layout around every page: the bar, the page, the footer.
+#[derive(haplak::Template)]
+#[template("layout.heex")]
+struct Layout {
+    node: u16,
+    inner: Rendered,
+}
+
+fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
+    Layout {
+        node: ctx.state().node,
+        inner,
+    }
+    .render(ctx.lang())
+}
+// ANCHOR_END: layout
+
+// ANCHOR: root
+/// The HTML page around everything, with the stylesheet.
+fn root(page: &Page) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="{lang}" dir="{dir}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<link rel="stylesheet" href="{css}">
+{head}
+</head>
+<body>
+{body}
+</body>
+</html>
+"#,
+        lang = escape(page.lang.tag()),
+        dir = page.lang.dir(),
+        title = escape(page.title.unwrap_or("")),
+        css = haplak::asset!("app.css"),
+        head = page.head,
+        body = page.body,
+    )
+}
+// ANCHOR_END: root
+
+// ANCHOR: router
+/// The whole app: its pages, and the files in `assets/`.
+pub fn router(
+    ctx: &haplak::Context,
+) -> Result<haplak::axum::Router, String> {
+    // ANCHOR: seeding
+    // The router is built once, as the node starts, with its database open:
+    // a place to fill an empty catalogue.
+    match seed(&ctx.db) {
+        Ok(0) => {}
+        Ok(n) => println!(
+            "n{}: seeded the catalogue with {n} products",
+            ctx.node
+        ),
+        Err(e) => return Err(format!("seeding the catalogue: {e}")),
+    }
+    // ANCHOR_END: seeding
+    let app = Arc::new(App {
+        db: ctx.db.clone(),
+        node: ctx.node,
+    });
+    let pages = LiveSession::new("main").layout(layout);
+    let pages = pages::routes(pages);
+    let live = Live::new(app, &ctx.secret)
+        .i18n(ctx.i18n.clone())
+        .session_cookie(ctx.sessions.clone())
+        .root_layout(root)
+        .live_session(pages);
+    Ok(live.router_with(ASSETS.router()))
+}
+// ANCHOR_END: router

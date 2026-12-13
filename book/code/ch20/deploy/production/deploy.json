@@ -1,0 +1,17 @@
+{
+  "acme": "production",
+  "agree_tos": true,
+  "contact": [
+    "mailto:ops@kettle-and-crumb.example"
+  ],
+  "form": "mux",
+  "hosts": [
+    "192.0.2.10",
+    "198.51.100.20",
+    "203.0.113.30"
+  ],
+  "port_base": 20410,
+  "staging_memory_max": "1G",
+  "target": "x86_64-unknown-linux-musl",
+  "zone": "kettle-and-crumb.example"
+}

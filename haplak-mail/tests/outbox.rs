@@ -1,0 +1,164 @@
+//! The outbox on a three-node cluster in one process: each email sent once, by one node,
+//! with its content cleared afterwards; failures recorded; a permanent failure given up on;
+//! and a forgotten person's emails never sent.
+
+use haplak_db::{Database, DbConfig, Freshness, Models};
+use haplak_mail::{Deliverer, Email, Mail, Memory, SendError, State, deliver, forget};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const FROM: &str = "Test <test@example.com>";
+
+fn free_port() -> u16 {
+    loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("haplak-mail-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Three nodes on free ports (started again on others if a port is taken meanwhile), each
+/// with its database open.
+fn cluster(dir: &Path) -> Vec<Arc<Database>> {
+    let nodes = 'ports: loop {
+        let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
+        let mut nodes = Vec::new();
+        for i in 0..3u16 {
+            match haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }) {
+                Ok(n) => nodes.push(n),
+                Err(_) => {
+                    nodes.into_iter().for_each(|n: haplak_consensus::NodeHandle| drop(n.shutdown()));
+                    continue 'ports;
+                }
+            }
+        }
+        break nodes;
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(i, node)| {
+                s.spawn(move || {
+                    let config = DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
+                    Arc::new(Database::open(node, haplak_mail::models(Models::new()).unwrap(), config).unwrap())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn workers(dbs: &[Arc<Database>], memory: &Memory) -> Vec<Deliverer> {
+    dbs.iter().map(|db| deliver(db.clone(), Arc::new(memory.clone()), FROM.into())).collect()
+}
+
+fn stop(dir: PathBuf, workers: Vec<Deliverer>, dbs: Vec<Arc<Database>>) {
+    workers.into_iter().for_each(Deliverer::stop);
+    for db in dbs {
+        db.stop().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Waits (up to ten seconds) for `f` to hold.
+fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn email(db: &Database, id: &str) -> Email {
+    db.read(Freshness::Latest, |tx| tx.get::<Email, str>(id)).unwrap().unwrap()
+}
+
+#[test]
+fn each_email_goes_once_through_one_node_and_its_content_is_cleared() {
+    let dir = temp_dir("once");
+    let dbs = cluster(&dir);
+    let memory = Memory::default();
+    let workers = workers(&dbs, &memory);
+
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let mail = Mail::new(&format!("person{i}@example.com"), &format!("Hello {i}"), "Some text.").unwrap();
+        ids.push(mail.id().to_string());
+        dbs[i % 3].write(|tx| mail.queue(tx)).unwrap();
+    }
+    assert!(eventually(|| memory.sent().len() >= 12), "sent {}", memory.sent().len());
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = memory.sent();
+    assert_eq!(sent.len(), 12, "each once");
+    let mut message_ids: Vec<&str> = sent.iter().map(|m| m.message_id.as_str()).collect();
+    message_ids.sort();
+    message_ids.dedup();
+    assert_eq!(message_ids.len(), 12);
+    assert!(sent.iter().all(|m| m.from == FROM && m.message_id.ends_with("@example.com>")));
+    // Every node records it sent, and none keeps its content.
+    assert!(eventually(|| ids.iter().all(|id| matches!(email(&dbs[0], id).state, State::Sent { .. }))));
+    for id in &ids {
+        assert!(dbs.iter().all(|db| email(db, id).content.is_none()), "{id}");
+    }
+    stop(dir, workers, dbs);
+}
+
+#[test]
+fn failures_are_recorded_and_a_permanent_one_is_given_up_on() {
+    let dir = temp_dir("fail");
+    let dbs = cluster(&dir);
+    let memory = Memory::default();
+    memory.fail_next(SendError { error: "451 try later".into(), permanent: false });
+    let workers = workers(&dbs, &memory);
+    let a = Mail::new("ann@example.com", "First", "text").unwrap();
+    dbs[0].write(|tx| a.queue(tx)).unwrap();
+    assert!(eventually(|| matches!(email(&dbs[0], a.id()).state, State::Failed { .. })));
+    let e = email(&dbs[2], a.id());
+    assert_eq!(e.attempts, 1);
+    assert!(e.due_ms.unwrap() >= e.queued_at_ms + 60_000, "tried again after a minute");
+
+    memory.fail_next(SendError { error: "550 no such user".into(), permanent: true });
+    let b = Mail::new("bob@example.com", "Second", "text").unwrap();
+    dbs[1].write(|tx| b.queue(tx)).unwrap();
+    assert!(eventually(|| matches!(email(&dbs[0], b.id()).state, State::Dead { .. })));
+    assert!(dbs.iter().all(|db| email(db, b.id()).content.is_none()));
+    assert!(memory.sent().is_empty());
+    stop(dir, workers, dbs);
+}
+
+#[test]
+fn a_forgotten_persons_emails_are_cleared_and_never_sent() {
+    let dir = temp_dir("forget");
+    let dbs = cluster(&dir);
+    let a = Mail::new("ann@example.com", "To Ann", "text").unwrap().about("ann");
+    let b = Mail::new("bob@example.com", "To Bob", "text").unwrap().about("bob");
+    dbs[0].write(|tx| a.queue(tx).and_then(|()| b.queue(tx))).unwrap();
+    // A request to be forgotten wants every email there is: a write that finds nothing writes
+    // nothing, and so is never checked against the log, so read up to date first.
+    dbs[1].catch_up(Freshness::Latest).unwrap();
+    let forgotten = dbs[1].write(|tx| forget(tx, "ann")).unwrap();
+    assert_eq!(forgotten.value, 1);
+    let memory = Memory::default();
+    let workers = workers(&dbs, &memory);
+    assert!(eventually(|| memory.sent().len() == 1));
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = memory.sent();
+    assert_eq!((sent.len(), sent[0].to.as_str()), (1, "bob@example.com"));
+    assert!(matches!(email(&dbs[2], a.id()).state, State::Dead { .. }));
+    assert_eq!(email(&dbs[2], a.id()).content, None);
+    stop(dir, workers, dbs);
+}

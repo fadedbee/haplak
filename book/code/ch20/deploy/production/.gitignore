@@ -1,0 +1,3 @@
+# The cluster's secrets: keep them out of the repository.
+/secret
+/node-secret

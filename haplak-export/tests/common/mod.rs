@@ -1,0 +1,281 @@
+//! Shared by the export tests: models, and single-node clusters.
+
+#![allow(dead_code)]
+
+use haplak_db::{Database, DbConfig, Models};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[haplak_db::model(table_id = 1, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Account {
+    #[primary_key]
+    pub id: u64,
+    #[index(unique)]
+    pub email: String,
+    pub name: String,
+    pub balance_pence: i64,
+    pub tags: Vec<String>,
+    #[sql(timestamp_ms)]
+    pub opened_at_ms: u64,
+    #[export(skip)]
+    #[serde(default)]
+    pub phone: Option<String>,
+    pub note: Option<String>,
+}
+
+#[haplak_db::model(table_id = 2, version = 1, encoding = "postcard")]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Event {
+    #[primary_key]
+    pub id: (String, u32),
+    pub kind: String,
+    pub at: std::time::SystemTime,
+    pub data: Vec<u8>,
+}
+
+/// Version 2 of `Account` changes only an index (`name` becomes a secondary key).
+pub mod v2 {
+    use super::*;
+    #[haplak_db::model(table_id = 1, version = 2, name = "Account")]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Account {
+        #[primary_key]
+        pub id: u64,
+        #[index(unique)]
+        pub email: String,
+        #[index]
+        pub name: String,
+        pub balance_pence: i64,
+        pub tags: Vec<String>,
+        #[sql(timestamp_ms)]
+        pub opened_at_ms: u64,
+        #[export(skip)]
+        #[serde(default)]
+        pub phone: Option<String>,
+        pub note: Option<String>,
+    }
+}
+
+/// Version 3 of `Account` adds a field: a change of shape.
+pub mod v3 {
+    use super::*;
+    #[haplak_db::model(table_id = 1, version = 3, name = "Account")]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Account {
+        #[primary_key]
+        pub id: u64,
+        #[index(unique)]
+        pub email: String,
+        #[index]
+        pub name: String,
+        pub balance_pence: i64,
+        pub tags: Vec<String>,
+        #[sql(timestamp_ms)]
+        pub opened_at_ms: u64,
+        #[export(skip)]
+        #[serde(default)]
+        pub phone: Option<String>,
+        pub note: Option<String>,
+        #[serde(default)]
+        pub vip: bool,
+    }
+}
+
+pub fn models() -> Models {
+    Models::new().define::<Account>().unwrap().define::<Event>().unwrap()
+}
+
+pub fn account(id: u64) -> Account {
+    Account {
+        id,
+        email: format!("user{id}@example.org"),
+        name: format!("User O'{id}"),
+        balance_pence: id as i64 * 100 - 250,
+        tags: vec!["a\tb".into(), format!("t{id}")],
+        opened_at_ms: 1_764_928_800_000 + id,
+        phone: None,
+        note: if id.is_multiple_of(2) { Some(format!("line one\nline two \\ {id}")) } else { None },
+    }
+}
+
+pub fn event(n: u32) -> Event {
+    Event { id: (format!("ev{}", n % 3), n), kind: "login".into(), at: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123 + n as u64), data: vec![0, n as u8, 255] }
+}
+
+pub fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("haplak-export-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub fn free_port() -> u16 {
+    loop {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+pub fn node_config(dir: &Path, port: u16) -> haplak_consensus::NodeConfig {
+    haplak_consensus::NodeConfig {
+        id: 0,
+        peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], port).into())],
+        data_dir: Some(dir.join("node")),
+        quiet: true,
+        ..haplak_consensus::NodeConfig::default()
+    }
+}
+
+/// With timeouts long enough for a machine busy with every crate's tests at once.
+pub fn db_config(dir: &Path) -> DbConfig {
+    DbConfig { path: dir.join("db.redb"), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() }
+}
+
+/// A single-node cluster in `dir`, opened with `models`.
+pub fn open(dir: &Path, port: u16, models: Models) -> Database {
+    Database::open(haplak_consensus::spawn(node_config(dir, port)).unwrap(), models, db_config(dir)).unwrap()
+}
+
+/// The lines of an export, with what varies between runs (times, the cluster's name and the
+/// trailer's hash) replaced, for comparing with golden files.
+pub fn normalise(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut l = line.to_string();
+        // RFC 3339 times of the export (not the rows').
+        for (i, _) in line.match_indices("Z\"").collect::<Vec<_>>().into_iter().rev() {
+            if let Some(start) = line[..i].rfind('"') {
+                let t = &line[start + 1..i + 1];
+                if t.len() >= 20 && t.as_bytes()[4] == b'-' && t.contains('T') && !line.contains("\"model\"") {
+                    l = l.replace(t, "TIME");
+                }
+            }
+        }
+        if l.starts_with("-- ") {
+            l = "-- (comment)".into();
+        }
+        if let Some(i) = l.find("\"sha256\":\"") {
+            l = format!("{}\"sha256\":\"SHA\"}}", &l[..i]);
+        }
+        if l.contains("('time', '") {
+            let start = l.find("('time', '").unwrap() + 10;
+            let end = start + l[start..].find('\'').unwrap();
+            l.replace_range(start..end, "TIME");
+        }
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Models with checked references (`Ref<M>`), for the tests of foreign keys and
+/// import order. Table ids are their own: a database opens with these or with [`models`].
+pub mod shop {
+    use haplak_db::{Id, Model, Models, Ref};
+    use serde::{Deserialize, Serialize};
+
+    /// Users invite users: `invited_by` is cleared when the inviter goes.
+    #[haplak_db::model(table_id = 11, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct User {
+        #[primary_key]
+        pub username: String,
+        pub invited_by: Option<Ref<User>>,
+    }
+
+    #[haplak_db::model(table_id = 12, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Category {
+        #[primary_key]
+        pub name: String,
+    }
+
+    #[haplak_db::model(table_id = 13, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Product {
+        #[primary_key]
+        pub code: String,
+        pub category: Ref<Category>,
+    }
+
+    /// Written before `User` in an export (a lower table id), so a load must wait for it.
+    /// Numbered by the database (a serial key): the fixtures' explicit ids move its counter.
+    #[haplak_db::model(table_id = 10, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Purchase {
+        #[primary_key(serial)]
+        pub id: u64,
+        pub customer: Option<Ref<User>>,
+        pub product: Id<Product>,
+    }
+
+    pub fn models() -> Models {
+        Models::new().define::<User>().unwrap().define::<Category>().unwrap().define::<Product>().unwrap().define::<Purchase>().unwrap()
+    }
+
+    /// A reference made from a key, as a stored row is read: the rows refer to each other
+    /// round a cycle, so not every one can be read first. (Writing it is still checked.)
+    pub fn reference<M: Model>(key: &str) -> Ref<M>
+    where
+        M::Key: serde::de::DeserializeOwned,
+    {
+        serde_json::from_value(serde_json::json!(key)).expect("a key")
+    }
+
+    pub fn user(name: &str, invited_by: Option<&str>) -> User {
+        User { username: name.into(), invited_by: invited_by.map(reference) }
+    }
+
+    /// Ann invites Bob, who invites Cy, and Cy invites Ann (a cycle); tea has two products;
+    /// Ann and Bob have bought them.
+    pub fn fill(tx: &mut haplak_db::Tx<'_>) -> Result<(), haplak_db::Error> {
+        tx.insert(user("ann", Some("cy")))?;
+        tx.insert(user("bob", Some("ann")))?;
+        tx.insert(user("cy", Some("bob")))?;
+        tx.insert(Category { name: "tea".into() })?;
+        for code in ["teapot", "cosy"] {
+            tx.insert(Product { code: code.into(), category: reference("tea") })?;
+        }
+        for (id, who, what) in [(1, "ann", "teapot"), (2, "bob", "cosy"), (3, "ann", "cosy")] {
+            tx.insert(Purchase { id, customer: Some(reference(who)), product: Id::new(what.into()) })?;
+        }
+        Ok(())
+    }
+}
+
+/// A ticket, numbered by the database, and replies that refer to it.
+pub mod tickets {
+    use haplak_db::{Models, Ref};
+    use serde::{Deserialize, Serialize};
+
+    #[haplak_db::model(table_id = 20, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Ticket {
+        #[primary_key(serial)]
+        pub id: u64,
+        pub subject: String,
+    }
+
+    #[haplak_db::model(table_id = 21, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Reply {
+        #[primary_key(serial)]
+        pub id: u64,
+        pub ticket: Ref<Ticket>,
+        pub text: String,
+    }
+
+    pub fn models() -> Models {
+        Models::new().define::<Ticket>().unwrap().define::<Reply>().unwrap()
+    }
+
+    pub fn fill(tx: &mut haplak_db::Tx<'_>) -> Result<(), haplak_db::Error> {
+        let t = tx.insert_serial(|id| Ticket { id, subject: "kettle".into() })?;
+        tx.insert_serial(|id| Reply { id, ticket: Ref::of(&t), text: "on its way".into() })?;
+        Ok(())
+    }
+}

@@ -1,0 +1,13 @@
+# Copied into github/haplak as .gitignore by update_github_repo.sh.
+
+# Cargo's build output, here and in the starters.
+target/
+**/*.rs.bk
+
+# run.sh's nodes (configs, secrets, data and logs), in apps made from the starters.
+.haplak/
+
+# haplak-demo's and haplak-consensus's demo runs.
+demo-app-run/
+haplak-consensus/demo-run*/
+haplak-consensus/demo-dns-run*/

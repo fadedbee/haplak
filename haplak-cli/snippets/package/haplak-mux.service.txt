@@ -1,0 +1,31 @@
+# haplak-mux: forwards each connection or query on ports 443, 80 and 53 to
+# the Haplak app on this host that claims its name. Written by `haplak
+# package --mux`.
+[Unit]
+Description=haplak-mux, in front of every Haplak app here
+Requires=haplak-mux.socket
+After=haplak-mux.socket network-online.target
+Wants=network-online.target
+
+[Service]
+User=haplak-mux
+Group=haplak-mux
+ExecStart=/usr/bin/haplak-mux
+# Rereads every /etc/haplak/*/route.json; a set that conflicts is refused,
+# and the previous one kept.
+ExecReload=/bin/kill -HUP $MAINPID
+RuntimeDirectory=haplak-mux
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+Also=haplak-mux.socket

@@ -1,0 +1,8 @@
+% Print-interior preamble (POD print-ready PDFs).
+%
+% Note: Pandoc's default LaTeX template already loads hyperref with
+% `hidelinks`, so links carry no colour/box in print — no extra setup needed.
+%
+% Give TeX a little more room to break code/URLs so long tokens don't overrun
+% the narrower print measure into the binding gutter.
+\setlength{\emergencystretch}{2em}

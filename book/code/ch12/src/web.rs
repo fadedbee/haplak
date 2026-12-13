@@ -1,0 +1,123 @@
+//! The plain HTTP routes, for what a live page can't do: set a cookie (its
+//! updates travel over a WebSocket, which has no headers to put one in),
+//! and serve files. Anything can post here, so each route checks what's
+//! posted.
+
+use crate::App;
+use crate::baskets;
+use crate::core::basket::SESSION_KEY;
+use crate::core::paths;
+use crate::core::picture::Kind;
+use haplak::axum::Router;
+use haplak::axum::extract::{Form, Path, State};
+use haplak::axum::http::{HeaderMap, StatusCode, header};
+use haplak::axum::response::{IntoResponse, Redirect, Response};
+use haplak::axum::routing::{get, post};
+use haplak::db::{Error, Freshness};
+use haplak::view::csrf_valid;
+use std::sync::Arc;
+
+/// A posted form's fields, as sent.
+type Posted = Vec<(String, String)>;
+
+// ANCHOR: routes
+/// The plain routes.
+pub fn routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route(paths::ADD_TO_BASKET, post(add_to_basket))
+        .route(paths::PICTURE, get(picture))
+        .with_state(app)
+}
+// ANCHOR_END: routes
+
+// ANCHOR: add
+/// One of a product into the visitor's basket: a new basket, and a session
+/// cookie naming it, if they have none.
+async fn add_to_basket(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(posted): Form<Posted>,
+) -> Response {
+    let field =
+        |name| posted.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+    let code = field("code").cloned().unwrap_or_default();
+    let token = field("_csrf_token").map_or("", String::as_str);
+    if !csrf_valid(&app.secret, token) {
+        return back(&paths::product(&code), "expired");
+    }
+    let session = app.sessions.read(&headers); // <1>
+    let (basket, new) = match session.get(SESSION_KEY) {
+        Some(id) => (id.clone(), false),
+        None => match baskets::new_id() {
+            Ok(id) => (id, true),
+            Err(_) => {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        },
+    };
+    let now = crate::clock::now_ms();
+    let added =
+        baskets::add(&app.db, basket.clone(), code.clone(), now).await;
+    let to = match added {
+        Ok(()) => Redirect::to(&paths::basket()),
+        Err(Error::Refused(_)) => Redirect::to(&format!(
+            "{}?problem=sold-out",
+            paths::product(&code)
+        )),
+        Err(_) => Redirect::to(&format!(
+            "{}?problem=unavailable",
+            paths::product(&code)
+        )),
+    };
+    if new {
+        let cookie = app
+            .sessions
+            .put_keeping(&session, &[(SESSION_KEY, &basket)]);
+        (cookie, to).into_response() // <2>
+    } else {
+        to.into_response()
+    }
+}
+// ANCHOR_END: add
+
+// ANCHOR: picture
+/// A product's picture, if `version` is its picture's: served with the
+/// kind its bytes are, and kept by browsers for a year.
+async fn picture(
+    State(app): State<Arc<App>>,
+    Path((code, version)): Path<(String, String)>,
+) -> Response {
+    let read = app.db.read_async(Freshness::Local, move |tx| {
+        tx.get::<crate::models::Product, _>(&code)
+    });
+    let Ok(Some(product)) = read.await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(file) = product.picture.clone() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !file.commitment().hex().starts_with(&version) || version.len() < 16
+    {
+        return StatusCode::NOT_FOUND.into_response(); // <1>
+    }
+    let Ok(bytes) = app.db.read_blob_async(file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(kind) = Kind::of(&bytes) else {
+        return StatusCode::NOT_FOUND.into_response(); // <2>
+    };
+    let forever = "public, max-age=31536000, immutable";
+    let headers = [
+        (header::CONTENT_TYPE, kind.media_type()),
+        (header::CACHE_CONTROL, forever), // <3>
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'none'"), // <4>
+    ];
+    (headers, bytes).into_response()
+}
+// ANCHOR_END: picture
+
+/// Back to the form, with the name of a problem for it to show.
+fn back(form: &str, problem: &str) -> Response {
+    Redirect::to(&format!("{form}?problem={problem}")).into_response()
+}

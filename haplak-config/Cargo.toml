@@ -1,0 +1,21 @@
+[package]
+name = "haplak-config"
+version = "0.1.0"
+edition.workspace = true
+description = "Haplak's cluster configs: each node's config file for a local or deployed cluster, shared by apps and the creator (serde only)"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[features]
+default = []
+# clap derives on DevConfig, so `shop cluster-config` shares it with dev.json.
+cli = ["dep:clap"]
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

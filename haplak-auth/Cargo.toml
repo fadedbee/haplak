@@ -1,0 +1,35 @@
+[package]
+name = "haplak-auth"
+version = "0.1.0"
+edition.workspace = true
+description = "Users for apps on haplak-db and haplak-view: registering, logging in and out, and pages only a logged-in user may see"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[features]
+default = []
+# Two-factor login: codes from an authenticator app (RFC 6238), recovery codes, and the
+# admin requirement. Adds a QR code encoder (SVG only).
+totp = ["dep:qrcode"]
+
+[dependencies]
+argon2 = "0.6.0"
+axum = "0.8.9"
+haplak-db = { path = "../haplak-db", version = "0.1.0" }
+haplak-mail = { path = "../haplak-mail", version = "0.1.0" }
+getrandom = "0.3"
+ring = "0.17.14"
+haplak-view = { path = "../haplak-view", version = "0.1.0" }
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+haplak-consensus = { path = "../haplak-consensus", default-features = false }
+haplak-view = { path = "../haplak-view", features = ["testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

@@ -1,0 +1,6 @@
+<p :if={@info.is_some()} class="info">{@info}</p>
+<p :if={@saved.is_some()}>Saved {@saved}</p>
+<form phx-change="validate" phx-submit="save">
+<input name="name" value={@form.value("name")}>
+<span :if={@form.error("name").is_some()} class="error">{@form.error("name")}</span>
+</form>

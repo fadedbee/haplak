@@ -1,0 +1,19 @@
+//! Pure code: no IO, clocks, threads or randomness.  Times and random
+//! values are passed in.
+
+pub mod asset;
+pub mod client;
+pub mod cookie;
+pub mod error;
+pub mod flash;
+pub mod form;
+pub mod html;
+pub mod i18n;
+pub mod params;
+pub mod protocol;
+pub mod rate;
+pub mod rendered;
+pub mod route;
+pub mod template;
+pub mod token;
+pub mod upload;

@@ -1,0 +1,11 @@
+# LaTeX's intermediate files and the finished books.
+outputs/
+build/
+
+# forward.sh's working copies, and patch's leftovers when it carries a fix forward.
+code/.forward/
+*.orig
+*.rej
+
+# The author's own review notes.
+/review.md

@@ -1,0 +1,71 @@
+% Wraparound POD cover template (back + spine + front on one page).
+% Tokens (@NAME@) are substituted by tools/make-cover.sh with computed,
+% dimension-less inch values; TikZ derives panel positions from them.
+% standalone crops the page exactly to the TikZ bounding box, which the
+% background rectangle pins to the full cover size — one page, no overflow.
+\documentclass[border=0pt]{standalone}
+\usepackage{tikz}
+\usepackage{fontspec}
+\setmainfont{DejaVu Serif}
+
+\begin{document}
+\begin{tikzpicture}[x=1in,y=1in]
+  % Base dimensions (inches), substituted from the build.
+  \def\bleed{@BLEED@}
+  \def\trimw{@TRIMW@}
+  \def\trimh{@TRIMH@}
+  \def\spine{@SPINE@}
+  \def\fullw{@FULLW@}
+  \def\fullh{@FULLH@}
+
+  % Derived panel geometry.
+  \pgfmathsetmacro\spineL{\bleed+\trimw}          % spine left edge
+  \pgfmathsetmacro\spineR{\bleed+\trimw+\spine}   % spine right edge
+  \pgfmathsetmacro\spineMid{\bleed+\trimw+\spine/2}
+  \pgfmathsetmacro\frontC{\spineR+\trimw/2}        % front panel centre x
+  \pgfmathsetmacro\backC{\bleed+\trimw/2}          % back panel centre x
+  \pgfmathsetmacro\panelw{\trimw-1.4}              % text block width
+  \pgfmathsetmacro\titleY{\fullh-3}
+  \pgfmathsetmacro\authorY{1.6}
+  \pgfmathsetmacro\blurbY{\fullh-2.4}
+  % ISBN barcode keep-out box (back panel, lower area near spine).
+  \pgfmathsetmacro\bcLx{\spineL-2.0}
+  \pgfmathsetmacro\bcRx{\spineL-0.4}
+  \pgfmathsetmacro\bcBy{\bleed+0.5}
+  \pgfmathsetmacro\bcTy{\bleed+1.5}
+  \pgfmathsetmacro\bcCx{\spineL-1.2}
+  \pgfmathsetmacro\bcCy{\bleed+1.0}
+
+  % Full bleed background.
+  \fill[gray!12] (0,0) rectangle (\fullw,\fullh);
+
+  % Spine fold guides (printer-facing, light).
+  \draw[densely dashed,gray!50] (\spineL,0) -- (\spineL,\fullh);
+  \draw[densely dashed,gray!50] (\spineR,0) -- (\spineR,\fullh);
+
+  % ---- Front cover (right panel) ----
+  \node[align=center,text width=\panelw in,font=\Huge\bfseries]
+        at (\frontC,\titleY) {@TITLE@};
+  \node[align=center,text width=\panelw in,font=\Large]
+        at (\frontC,\authorY) {@AUTHOR@};
+
+  % ---- Spine (only label when wide enough to be legible) ----
+  \ifdim\spine in>0.25in
+    \node[rotate=-90,font=\large] at (\spineMid,\fullh/2) {@TITLE@};
+  \fi
+
+  % ---- Back cover (left panel) ----
+  \node[align=left,text width=\panelw in,font=\itshape]
+        at (\backC,\blurbY)
+        {Back-cover blurb placeholder. Lorem ipsum dolor sit amet,
+         consectetur adipiscing elit, sed do eiusmod tempor incididunt ut
+         labore et dolore magna aliqua.};
+  % ISBN / barcode keep-out area.
+  \draw[fill=white,draw=gray] (\bcLx,\bcBy) rectangle (\bcRx,\bcTy);
+  \node[font=\footnotesize\ttfamily] at (\bcCx,\bcCy) {ISBN barcode};
+
+  % Printer/publisher tag (outside trim, in bleed) — for proofing only.
+  \node[anchor=south west,font=\tiny\ttfamily,gray] at (0.05,0.05)
+        {@PUBLISHER@ @COUNTRY@ cover -- spine @SPINE@in for @PAGES@pp};
+\end{tikzpicture}
+\end{document}

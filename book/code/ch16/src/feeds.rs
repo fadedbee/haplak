@@ -1,0 +1,121 @@
+//! For search engines and feed readers: a sitemap of the shop's pages,
+//! and an Atom feed of its newest products.
+
+use crate::App;
+use crate::core::paths;
+use crate::models::{Product, ProductIndex};
+use haplak::axum::Router;
+use haplak::axum::extract::State;
+use haplak::axum::http::{HeaderMap, StatusCode, header};
+use haplak::axum::response::{IntoResponse, Response};
+use haplak::axum::routing::get;
+use haplak::db::Freshness;
+use haplak::view::{Timestamp, escape};
+use std::sync::Arc;
+
+/// How many products the feed lists.
+const NEWEST: usize = 20;
+
+/// The routes.
+pub fn routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route(paths::SITEMAP, get(sitemap))
+        .route(paths::FEED, get(feed))
+        .with_state(app)
+}
+
+// ANCHOR: base
+/// The shop's address: the config's `base_url`, or the address this
+/// request came to.
+fn base(app: &App, headers: &HeaderMap) -> String {
+    if let Some(url) = &app.base_url {
+        return url.trim_end_matches('/').to_string();
+    }
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    format!("http://{}", host.unwrap_or("localhost"))
+}
+// ANCHOR_END: base
+
+// ANCHOR: sitemap
+/// Every page a search engine should know: the fixed ones, and each
+/// product's.
+async fn sitemap(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Response {
+    let base = base(&app, &headers);
+    let read = app
+        .db
+        .read_async(Freshness::Local, |tx| tx.all::<Product>());
+    let Ok(products) = read.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let sold = products.iter().filter(|p| !p.discontinued);
+    let fixed = [paths::home(), paths::about(), paths::products()];
+    let pages = fixed
+        .into_iter()
+        .chain(sold.map(|p| paths::product(&p.code)));
+    let mut xml = String::from(concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    ));
+    for page in pages {
+        xml += &format!(
+            "  <url><loc>{}</loc></url>\n",
+            escape(&format!("{base}{page}"))
+        );
+    }
+    xml += "</urlset>\n";
+    ([(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+}
+// ANCHOR_END: sitemap
+
+// ANCHOR: feed
+/// The newest products, as an Atom feed.
+async fn feed(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let base = base(&app, &headers);
+    let read = app.db.read_async(Freshness::Local, |tx| {
+        tx.range_by(ProductIndex::added_ms, ..) // <1>
+    });
+    let Ok(products) = read.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let sold = products.iter().filter(|p| !p.discontinued);
+    let newest: Vec<&Product> = sold.rev().take(NEWEST).collect(); // <2>
+    let time = |ms: u64| {
+        let at = Timestamp::from_millisecond(ms as i64);
+        at.unwrap_or(Timestamp::UNIX_EPOCH).to_string() // <3>
+    };
+    let updated = time(newest.first().map_or(0, |p| p.added_ms));
+    let mut xml = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n",
+            "  <title>{shop}: new in</title>\n",
+            "  <id>{base}/</id>\n",
+            "  <link href=\"{base}/\"/>\n",
+            "  <updated>{updated}</updated>\n"
+        ),
+        shop = escape(crate::NAME),
+        base = escape(&base),
+        updated = updated,
+    );
+    for p in newest {
+        let url = escape(&format!("{base}{}", paths::product(&p.code)));
+        xml += &format!(
+            concat!(
+                "  <entry>\n    <title>{}</title>\n    <id>{}</id>\n",
+                "    <link href=\"{}\"/>\n    <updated>{}</updated>\n",
+                "    <summary>{}</summary>\n  </entry>\n"
+            ),
+            escape(&p.name),
+            url,
+            url,
+            time(p.added_ms),
+            escape(&p.description),
+        );
+    }
+    xml += "</feed>\n";
+    ([(header::CONTENT_TYPE, "application/atom+xml")], xml).into_response()
+}
+// ANCHOR_END: feed

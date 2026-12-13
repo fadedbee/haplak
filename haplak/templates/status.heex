@@ -1,0 +1,26 @@
+<h1>{&@heading}</h1>
+<p class="muted">{t("haplak-status-help")}</p>
+<p class={if @serving { "notice" } else { "error" }} role="status">{&@state}</p>
+<ul class="status">
+  <li>{&@leader}</li>
+  <li>{&@applied}</li>
+  <li>{&@log}</li>
+  <li class={if @clock_out { "error" } else { "" }}>{&@clock}</li>
+  <li :if={@clock_out} class="error">{t("haplak-status-clock-out")}</li>
+  <li class={if @digests_bad { "error" } else { "" }}>{&@digests}</li>
+  <li>{&@blobs}</li>
+  <li>{&@up_for}</li>
+</ul>
+<h2>{t("haplak-status-nodes")}</h2>
+<ul class="nodes">
+  <li :for={n <- &@nodes} :key={n.id.to_string()}
+      class={if n.functioning { "up" } else { "down" }}>
+    <strong>{&n.name}</strong>
+    <span :if={n.me} class="tag">{t("haplak-status-this")}</span>
+    <span :if={n.leader} class="tag">{t("haplak-status-leader-tag")}</span>
+    <span :if={!n.me && n.functioning}>{t("haplak-status-up")}</span>
+    <span :if={!n.functioning}>{t("haplak-status-down")}</span>
+    <span :if={n.heard.is_some()} class="muted">{n.heard.as_deref().unwrap_or("")}</span>
+    <span :if={n.rtt.is_some()} class="muted">{n.rtt.as_deref().unwrap_or("")}</span>
+  </li>
+</ul>

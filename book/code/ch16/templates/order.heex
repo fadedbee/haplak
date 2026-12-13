@@ -1,0 +1,17 @@
+<h1>{t("app-order-heading")}</h1>
+<p>{t("app-order-number", id = @order.id.to_string(), at = placed(&@order))}</p>
+<ul class="products">
+  <li :for={line <- &@order.lines} :key={line.product.clone()}>
+    {t("app-basket-line", quantity = line.quantity, name = &line.name,
+       price = pounds(line.price_pence))}
+  </li>
+</ul>
+<p class="price">
+  {t("app-order-total", total = pounds(@order.total_pence),
+     payment = &@order.payment)}
+</p>
+<h2>{t("app-order-delivery")}</h2>
+<p :if={@order.delivery.is_none()} class="muted">{t("app-order-no-address")}</p>
+<address :for={a <- &@order.delivery}>
+  {&a.name}<br>{&a.street}<br>{&a.town}<br>{&a.postcode}
+</address>

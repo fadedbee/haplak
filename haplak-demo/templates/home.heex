@@ -1,0 +1,10 @@
+<h1>{t("demo-title-home")}</h1>
+<p id="registered">{t("demo-registered", count = @users)}</p>
+<section :if={@name.is_some()}>
+  <p>{t("demo-welcome", name = @name.as_deref().unwrap_or(""))}</p>
+  <p class="muted">{t("demo-welcome-help")}</p>
+</section>
+<section :if={@name.is_none()}>
+  <p>{t("demo-not-logged-in")}</p>
+  <p class="muted">{t("demo-not-logged-in-help")}</p>
+</section>

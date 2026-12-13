@@ -1,0 +1,11 @@
+[package]
+name = "haplak-test-app"
+version = "0.0.0"
+edition.workspace = true
+description = "An app that depends on haplak alone (and serde, for its models), using every macro: proves the macros find their crates through haplak"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+haplak = { path = ".." }
+serde = { version = "1.0.229", features = ["derive"] }

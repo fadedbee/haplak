@@ -1,0 +1,20 @@
+[package]
+name = "shop-ch04"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "shop"
+
+[[bin]]
+name = "shop"
+path = "src/main.rs"
+
+[dependencies]
+haplak = { path = "../../../haplak", default-features = false }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+haplak = { path = "../../../haplak", default-features = false, features = ["testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

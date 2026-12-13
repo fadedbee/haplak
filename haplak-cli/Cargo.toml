@@ -1,0 +1,21 @@
+[package]
+name = "haplak-cli"
+version = "0.1.0"
+edition.workspace = true
+description = "Haplak's creator: `haplak new` writes a new app, with the script that runs it on this machine"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+keywords = ["web", "framework", "cluster", "generator", "cli"]
+categories = ["command-line-utilities", "web-programming"]
+
+# The creator is light: it doesn't depend on the framework, so it installs in seconds. The
+# starters it writes are embedded (see build.rs and pack.sh).
+[[bin]]
+name = "haplak"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+haplak-config = { path = "../haplak-config", version = "0.1.0", features = ["cli"] }
+serde_json = "1.0.154"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }

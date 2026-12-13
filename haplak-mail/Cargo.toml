@@ -1,0 +1,26 @@
+[package]
+name = "haplak-mail"
+version = "0.1.0"
+edition.workspace = true
+description = "Email for apps on haplak-db: an outbox of rows, each email sent by one node of the cluster, over SMTP"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+
+[features]
+default = ["cli"]
+# clap derives on MailConfig, so an app's command line can share it with its config file.
+cli = ["dep:clap"]
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+haplak-db = { path = "../haplak-db", version = "0.1.0" }
+getrandom = "0.3"
+lettre = { version = "0.11.22", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+haplak-consensus = { path = "../haplak-consensus", default-features = false }
+
+# docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
+[package.metadata.docs.rs]
+all-features = true

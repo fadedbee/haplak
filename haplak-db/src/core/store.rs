@@ -1,0 +1,152 @@
+//! What validation and apply need from storage, as traits, so that the same rules run on
+//! redb in production and on [`super::memstore::MemStore`] in tests and simulations.
+//!
+//! Pure: the traits and types only.
+
+use super::envelope::{IndexKey, KeyRange, TableId, Value};
+use super::key::Key;
+use super::schema::{ModelDef, Schema};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// A stored row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    /// The global index of the command that last wrote it.
+    pub version: u64,
+    /// The version of the model it was written as (0: unknown, written without one by
+    /// byte-level code).
+    pub model_version: u32,
+    pub value: Value,
+    /// Its secondary keys, kept with it so that an update or removal can delete the old
+    /// index entries without decoding the value.
+    pub indexes: Vec<IndexKey>,
+}
+
+/// A model's rows, or one of its secondary indexes: what a scan covers, and what has a
+/// version for scan validation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Table {
+    Rows(TableId),
+    Index(TableId, String),
+}
+
+impl fmt::Display for Table {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Table::Rows(m) => write!(f, "rows:{m}"),
+            Table::Index(m, i) => write!(f, "index:{m}:{i}"),
+        }
+    }
+}
+
+/// A consistent, read-only view of the database, as a transaction runs against it.
+pub trait Snapshot {
+    /// How many commands had been applied when this snapshot was taken. Every row version
+    /// it shows is below this.
+    fn applied_index(&self) -> u64;
+
+    fn get(&self, model: TableId, key: &Key) -> Option<Row>;
+
+    /// A model's rows in `range`, in key order.
+    fn scan(&self, model: TableId, range: &KeyRange) -> Vec<(Key, Row)>;
+
+    /// A secondary index's entries with keys in `range`, as `(secondary key, primary key)`,
+    /// in that order.
+    fn index_scan(&self, model: TableId, index: &str, range: &KeyRange) -> Vec<(Key, Key)>;
+
+    /// The first `limit` of [`Snapshot::scan`]'s rows. A store that can stop reading early
+    /// overrides it.
+    fn scan_first(&self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, Row)> {
+        let mut rows = self.scan(model, range);
+        rows.truncate(limit);
+        rows
+    }
+
+    /// The first `limit` of [`Snapshot::index_scan`]'s entries. A store that can stop reading
+    /// early overrides it.
+    fn index_scan_first(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+        let mut entries = self.index_scan(model, index, range);
+        entries.truncate(limit);
+        entries
+    }
+
+    /// The last `limit` of [`Snapshot::scan`]'s rows, the last first. A store that can read
+    /// backwards overrides it.
+    fn scan_last(&self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, Row)> {
+        let mut rows = self.scan(model, range);
+        rows.reverse();
+        rows.truncate(limit);
+        rows
+    }
+
+    /// The last `limit` of [`Snapshot::index_scan`]'s entries, the last first. A store that
+    /// can read backwards overrides it.
+    fn index_scan_last(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+        let mut entries = self.index_scan(model, index, range);
+        entries.reverse();
+        entries.truncate(limit);
+        entries
+    }
+
+    /// The schema recorded so far.
+    fn schema(&self) -> Schema;
+}
+
+/// The state the applier changes. Its methods are called only by `apply`, in log order.
+pub trait Store {
+    fn get(&self, model: TableId, key: &Key) -> Option<Row>;
+
+    /// The primary keys whose rows have `key` in `index`.
+    fn index_owners(&self, model: TableId, index: &str, key: &Key) -> Vec<Key>;
+
+    /// A model's rows in `range`, in key order (for schema transactions, which check or
+    /// change a whole table).
+    fn rows_in(&self, model: TableId, range: &KeyRange) -> Vec<(Key, Row)>;
+
+    /// An index's entries, as `(secondary key, primary key)`.
+    fn index_entries(&self, model: TableId, index: &str) -> Vec<(Key, Key)>;
+
+    /// The highest row version written in `table`, if anything has been.
+    fn table_version(&self, table: &Table) -> Option<u64>;
+
+    fn put(&mut self, model: TableId, key: Key, row: Row);
+
+    fn remove(&mut self, model: TableId, key: &Key);
+
+    fn index_insert(&mut self, model: TableId, index: &str, key: Key, primary: Key);
+
+    fn index_remove(&mut self, model: TableId, index: &str, key: &Key, primary: &Key);
+
+    fn set_table_version(&mut self, table: Table, version: u64);
+
+    /// Records that commands up to (not including) `next` have been applied.
+    fn set_applied_index(&mut self, next: u64);
+
+    /// A model's recorded definition.
+    fn model(&self, model: TableId) -> Option<ModelDef>;
+
+    /// Records a model's definition.
+    fn define(&mut self, model: TableId, def: ModelDef);
+
+    /// Every recorded definition (for the checks on references, which need the models that
+    /// refer to a removed row's).
+    fn recorded_schema(&self) -> Schema;
+
+    /// The blobs (commitments, as hex, sorted) that row `key` of `model` holds, as
+    /// the write that put it declared.
+    fn row_items(&self, model: TableId, key: &Key) -> Vec<String>;
+
+    /// Records them (none: forgets the row's entry).
+    fn set_row_items(&mut self, model: TableId, key: &Key, items: &[String]);
+
+    /// How many rows hold blob `c` (as hex).
+    fn item_refs(&self, c: &str) -> u64;
+
+    /// Records it (0: forgets the item).
+    fn set_item_refs(&mut self, c: &str, n: u64);
+
+    /// A write declared no items (format 1), so rows may hold items nobody listed: the
+    /// references are incomplete, and nothing may be deleted for lack of one.
+    fn set_items_incomplete(&mut self);
+}

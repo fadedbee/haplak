@@ -1,0 +1,37 @@
+/* Minimal styling for EPUB / AZW3 output. */
+
+body {
+  line-height: 1.5;
+  margin: 1em;
+}
+
+h1, h2, h3 {
+  font-family: sans-serif;
+  line-height: 1.2;
+}
+
+/* Code blocks (Pandoc/skylighting wraps them in pre > code). */
+pre {
+  background: #f4f4f4;
+  padding: 0.6em 0.8em;
+  overflow-x: auto;
+  border-radius: 4px;
+}
+
+code {
+  font-family: "DejaVu Sans Mono", monospace;
+  font-size: 0.9em;
+}
+
+/* Display math centred. */
+.math.display {
+  text-align: center;
+}
+
+/* Boxes and sidebars (filters/boxes.lua). */
+.box { border: 1px solid #999; border-radius: 4px; padding: 0.2em 1em; margin: 1em 0; background: #f7f7f7; }
+.box.tip { border-color: #2e6b2e; }
+.box.note { border-color: #2e3f8f; }
+.box.warning { border-color: #a01c1c; }
+.box.sidebar { border-color: #8a5a00; }
+.box-title p { margin: 0.4em 0; font-family: sans-serif; }

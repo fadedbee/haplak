@@ -1,0 +1,4 @@
+# Cargo's build output.
+/target/
+# run.sh's nodes: their configs, secrets, data and logs.
+/.haplak/

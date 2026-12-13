@@ -1,0 +1,93 @@
+//! haplak-view: a Phoenix LiveView server in Rust, for the unmodified
+//! LiveView JavaScript client.
+//!
+//! - **Pure code** ([`core`]): the rendered tree and its diff, templates,
+//!   channel messages, signed tokens, parameters, routes, forms and flash.
+//! - **[`LiveView`]** and [`LiveContext`]: what an app implements, and what
+//!   its callbacks act through.
+//! - **[`Live`]**: serves the views with axum (the first HTTP render, the
+//!   WebSocket, and the JavaScript client).
+//! - **`testing`** (with the `testing` feature): a client that speaks the
+//!   protocol, for tests.
+//!
+//! **Named routes** ([`routes!`]): each route is declared once, with a
+//! name, and links, navigation and redirects call the function it
+//! generates, so a renamed route or a missing argument is a build error:
+//!
+//! ```
+//! mod paths {
+//!     haplak_view::routes! {
+//!         accounts = "/accounts",
+//!         account = "/accounts/{number}",
+//!         document = "/accounts/{number}/documents/{index}",
+//!     }
+//! }
+//! assert_eq!(paths::ACCOUNT, "/accounts/{number}"); // for the router
+//! assert_eq!(paths::account("00000007"), "/accounts/00000007");
+//! assert_eq!(paths::document(7, 0), "/accounts/7/documents/0");
+//! assert_eq!(paths::account("a b/c"), "/accounts/a%20b%2Fc", "each argument is percent-encoded");
+//! ```
+//!
+//! A pattern haplak-view's router couldn't match is refused at build time:
+//!
+//! ```compile_fail
+//! haplak_view::routes! { account = "accounts/{number}" }
+//! ```
+//!
+//! ```compile_fail
+//! haplak_view::routes! { account = "/accounts/{number}/{number}" }
+//! ```
+//!
+//! ```compile_fail
+//! haplak_view::routes! { account = "/accounts/n{number}" }
+//! ```
+//!
+//! and so is a link with the wrong arguments:
+//!
+//! ```compile_fail
+//! haplak_view::routes! { account = "/accounts/{number}" }
+//! let _ = account();
+//! ```
+//!
+//! Templates are HEEx-like files compiled by `#[derive(Template)]`.
+//! Text comes from Fluent catalogues (`locales/`), rendered in each
+//! viewer's locale and time zone ([`Lang`]).
+
+// So `::haplak_view::...` in macro output works here too.
+extern crate self as haplak_view;
+
+pub mod asset;
+pub mod core;
+pub mod error;
+pub mod live_view;
+pub mod panic;
+pub mod rate;
+pub mod server;
+pub mod session_cookie;
+pub mod upload;
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use crate::asset::Assets;
+pub use crate::error::{ErrorReporter, JournalReporter, MemoryReporter, Panic, Report};
+pub use crate::core::flash::Flash;
+pub use crate::core::form::{Form, Forms};
+pub use crate::core::i18n::{Catalogue, I18n, Lang, CATALOGUE};
+pub use jiff::Timestamp;
+pub use jiff::tz::TimeZone;
+pub use haplak_message::{Arg, Currency, Message, Money};
+pub use crate::core::html::{AttrValue, Safe, ToDynamic, escape, text_of, unescape};
+pub use crate::core::params::{Params, encode, encode_segment};
+pub use crate::core::rate::{Network, Rate, Who};
+pub use crate::rate::{Limits, RateLimit};
+pub use crate::core::rendered::{Comprehension, Dynamic, Rendered};
+pub use crate::core::template::{FlashGroup, FormProblem, Input, Navigate, Patch, Template, TextTemplate};
+pub use crate::live_view::{Gone, LiveContext, LiveView, Mailbox, Nav, Refusal, Session};
+pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIVEVIEW_VERSION, LOCALE_KEY, Live, LiveSession, PHOENIX_VERSION, Page, ZONE_KEY, client_addr, default_layout, request_lang};
+pub use crate::session_cookie::{ISSUED_KEY, SessionCookie};
+pub use crate::core::upload::{Entry, EntryMeta, EntryState, UploadConfig};
+pub use crate::upload::{LiveFileInput, LiveImgPreview, MakeWriter, TempFiles, TempUpload, UploadChanged, UploadRef, UploadWriter};
+pub use haplak_view_macros::{FormData, Template, TextTemplate, asset, assets, catalogue, msg, routes};
+
+/// For `async fn` in [`LiveView`] implementations: `#[haplak_view::async_trait]`.
+pub use async_trait::async_trait;
