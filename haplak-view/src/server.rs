@@ -62,8 +62,11 @@ const APP_JS: &str = r#"(function () {
   var tz = "";
   try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
   if (tz) { document.cookie = "haplak_tz=" + encodeURIComponent(tz) + "; Path=/; Max-Age=31536000; SameSite=Lax"; }
+  // The app's hooks: its own scripts add to this, before or after this one runs.
+  var hooks = window.HaplakHooks = window.HaplakHooks || {};
   var liveSocket = new LiveView.LiveSocket("/live", Phoenix.Socket, {
     params: { _csrf_token: meta ? meta.getAttribute("content") : null, _tz: tz },
+    hooks: hooks,
   });
   liveSocket.connect();
   window.liveSocket = liveSocket;
@@ -545,8 +548,17 @@ impl<S: Send + Sync + 'static> Process<S> {
             self.sent_title = self.ctx.title.clone();
             d.get_or_insert_with(|| json!({}))["t"] = json!(self.sent_title.clone().unwrap_or_default());
         }
+        if let Some(events) = events_json(&mut self.ctx) {
+            d.get_or_insert_with(|| json!({}))["e"] = events;
+        }
         d
     }
+}
+
+/// The events pushed for the page's hooks, as LiveView's client takes them: `[[event, payload]]`.
+fn events_json<S>(ctx: &mut LiveContext<S>) -> Option<Value> {
+    let events = ctx.take_events();
+    (!events.is_empty()).then(|| Value::Array(events.into_iter().map(|(e, p)| json!([e, p])).collect()))
 }
 
 /// The view's render, in its session's app layout.
@@ -560,7 +572,8 @@ fn render<S: Send + Sync + 'static>(view: &dyn AnyView<S>, layout: Option<&AppLa
 
 /// Where a callback asked to go, as the client expects it in a reply or push.
 enum Going {
-    Patch(String),
+    /// `{"to", "kind"}`, as the rest.
+    Patch(Value),
     Navigate(Value),
     Redirect(Value),
 }
@@ -677,7 +690,7 @@ impl<S: Send + Sync + 'static> Live<S> {
             Err(r) => return self.refused(r, &ctx.flash, &ctx.lang),
         };
         view.handle_params(&mut ctx, &params).await;
-        if let Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Redirect(to)) = ctx.nav.take() {
+        if let Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Replace(to) | Nav::Redirect(to)) = ctx.nav.take() {
             return self.see_other(&to, &ctx.flash);
         }
         let html = render(view.as_ref(), ls.layout.as_ref(), &ctx).to_html();
@@ -1007,11 +1020,15 @@ impl<S: Send + Sync + 'static> Live<S> {
     async fn settle(&self, p: &mut Process<S>) -> (Option<Value>, Option<Going>) {
         let going = match p.ctx.nav.take() {
             None => None,
-            Some(Nav::Patch(to)) => {
+            Some(nav @ (Nav::Patch(_) | Nav::Replace(_))) => {
+                let (to, kind) = match nav {
+                    Nav::Replace(to) => (to, "replace"),
+                    Nav::Patch(to) | Nav::Navigate(to) | Nav::Redirect(to) => (to, "push"),
+                };
                 if self.patch(p, &to).await {
                     // A navigation asked for by handle_params is not followed.
                     p.ctx.nav = None;
-                    Some(Going::Patch(to))
+                    Some(Going::Patch(json!({"to": to, "kind": kind})))
                 } else {
                     // Another route: navigate there instead.
                     Some(Going::Navigate(nav_json(&to, self.flash_token(&p.ctx.flash))))
@@ -1068,7 +1085,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         };
         view.handle_params(&mut ctx, &params).await;
         match ctx.nav.take() {
-            Some(Nav::Navigate(to) | Nav::Patch(to)) => return refuse(json!({"live_redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
+            Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Replace(to)) => return refuse(json!({"live_redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
             Some(Nav::Redirect(to)) => return refuse(json!({"redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
             None => {}
         }
@@ -1076,6 +1093,9 @@ impl<S: Send + Sync + 'static> Live<S> {
         let mut json = rendered.to_json();
         if let Some(t) = &ctx.title {
             json["t"] = json!(t);
+        }
+        if let Some(events) = events_json(&mut ctx) {
+            json["e"] = events;
         }
         let sent_title = ctx.title.clone();
         procs.insert(
@@ -1109,7 +1129,7 @@ impl<S: Send + Sync + 'static> Live<S> {
             out.push(ChanMsg::push(jr, topic, "diff", d));
         }
         match going {
-            Some(Going::Patch(to)) => out.push(ChanMsg::push(jr, topic, "live_patch", json!({"to": to, "kind": "push"}))),
+            Some(Going::Patch(v)) => out.push(ChanMsg::push(jr, topic, "live_patch", v)),
             Some(Going::Navigate(v)) => out.push(ChanMsg::push(jr, topic, "live_redirect", v)),
             Some(Going::Redirect(v)) => out.push(ChanMsg::push(jr, topic, "redirect", v)),
             None => {}
@@ -1134,8 +1154,8 @@ fn reply_body(diff: Option<Value>, going: Option<Going>) -> Value {
         m.insert("diff".into(), d);
     }
     match going {
-        Some(Going::Patch(to)) => {
-            m.insert("live_patch".into(), json!({"to": to, "kind": "push"}));
+        Some(Going::Patch(v)) => {
+            m.insert("live_patch".into(), v);
         }
         Some(Going::Navigate(v)) => {
             m.insert("live_redirect".into(), v);

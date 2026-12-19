@@ -13,16 +13,17 @@
 //! A build without the feature can't check codes, so a user with one is refused at login
 //! ([`crate::Login::CodeUnavailable`]), never let in without it.
 
-use crate::auth::{Auth, Refused, now_ms};
+use crate::auth::{Auth, Refused};
 use crate::core::models::{TwoFactor, User};
 use crate::core::totp::{self, RECOVERY_CODES};
-use haplak_db::{Committed, Freshness, Ref};
+use haplak_db::{AgreedTime, Committed, Freshness, Ref};
 use haplak_view::{Lang, msg};
 use std::net::IpAddr;
+use std::time::Duration;
 
 /// Wrong codes in a row before a user's code step is locked, and for how long.
 pub const CODE_FAILURES: u32 = 5;
-pub const CODE_LOCK_MS: u64 = 15 * 60_000;
+pub const CODE_LOCK: Duration = Duration::from_secs(15 * 60);
 
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
@@ -90,7 +91,7 @@ impl Auth {
                 if tx.get::<TwoFactor, _>(&id)?.is_some_and(|t| t.confirmed) {
                     return Err(haplak_db::refused("auth-2fa-already"));
                 }
-                let row = TwoFactor { user: id, account: Ref::of(&user), secret: sealed.clone(), confirmed: false, last_step: 0, failures: 0, locked_until_ms: 0, recovery: Vec::new(), enabled_at_ms: 0 };
+                let row = TwoFactor { user: id, account: Ref::of(&user), secret: sealed.clone(), confirmed: false, last_step: 0, failures: 0, locked_until: None, recovery: Vec::new(), enabled_at: None };
                 tx.upsert(row)?;
                 Ok(())
             })
@@ -108,8 +109,7 @@ impl Auth {
         });
         let row = row.await.map_err(Refused::Unavailable)?.filter(|t| !t.confirmed).ok_or(Refused::NotAllowed)?;
         let secret = totp::open(&self.key(), me.id, &row.secret).ok_or(Refused::NotAllowed)?;
-        let now = now_ms();
-        let step = totp::verify(&secret, code, now / 1000, 0).ok_or(Refused::Wrong)?;
+        let step = totp::verify(&secret, code, self.db.now().unix_secs(), 0).ok_or(Refused::Wrong)?;
         let codes = new_recovery_codes();
         let hashes: Vec<String> = codes.iter().map(|c| totp::recovery_hash(c)).collect();
         let notice = lang.and_then(|l| self.notice_parts(l, "on"));
@@ -124,7 +124,7 @@ impl Auth {
                 t.confirmed = true;
                 t.last_step = step;
                 t.recovery = hashes.clone();
-                t.enabled_at_ms = now;
+                t.enabled_at = Some(AgreedTime::on_commit());
                 tx.update(t)?;
                 if let (Some(n), Some(u)) = (&notice, tx.get::<User, _>(&id)?) {
                     n.queue(tx, &u)?;
@@ -141,12 +141,12 @@ impl Auth {
     pub async fn check_code(&self, client: Option<IpAddr>, id: u64, code: &str, lang: Option<&Lang>) -> Result<Committed<User>, Refused> {
         let net = client.map(haplak_view::Network::of);
         if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, now_ms()).is_some()
+            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
         {
             return Err(Refused::LockedOut);
         }
         let key = self.key();
-        let now = now_ms();
+        let now = self.db.now();
         let notice = lang.and_then(|l| self.notice_parts(l, "recovery"));
         let typed = code.trim().to_string();
         let written = self
@@ -154,11 +154,11 @@ impl Auth {
             .write_async(move |tx| {
                 let mut t = tx.get::<TwoFactor, _>(&id)?.filter(|t| t.confirmed).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
                 let user = tx.get::<User, _>(&id)?.filter(|u| !u.disabled).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
-                if t.locked_until_ms > now {
+                if t.locked_until.is_some_and(|until| until > now) {
                     return Ok(Checked::Locked);
                 }
                 let secret = totp::open(&key, id, &t.secret).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
-                if let Some(step) = totp::verify(&secret, &typed, now / 1000, t.last_step) {
+                if let Some(step) = totp::verify(&secret, &typed, now.unix_secs(), t.last_step) {
                     t.last_step = step;
                     t.failures = 0;
                     tx.update(t)?;
@@ -177,7 +177,7 @@ impl Auth {
                 t.failures += 1;
                 if t.failures >= CODE_FAILURES {
                     t.failures = 0;
-                    t.locked_until_ms = now + CODE_LOCK_MS;
+                    t.locked_until = Some(now + CODE_LOCK);
                 }
                 tx.update(t)?;
                 Ok(Checked::Wrong)

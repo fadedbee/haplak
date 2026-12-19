@@ -1,32 +1,36 @@
-//! Daily work: when it's due.
+//! Daily work: when it's next due.
 
-// ANCHOR: due
-/// The hour of the day (UTC) daily work runs from.
-pub const DAILY_HOUR: u64 = 7;
+use haplak::db::ClusterTime;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+// ANCHOR: next
+/// The hour of the day (UTC) daily work is done at.
+pub const DAILY_HOUR: u8 = 7;
 
-/// The day (since 1970, UTC) daily work is due for at `now_ms`, if it's
-/// past the hour; `None` before it.
-pub fn due_day(now_ms: u64) -> Option<u64> {
-    let (day, into) = (now_ms / DAY_MS, now_ms % DAY_MS);
-    (into >= DAILY_HOUR * 60 * 60 * 1000).then_some(day)
+/// The first seven o'clock after `now`.
+pub fn next_morning(now: ClusterTime) -> ClusterTime {
+    let today = now.date().at_hour(DAILY_HOUR);
+    if now < today {
+        today
+    } else {
+        now.date().next().at_hour(DAILY_HOUR)
+    }
 }
-// ANCHOR_END: due
+// ANCHOR_END: next
 
-/// A moment on day `day`, at `hour` and `minute` (UTC), in ms: for tests.
-pub fn at(day: u64, hour: u64, minute: u64) -> u64 {
-    day * DAY_MS + (hour * 60 + minute) * 60 * 1000
-}
-
+// ANCHOR: tests
 #[cfg(test)]
 mod tests {
     use super::*;
+    use haplak::db::Date;
 
     #[test]
-    fn daily_work_is_due_from_seven() {
-        assert_eq!(due_day(at(20_000, 6, 59)), None);
-        assert_eq!(due_day(at(20_000, 7, 0)), Some(20_000));
-        assert_eq!(due_day(at(20_000, 23, 59)), Some(20_000));
+    fn the_next_morning_is_today_until_seven() {
+        let day = Date::new(2026, 12, 31).unwrap();
+        let (six, seven) = (day.at_hour(6), day.at_hour(7));
+        let new_year = Date::new(2027, 1, 1).unwrap().at_hour(7);
+        assert_eq!(next_morning(six), seven);
+        assert_eq!(next_morning(seven), new_year); // never now
+        assert_eq!(next_morning(day.at_hour(23)), new_year);
     }
 }
+// ANCHOR_END: tests

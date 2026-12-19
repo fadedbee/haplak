@@ -30,28 +30,32 @@ pub mod core;
 pub mod email;
 pub mod email_live;
 pub mod hash;
+pub mod links;
 pub mod live;
 mod notice;
+pub mod recovery;
 #[cfg(feature = "totp")]
 pub mod two_factor;
 #[cfg(feature = "totp")]
 pub mod two_factor_live;
 pub mod web;
 
-pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, Refused, Registration, USER_KEY, remove_user, require_user, who};
+pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, REGISTERED_KEY, Refused, Registration, USER_KEY, remove_user, require_user, who};
 pub use crate::admin::{Updated, UserAction};
 pub use crate::core::budget::Budget;
-pub use crate::core::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex, mail_tag};
+pub use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, TwoFactor, User, UserIndex, mail_tag};
 pub use crate::core::paths;
 use haplak_view::{Catalogue, LiveSession};
 
 /// haplak-auth's messages (keys `auth-*`), for the app's `I18n`.
 pub const CATALOGUE: Catalogue = haplak_view::catalogue!();
 
-/// haplak-auth's models (`User`, `AuthSettings`, `InviteUsed`, `TwoFactor`, and
-/// haplak-mail's outbox), added to the app's.
+/// haplak-auth's models (`User`, `AuthSettings`, `InviteUsed`, `TwoFactor`, `Recovery`,
+/// `PasswordLink`, and haplak-mail's outbox), added to the app's.
 pub fn models(models: haplak_db::Models) -> Result<haplak_db::Models, haplak_db::Error> {
-    haplak_mail::models(models)?.define::<User>()?.define::<AuthSettings>()?.define::<InviteUsed>()?.define::<TwoFactor>()
+    // (`Auth::start` migrates the invitations.)
+    let models = haplak_mail::models(models)?.define::<User>()?.define::<AuthSettings>()?.define::<InviteUsed>()?.define::<TwoFactor>()?.define::<Recovery>()?.define::<PasswordLink>()?;
+    Ok(models.reads_older::<InviteUsed>())
 }
 
 /// For an app's tests: the code an authenticator app would show now, for a secret as the

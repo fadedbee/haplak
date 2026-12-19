@@ -15,9 +15,11 @@ pub mod core;
 
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::net::IpAddr;
 
 pub use crate::core::cluster::{LETS_ENCRYPT, LETS_ENCRYPT_STAGING, Layout, Place, Public, configs, deploy_layout, dev_layout, etc, node_count_problem, var};
-pub use crate::core::route::{BLOCK, DEFAULT_TARGET, Form, MUX, RouteConfig, STAGING, TARGETS, debian_arch, package_name, suggest_port_base};
+pub use crate::core::host::Host;
+pub use crate::core::route::{BLOCK, DEFAULT_TARGET, FIRST_CLAIMED, Form, MUX, PORT_BLOCK, RouteConfig, STAGING, TARGETS, block_size, debian_arch, package_name, suggest_port_base};
 pub use crate::core::overlay::overlay;
 
 /// A cluster on this machine, for development: `dev.json`, and the same fields as flags.
@@ -52,9 +54,10 @@ impl Default for DevConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct DeployConfig {
     /// A node's host, as its IP address (the other nodes, and the DNS delegation, reach it
-    /// there); repeat for each node, in order: node 0 first.
-    #[cfg_attr(feature = "cli", arg(long = "host", value_name = "IP", required = true))]
-    pub hosts: Vec<String>,
+    /// there), and optionally a name for the node besides `nodeN`: `192.0.2.10`, or
+    /// `192.0.2.10,ev`; repeat for each node, in order: node 0 first.
+    #[cfg_attr(feature = "cli", arg(long = "host", value_name = "IP[,NAME]", required = true))]
+    pub hosts: Vec<Host>,
     /// The domain the cluster serves, delegated to its nodes: `shop.example.com` [default
     /// with --staging: production's, as a sibling, `staging-shop.example.com`].
     #[cfg_attr(feature = "cli", arg(long, value_name = "DOMAIN", default_value = "", hide_default_value = true))]
@@ -69,11 +72,17 @@ pub struct DeployConfig {
     #[cfg_attr(feature = "cli", arg(long = "direct", action = clap::ArgAction::SetTrue, value_parser = clap::builder::TypedValueParser::map(clap::builder::BoolValueParser::new(), Form::of_direct)))]
     pub form: Form,
     /// The first of the app's block of ten ports (its peer port, then HTTP, HTTPS and DNS on
-    /// loopback, behind haplak-mux); distinct for every app sharing a host [default: from a
-    /// hash of the package's name, kept in deploy.json].
+    /// loopback, behind haplak-mux), or twenty with --ports; distinct for every app sharing a
+    /// host [default: from a hash of the package's name, kept in deploy.json].
     #[cfg_attr(feature = "cli", arg(long, value_name = "PORT"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port_base: Option<u16>,
+    /// Public TCP ports the app serves whole, beside 53, 80 and 443: a mail server's
+    /// `25,110,143,465,587,993,995`. Behind haplak-mux, which forwards each to the app's
+    /// block, only one app on a host may claim a port.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "PORT,...", value_delimiter = ','))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
     /// Certificates from Let's Encrypt: `production`, `staging` (its ACME test server,
     /// whose certificates no browser trusts, but whose limits are generous), or `none` (no
     /// HTTPS).
@@ -113,6 +122,7 @@ impl Default for DeployConfig {
             staging: false,
             form: Form::Mux,
             port_base: None,
+            ports: Vec::new(),
             acme: "production".into(),
             agree_tos: false,
             contact: Vec::new(),
@@ -146,15 +156,20 @@ mod pairs {
 }
 
 impl DeployConfig {
-    /// Refuses a deployment that can't work: hosts that aren't IP addresses (or are given
-    /// twice), a cluster of 2, no zone, certificates without agreeing to the terms, ports
-    /// below 1024, or a target packages aren't built for.
+    /// Refuses a deployment that can't work: a host or a node's name given twice, a cluster
+    /// of 2, no zone, certificates without agreeing to the terms, ports below 1024, or a
+    /// target packages aren't built for.
     pub fn check(&self) -> Result<(), String> {
-        if let Some(h) = self.hosts.iter().find(|h| h.parse::<std::net::IpAddr>().is_err()) {
-            return Err(format!("--host {h}: give each host's IP address (its peers reach it there, and the DNS delegation needs it)"));
-        }
-        if let Some(h) = self.hosts.iter().enumerate().find(|(i, h)| self.hosts[..*i].contains(h)).map(|(_, h)| h) {
-            return Err(format!("--host {h} is given twice: one node per host"));
+        for (i, h) in self.hosts.iter().enumerate() {
+            let before = &self.hosts[..i];
+            if before.iter().any(|b| b.ip == h.ip) {
+                return Err(format!("--host {h}: {} is given twice: one node per host", h.ip));
+            }
+            if let Some(name) = &h.name
+                && before.iter().any(|b| b.name.as_ref() == Some(name))
+            {
+                return Err(format!("--host {h}: two nodes are named {name}"));
+            }
         }
         crate::node_count_problem(self.hosts.len() as u16)?;
         if !crate::core::route::valid_name(&self.zone) {
@@ -172,14 +187,16 @@ impl DeployConfig {
             }
             other => return Err(format!("--acme {other}: production, staging (the ACME test server) or none")),
         }
+        crate::core::route::claimable(&self.ports).map_err(|e| format!("--ports: {e}"))?;
+        let size = block_size(!self.ports.is_empty());
         if let Some(base) = self.port_base
-            && !(1024..=u16::MAX - (BLOCK - 1)).contains(&base)
+            && !(1024..=u16::MAX - (size - 1)).contains(&base)
         {
-            return Err(format!("--port-base {base}: from 1024 to {}, leaving room for its block of {BLOCK} ports", u16::MAX - (BLOCK - 1)));
+            return Err(format!("--port-base {base}: from 1024 to {}, leaving room for its block of {size} ports", u16::MAX - (size - 1)));
         }
         crate::core::route::debian_arch(&self.target).map_err(|e| format!("--{e}"))?;
         for (ip, target) in &self.host_targets {
-            if !self.hosts.contains(ip) {
+            if !self.hosts.iter().any(|h| same_ip(ip, h.ip)) {
                 return Err(format!("--host-target {ip}={target}: {ip} isn't one of the --host addresses"));
             }
             crate::core::route::debian_arch(target).map_err(|e| format!("--host-target {ip}={target}: {e}"))?;
@@ -202,21 +219,26 @@ impl DeployConfig {
     }
 
     /// Host `ip`'s target: its `host_targets` entry, else `target`.
-    pub fn target_of(&self, ip: &str) -> &str {
-        self.host_targets.iter().find(|(h, _)| h == ip).map(|(_, t)| t.as_str()).unwrap_or(&self.target)
+    pub fn target_of(&self, ip: IpAddr) -> &str {
+        self.host_targets.iter().find(|(h, _)| same_ip(h, ip)).map(|(_, t)| t.as_str()).unwrap_or(&self.target)
     }
 
     /// Every target in use, each once, `target` first if any host uses it.
     pub fn targets(&self) -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         for h in &self.hosts {
-            let t = self.target_of(h);
+            let t = self.target_of(h.ip);
             if !out.contains(&t) {
                 out.push(t);
             }
         }
         out
     }
+}
+
+/// Whether `text` is the address `ip`, however it's written (IPv6 has several ways).
+fn same_ip(text: &str, ip: IpAddr) -> bool {
+    text.parse() == Ok(ip)
 }
 
 /// The sibling zone a `staging-` package gets by default, from production's:
@@ -245,20 +267,26 @@ mod tests {
         cmd.clone().debug_assert();
         let parse = |args: &[&str]| DeployConfig::from_arg_matches(&cmd.clone().try_get_matches_from(std::iter::once("init").chain(args.iter().copied())).unwrap()).unwrap();
         let d = parse(&["--host", "192.0.2.1", "--zone", "shop.example"]);
-        assert_eq!(d, DeployConfig { hosts: vec!["192.0.2.1".into()], zone: "shop.example".into(), ..DeployConfig::default() }, "the flags' defaults are Default's");
-        let d = parse(&["--host", "192.0.2.1", "--direct", "--staging", "--port-base", "30000", "--host-target", "192.0.2.1=aarch64-unknown-linux-musl"]);
-        assert_eq!((d.form, d.staging, d.port_base), (Form::Direct, true, Some(30000)));
-        assert_eq!(d.target_of("192.0.2.1"), "aarch64-unknown-linux-musl");
+        assert_eq!(d, DeployConfig { hosts: vec!["192.0.2.1".parse().unwrap()], zone: "shop.example".into(), ..DeployConfig::default() }, "the flags' defaults are Default's");
+        let d = parse(&["--host", "192.0.2.1", "--direct", "--staging", "--port-base", "30000", "--host-target", "192.0.2.1=aarch64-unknown-linux-musl", "--ports", "25,587"]);
+        assert_eq!((d.form, d.staging, d.port_base, d.ports.as_slice()), (Form::Direct, true, Some(30000), &[25, 587][..]));
+        assert_eq!(d.target_of("192.0.2.1".parse().unwrap()), "aarch64-unknown-linux-musl");
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(json["form"], "direct");
         assert_eq!(json["host_targets"]["192.0.2.1"], "aarch64-unknown-linux-musl");
         assert_eq!(serde_json::from_value::<DeployConfig>(json).unwrap(), d);
+        // Hosts with names: the same text in the file as in the flag.
+        let d = parse(&["--host", "192.0.2.1,ev", "--host", "192.0.2.2"]);
+        assert_eq!(d.hosts[0].name.as_deref(), Some("ev"));
+        assert_eq!(serde_json::to_value(&d).unwrap()["hosts"], serde_json::json!(["192.0.2.1,ev", "192.0.2.2"]));
+        let refused = cmd.clone().try_get_matches_from(["init", "--host", "192.0.2.1,www"]).unwrap_err().to_string();
+        assert!(refused.contains("--host") && refused.contains("already means"), "{refused}");
     }
 
     #[test]
     fn targets_in_use() {
         let d = DeployConfig {
-            hosts: vec!["192.0.2.1".into(), "192.0.2.2".into(), "192.0.2.3".into()],
+            hosts: ["192.0.2.1", "192.0.2.2", "192.0.2.3"].map(|h| h.parse().unwrap()).into(),
             host_targets: vec![("192.0.2.2".into(), "aarch64-unknown-linux-musl".into())],
             ..DeployConfig::default()
         };

@@ -5,6 +5,7 @@
 //! connection gets a thread of its own (at most [`MAX_TCP`] at once), which
 //! answers any number of queries and closes after [`TCP_IDLE`] without one.
 
+use crate::core::dns::wire::Name;
 use crate::core::dns::zone::{Transport, View, Zone};
 use crate::poll::{self, PollFd, POLLIN};
 use std::io::{self, Read, Write};
@@ -50,6 +51,7 @@ impl Bound {
     /// Starts answering.  `view` is called once per query.
     pub fn serve(self, zone: Zone, view: impl Fn() -> View + Send + Sync + 'static) -> io::Result<DnsServer> {
         let addrs = self.addrs();
+        let apex = zone.apex().clone();
         let zone = Arc::new(zone);
         let view: Arc<ViewFn> = Arc::new(view);
         let stop = Arc::new(AtomicBool::new(false));
@@ -63,7 +65,7 @@ impl Bound {
             let (z, v, s, a) = (zone.clone(), view.clone(), stop.clone(), active.clone());
             threads.push(std::thread::spawn(move || tcp_loop(tcp, z, v, &s, a)));
         }
-        Ok(DnsServer { stop, threads, addrs })
+        Ok(DnsServer { stop, threads, addrs, apex })
     }
 }
 
@@ -72,9 +74,15 @@ pub struct DnsServer {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     addrs: Vec<SocketAddr>,
+    apex: Name,
 }
 
 impl DnsServer {
+    /// The zone served.
+    pub fn apex(&self) -> &Name {
+        &self.apex
+    }
+
     pub fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
     }

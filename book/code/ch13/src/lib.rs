@@ -6,7 +6,6 @@
 mod admin;
 pub mod background;
 pub mod baskets;
-pub mod clock;
 pub mod core;
 pub mod customers;
 pub mod models;
@@ -22,7 +21,7 @@ use crate::core::paths;
 use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
-    Assets, Catalogue, Flash, I18n, Live, LiveContext, LiveSession, Page,
+    Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page,
     Rendered, SessionCookie, Template, escape,
 };
 use std::sync::{Arc, LazyLock};
@@ -62,6 +61,12 @@ pub fn app() -> haplak::Result<haplak::App> {
         ..AuthConfig::default()
     };
     let app = haplak::App::new(models()?).name(NAME).auth(users);
+    // ANCHOR: deadline
+    let app = app.on_deadline(
+        models::BasketIndex::empty_at,
+        background::empty_basket,
+    );
+    // ANCHOR_END: deadline
     Ok(app.catalogue(CATALOGUE))
 }
 // ANCHOR_END: app
@@ -78,9 +83,6 @@ pub struct App {
     pub sessions: SessionCookie,
     /// The shop's users: registering, logging in, sessions.
     pub auth: Arc<Auth>,
-    /// The shop's messages, for work done outside a page (the low-stock
-    /// report).
-    pub i18n: Arc<I18n>,
 }
 
 /// How haplak-auth's pages and routes find the users in the shop's state.
@@ -173,13 +175,16 @@ pub fn router(
         Err(e) => return Err(format!("seeding the catalogue: {e}")),
     }
     // ANCHOR_END: seeding
+    // ANCHOR: schedule
+    background::schedule(ctx)
+        .map_err(|e| format!("scheduling the report: {e}"))?;
+    // ANCHOR_END: schedule
     let app = Arc::new(App {
         db: ctx.db.clone(),
         node: ctx.node,
         secret: ctx.secret.clone(),
         sessions: ctx.sessions.clone(),
         auth: ctx.auth.clone(),
-        i18n: ctx.i18n.clone(),
     });
     // ANCHOR: sessions
     let shop = LiveSession::new("shop").layout(layout);
@@ -195,10 +200,6 @@ pub fn router(
         .layout(layout);
     let admin = pages::admin_routes(admin);
     // ANCHOR_END: admin
-    // ANCHOR: background
-    let nodes = ctx.db.node().cluster_size() as u16;
-    background::start(Arc::downgrade(&app), ctx.node, nodes);
-    // ANCHOR_END: background
     let posts = web::routes(app.clone());
     let live = Live::new(app.clone(), &ctx.secret)
         .i18n(ctx.i18n.clone())

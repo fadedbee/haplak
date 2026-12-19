@@ -18,24 +18,56 @@
 //!     balance_pence: i64,
 //!     #[export(skip)]                                // personal: left out of exports
 //!     phone: String,
-//!     #[sql(timestamp_ms)]                           // a time, to tools that export it
-//!     opened_at_ms: u64,
+//!     #[secret]                                      // the data console never shows it
+//!     pin_hash: String,
+//!     opened_at: AgreedTime,                         // filled in as the write commits
+//!     #[deadline]                                    // the app's handler runs once it passes
+//!     closes_at: Option<ClusterTime>,
 //! }
 //! ```
 //!
 //! It also describes the fields (`Model::fields`), for tools that turn rows into typed
 //! columns: each field's serde name (after `rename` and `rename_all`) and shape, found
 //! through `haplak_db::Describe` (anything else is JSON), and its `#[sql(..)]` hints:
-//! `timestamp_ms` or `timestamp_s` (an integer that is a time), `mariadb_type = ".."` and
-//! `postgres_type = ".."` (a column type). The `#[sql(..)]` attributes are removed from the
-//! struct.
+//! `mariadb_type = ".."` and `postgres_type = ".."` (a column type). The `#[sql(..)]`
+//! attributes are removed from the struct.
+//!
+//! Times are typed (see `haplak_db::core::time`): a field of another crate's time type, or an
+//! integer named like a time (`opened_at`, `changed_ms`), is refused, with the type to use
+//! instead. An integer that isn't a time, whatever its name, says `#[not_a_time]`.
+//!
+//! `#[deadline]` is for a `ClusterTime` or an `Option<ClusterTime>`: an index, and a promise
+//! that `Database::on_deadline` gives what to do once it passes.
+//!
+//! An index over several fields goes on the model's line, and so does one over what a function
+//! makes of the whole row; a field's own may be over what a function makes of it:
+//!
+//! ```ignore
+//! #[haplak_db::model(
+//!     table_id = 2, version = 1,
+//!     index(fields(customer, placed_at)),                  // OrderIndex::customer_placed_at
+//!     index(fields(shop, number), unique),
+//!     index(name = "total", by = Order::total, key = i64), // fn total(&self) -> i64
+//! )]
+//! struct Order {
+//!     #[index(by = lower)]                                 // fn lower(email: &str) -> String
+//!     email: String,
+//!     ..
+//! }
+//! ```
+//!
+//! The functions must be pure, as every node must make the same keys of a row. `optional`
+//! leaves out a row with a `None` among the fields (or for which the function of the row
+//! returns `None`). What an index is over is recorded with its version: to change it, or the
+//! function, give the index a new `name` in a new version, and migrate.
 //!
 //! Every `Ref<M>` a row holds is a checked reference, found through `haplak_db::References`
 //! (at any depth, through `Option`s, `Vec`s and `#[haplak_db::embedded]` structs) and indexed
 //! under its path (`branch`, `cards.issuer`). Deleting the row it names is refused, and every
 //! node refuses a transaction that would leave it naming a row that doesn't exist. A top-level
 //! `Option<Ref<M>>` is set to `None` instead (`"set_null"`), unless it says
-//! `#[reference(on_delete = "restrict")]`. A top-level reference gets a key constant
+//! `#[reference(on_delete = "restrict")]`. Either may say `"cascade"`: its row is then deleted
+//! too. A top-level reference gets a key constant
 //! (`AccountIndex::branch`) whether or not it is also a `#[index]`.
 //!
 //! It implements `haplak_db::Model` and generates `AccountIndex`, with one constant per
@@ -125,11 +157,15 @@ fn expand_embedded(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStrea
             _ => return Err(syn::Error::new_spanned(arg, "expected `crate = \"..\"`")),
         }
     }
-    let input: DeriveInput = syn::parse2(item)?;
+    let mut input: DeriveInput = syn::parse2(item)?;
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(&input.generics, "a #[haplak_db::embedded] struct cannot be generic"));
     }
-    let Data::Struct(data) = &input.data else { return Err(syn::Error::new_spanned(&input.ident, "#[haplak_db::embedded] is for a struct")) };
+    let Data::Struct(data) = &mut input.data else { return Err(syn::Error::new_spanned(&input.ident, "#[haplak_db::embedded] is for a struct")) };
+    let mut untyped = Untyped::default();
+    for field in data.fields.iter_mut() {
+        untyped.check(field);
+    }
     let mut walked = Vec::new();
     for (i, field) in data.fields.iter().enumerate() {
         if let Some(a) = field.attrs.iter().find(|a| a.path().is_ident("reference")) {
@@ -153,8 +189,10 @@ fn expand_embedded(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStrea
     let ident = &input.ident;
     let defs = walked.iter().map(|(_, n, ty)| quote!((&&#db::reference_probe::RefProbe::<#ty>::new()).ref_defs(&::std::format!("{}.{}", path, #n), out);));
     let keys = walked.iter().map(|(a, n, ty)| quote!((&&#db::reference_probe::RefProbe::<#ty>::new()).ref_keys(&self.#a, &::std::format!("{}.{}", path, #n), out);));
+    let untyped = untyped.errors();
     Ok(quote! {
         #input
+        #untyped
 
         impl #db::References for #ident {
             #[allow(clippy::needless_borrow, unused_variables)]
@@ -174,11 +212,197 @@ fn expand_embedded(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStrea
     })
 }
 
+/// One index, from a field's `#[index]` or `#[deadline]`, or an `index(..)` on the model's line.
 struct IndexAttr {
-    field: Ident,
+    /// Its name, and its constant's (`OrderIndex::customer_placed_at`).
+    name: String,
+    constant: Ident,
+    /// The key's type.
     ty: Type,
     unique: bool,
     optional: bool,
+    over: Over,
+}
+
+/// What an index's keys are made from.
+enum Over {
+    /// One field.
+    Field(Ident),
+    /// Several, as a tuple: each with whether it is an `Option` that must not be `None`.
+    Fields(Vec<(Ident, bool)>),
+    /// What a function makes of a field, or of the row.
+    By(syn::Path, Option<Ident>),
+}
+
+/// What is written in `#[index(..)]` on a field, or `index(..)` on the model's line.
+#[derive(Default)]
+struct IndexArgs {
+    unique: bool,
+    optional: bool,
+    name: Option<Ident>,
+    by: Option<syn::Path>,
+    key: Option<Type>,
+    fields: Vec<Ident>,
+}
+
+impl IndexArgs {
+    /// One of its arguments. `fields(..)` is for the model's line only.
+    fn arg(&mut self, m: syn::meta::ParseNestedMeta, on_model: bool) -> syn::Result<()> {
+        if m.path.is_ident("unique") {
+            self.unique = true;
+        } else if m.path.is_ident("optional") {
+            self.optional = true;
+        } else if m.path.is_ident("name") {
+            self.name = Some(m.value()?.parse::<syn::LitStr>()?.parse()?);
+        } else if m.path.is_ident("by") {
+            self.by = Some(m.value()?.parse()?);
+        } else if m.path.is_ident("key") {
+            self.key = Some(m.value()?.parse()?);
+        } else if on_model && m.path.is_ident("fields") {
+            let inner;
+            syn::parenthesized!(inner in m.input);
+            self.fields = Punctuated::<Ident, Token![,]>::parse_terminated(&inner)?.into_iter().collect();
+        } else if on_model {
+            return Err(m.error("expected `fields(..)`, `by = ..`, `key = ..`, `name = \"..\"`, `unique` or `optional`"));
+        } else if m.path.is_ident("fields") {
+            return Err(m.error("an index over several fields goes on the model's line: #[haplak_db::model(.., index(fields(a, b)))]"));
+        } else {
+            return Err(m.error("expected `unique`, `optional`, `name = \"..\"`, `by = ..` or `key = ..`"));
+        }
+        Ok(())
+    }
+}
+
+/// A field's name, as an index's: without the `r#` of one that is a keyword.
+fn plain(f: &Ident) -> String {
+    let raw = f.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_string()
+}
+
+/// The type a key is looked up by: an agreed time is looked for by a time anyone can make (the
+/// keys are the same).
+fn lookup_type(ty: &Type, db: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    if is_named(ty, "AgreedTime") {
+        return quote!(#db::ClusterTime);
+    }
+    match ty {
+        Type::Tuple(t) => {
+            let parts = t.elems.iter().map(|t| lookup_type(t, db));
+            quote!((#(#parts,)*))
+        }
+        _ => match option_inner(ty).filter(|t| is_named(t, "AgreedTime")) {
+            Some(_) => quote!(::core::option::Option<#db::ClusterTime>),
+            None => quote!(#ty),
+        },
+    }
+}
+
+/// An index from the model's line, over the fields `types` lists.
+fn model_index(args: IndexArgs, at: &syn::MetaList, types: &[(Ident, Type)]) -> syn::Result<IndexAttr> {
+    let IndexArgs { unique, optional, name, by, key, fields } = args;
+    if let Some(by) = by {
+        if !fields.is_empty() {
+            return Err(syn::Error::new_spanned(at, "an index is over `fields(..)`, or what `by` makes of the row: not both"));
+        }
+        let constant = name.ok_or_else(|| syn::Error::new_spanned(at, "an index over what a function makes needs a `name = \"..\"`"))?;
+        let ty = key.ok_or_else(|| syn::Error::new_spanned(at, "say what type the function returns, as `key = ..`"))?;
+        return Ok(IndexAttr { name: plain(&constant), constant, ty, unique, optional, over: Over::By(by, None) });
+    }
+    if let Some(key) = key {
+        return Err(syn::Error::new_spanned(key, "`key` is the type `by` returns: an index over fields has theirs"));
+    }
+    if fields.len() < 2 || fields.len() > 6 {
+        return Err(syn::Error::new_spanned(at, "an index here is over two to six fields, `index(fields(a, b))`: for one, mark the field #[index]"));
+    }
+    let mut parts = Vec::new();
+    let mut key = Vec::new();
+    for f in &fields {
+        let Some((_, ty)) = types.iter().find(|(n, _)| n == f) else { return Err(syn::Error::new_spanned(f, "the model has no such field")) };
+        if unique && find_type(ty, &|n| n == "AgreedTime").is_some() {
+            return Err(syn::Error::new_spanned(f, "an AgreedTime can't have a unique index: two writes agreed together have the same one"));
+        }
+        let inner = option_inner(ty).filter(|_| optional);
+        parts.push((f.clone(), inner.is_some()));
+        key.push(inner.unwrap_or_else(|| ty.clone()));
+    }
+    if optional && !parts.iter().any(|(_, o)| *o) {
+        return Err(syn::Error::new_spanned(at, "an optional index has an Option<T> among its fields"));
+    }
+    let constant = name.unwrap_or_else(|| Ident::new(&fields.iter().map(plain).collect::<Vec<_>>().join("_"), at.path.segments[0].ident.span()));
+    let ty = syn::parse2(quote!((#(#key),*)))?;
+    Ok(IndexAttr { name: plain(&constant), constant, ty, unique, optional, over: Over::Fields(parts) })
+}
+
+/// Types of other crates that are times, and what to use instead.
+const TIME_TYPES: [&str; 9] = ["LocalTime", "SystemTime", "DateTime", "NaiveDateTime", "OffsetDateTime", "PrimitiveDateTime", "Timestamp", "Zoned", "Instant"];
+/// How a field that holds a time as a number tends to be named.
+const TIME_NAMES: [&str; 5] = ["_ms", "_us", "_secs", "_at", "_timestamp"];
+const INTEGERS: [&str; 8] = ["u32", "u64", "u128", "usize", "i32", "i64", "i128", "isize"];
+const USE_INSTEAD: &str = "`AgreedTime` (when this write was agreed), `ClusterTime` (from `db.now()`), `ExternalTime` (someone else's clock) or `Date`";
+
+/// The first type, in `ty` or the arguments of its `Option`s, `Vec`s and such, that `found`
+/// picks, by its last name.
+fn find_type(ty: &Type, found: &impl Fn(&str) -> bool) -> Option<String> {
+    match ty {
+        Type::Path(p) => {
+            let seg = p.path.segments.last()?;
+            let name = seg.ident.to_string();
+            if found(&name) {
+                return Some(name);
+            }
+            let PathArguments::AngleBracketed(args) = &seg.arguments else { return None };
+            args.args.iter().find_map(|a| match a {
+                GenericArgument::Type(t) => find_type(t, found),
+                _ => None,
+            })
+        }
+        Type::Tuple(t) => t.elems.iter().find_map(|t| find_type(t, found)),
+        Type::Array(a) => find_type(&a.elem, found),
+        _ => None,
+    }
+}
+
+/// The fields refused for holding a time without saying whose. Each is an error of its own,
+/// beside the rest of what the macro makes: without that, every use of the struct would be
+/// an error too.
+#[derive(Default)]
+struct Untyped(Vec<syn::Error>);
+
+impl Untyped {
+    fn check(&mut self, field: &mut syn::Field) {
+        let stored = !serde_field(&field.attrs).skip;
+        if let Err(e) = check_time(field)
+            && stored
+        {
+            self.0.push(e);
+        }
+    }
+
+    fn errors(&self) -> proc_macro2::TokenStream {
+        self.0.iter().map(syn::Error::to_compile_error).collect()
+    }
+}
+
+/// Takes `#[not_a_time]` off a field, and refuses one that holds a time without saying whose.
+fn check_time(field: &mut syn::Field) -> syn::Result<()> {
+    let had = field.attrs.len();
+    field.attrs.retain(|a| !a.path().is_ident("not_a_time"));
+    if field.attrs.len() < had {
+        return Ok(());
+    }
+    if let Some(t) = find_type(&field.ty, &|n| TIME_TYPES.contains(&n)) {
+        let why = match t.as_str() {
+            "LocalTime" | "Instant" => "is this node's own clock, which the other nodes can't trust, so it can't be stored",
+            _ => "doesn't say whose clock it came from",
+        };
+        return Err(syn::Error::new_spanned(&field.ty, format!("{t} {why}: use {USE_INSTEAD}")));
+    }
+    let name = field.ident.as_ref().map(|i| i.to_string()).unwrap_or_default();
+    let like = TIME_NAMES.iter().any(|n| name.ends_with(n)) || TIME_NAMES.iter().any(|n| name == n[1..]);
+    if like && let Some(t) = find_type(&field.ty, &|n| INTEGERS.contains(&n)) {
+        return Err(syn::Error::new_spanned(&field.ty, format!("`{name}` looks like a time held as a {t}: use {USE_INSTEAD}, or mark it #[not_a_time]")));
+    }
+    Ok(())
 }
 
 /// A top-level field that is a `Ref<M>` or an `Option<Ref<M>>`.
@@ -186,7 +410,8 @@ struct TopRef {
     field: Ident,
     /// `Ref<M>` itself (the `Option` taken off).
     ty: Type,
-    /// `"restrict"` or `"set_null"`: an `Option` is set to null unless `#[reference(on_delete = "restrict")]`.
+    /// `"restrict"`, `"set_null"` or `"cascade"`: without a `#[reference(on_delete = "..")]`, an
+    /// `Option` is set to null, and a `Ref` restricts.
     on_delete: String,
 }
 
@@ -201,6 +426,7 @@ struct Described {
     mariadb_type: Option<String>,
     postgres_type: Option<String>,
     export_skip: bool,
+    secret: bool,
 }
 
 /// The parts of `#[serde(..)]` that change a field's name or shape.
@@ -318,33 +544,39 @@ fn blob_shape(ty: &Type) -> proc_macro2::TokenStream {
     quote!(#db::Shape::Json)
 }
 
-/// `#[sql(..)]` on a field: `(time representation, MariaDB type, PostgreSQL type)`.
-fn sql_hints(a: &syn::Attribute) -> syn::Result<(Option<proc_macro2::TokenStream>, Option<String>, Option<String>)> {
-    let db = db_path();
-    let (mut time, mut mariadb, mut postgres) = (None, None, None);
+/// `#[sql(..)]` on a field: `(MariaDB type, PostgreSQL type)`.
+fn sql_hints(a: &syn::Attribute) -> syn::Result<(Option<String>, Option<String>)> {
+    let (mut mariadb, mut postgres) = (None, None);
     a.parse_nested_meta(|m| {
-        if m.path.is_ident("timestamp_ms") {
-            time = Some(quote!(#db::TimeRepr::EpochMs));
-        } else if m.path.is_ident("timestamp_s") {
-            time = Some(quote!(#db::TimeRepr::EpochS));
-        } else if m.path.is_ident("mariadb_type") {
+        if m.path.is_ident("mariadb_type") {
             mariadb = Some(m.value()?.parse::<syn::LitStr>()?.value());
         } else if m.path.is_ident("postgres_type") {
             postgres = Some(m.value()?.parse::<syn::LitStr>()?.value());
         } else {
-            return Err(m.error("expected `timestamp_ms`, `timestamp_s`, `mariadb_type = \"..\"` or `postgres_type = \"..\"`"));
+            return Err(m.error("expected `mariadb_type = \"..\"` or `postgres_type = \"..\"`"));
         }
         Ok(())
     })?;
-    Ok((time, mariadb, postgres))
+    Ok((mariadb, postgres))
 }
 
 fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn::Result<proc_macro2::TokenStream> {
     // The arguments: table_id, version, encoding, name, crate.
     let args = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
     let (mut id, mut version, mut encoding, mut name, mut krate_path) = (None, None, None::<String>, None::<String>, None::<syn::Path>);
+    let mut model_indexes: Vec<(IndexArgs, syn::MetaList)> = Vec::new();
     for arg in args {
-        let Meta::NameValue(nv) = &arg else { return Err(syn::Error::new_spanned(arg, "expected `table_id = ..`, `version = ..`, `encoding = \"..\"`, `name = \"..\"` or `crate = \"..\"`")) };
+        if let Meta::List(list) = &arg
+            && list.path.is_ident("index")
+        {
+            let mut index = IndexArgs::default();
+            list.parse_args_with(syn::meta::parser(|m| index.arg(m, true)))?;
+            model_indexes.push((index, list.clone()));
+            continue;
+        }
+        let Meta::NameValue(nv) = &arg else {
+            return Err(syn::Error::new_spanned(arg, "expected `table_id = ..`, `version = ..`, `encoding = \"..\"`, `name = \"..\"`, `index(..)` or `crate = \"..\"`"));
+        };
         let key = nv.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
         let Expr::Lit(ExprLit { lit, .. }) = &nv.value else { return Err(syn::Error::new_spanned(&nv.value, "expected a literal")) };
         match (key.as_str(), lit) {
@@ -380,6 +612,8 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     let mut primary: Option<(Ident, Type)> = None;
     let mut serial = false;
     let mut secondaries: Vec<IndexAttr> = Vec::new();
+    let mut deadlines: Vec<String> = Vec::new();
+    let mut untyped = Untyped::default();
     let mut blobs: Vec<Ident> = Vec::new();
     let mut described: Vec<Described> = Vec::new();
     let mut walked: Vec<(Ident, Type)> = Vec::new();
@@ -388,18 +622,25 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         let fident = field.ident.clone().expect("named");
         let serde = serde_field(&field.attrs);
         let (mut is_primary, mut index, mut is_blob) = (false, None::<String>, false);
-        let (mut time, mut mariadb_type, mut postgres_type) = (None, None, None);
-        let mut export_skip = false;
+        let (mut mariadb_type, mut postgres_type) = (None, None);
+        let mut deadline = false;
+        untyped.check(field);
+        let (mut export_skip, mut secret) = (false, false);
         let mut reference: Option<(String, syn::Attribute)> = None;
         let mut keep = Vec::new();
         for a in field.attrs.drain(..) {
             if a.path().is_ident("sql") {
-                (time, mariadb_type, postgres_type) = sql_hints(&a)?;
+                (mariadb_type, postgres_type) = sql_hints(&a)?;
                 continue;
             }
             if a.path().is_ident("export") {
                 a.parse_nested_meta(|m| if m.path.is_ident("skip") { Ok(()) } else { Err(m.error("expected #[export(skip)]")) })?;
                 export_skip = true;
+                continue;
+            }
+            if a.path().is_ident("secret") {
+                a.meta.require_path_only()?;
+                secret = true;
                 continue;
             }
             if a.path().is_ident("reference") {
@@ -408,19 +649,39 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
                     if m.path.is_ident("on_delete") {
                         let v = m.value()?.parse::<syn::LitStr>()?;
                         match v.value().as_str() {
-                            "restrict" | "set_null" => on_delete = Some(v.value()),
-                            _ => return Err(syn::Error::new_spanned(v, "on_delete is \"restrict\" or \"set_null\" (as SQL's ON DELETE RESTRICT and SET NULL)")),
+                            "restrict" | "set_null" | "cascade" => on_delete = Some(v.value()),
+                            _ => return Err(syn::Error::new_spanned(v, "on_delete is \"restrict\", \"set_null\" or \"cascade\" (as SQL's ON DELETE RESTRICT, SET NULL and CASCADE)")),
                         }
                         Ok(())
                     } else {
-                        Err(m.error("expected `on_delete = \"restrict\"` or `on_delete = \"set_null\"`"))
+                        Err(m.error("expected `on_delete = \"restrict\"`, `\"set_null\"` or `\"cascade\"`"))
                     }
                 })?;
-                let on_delete = on_delete.ok_or_else(|| syn::Error::new_spanned(&a, "expected #[reference(on_delete = \"restrict\")] or #[reference(on_delete = \"set_null\")]"))?;
+                let on_delete = on_delete.ok_or_else(|| syn::Error::new_spanned(&a, "expected #[reference(on_delete = \"..\")]: \"restrict\", \"set_null\" or \"cascade\""))?;
                 reference = Some((on_delete, a));
                 continue;
             }
+            if a.path().is_ident("deadline") {
+                if !matches!(a.meta, Meta::Path(_)) {
+                    return Err(syn::Error::new_spanned(&a, "expected #[deadline]"));
+                }
+                let (ty, optional) = match option_inner(&field.ty) {
+                    Some(t) => (t, true),
+                    None => (field.ty.clone(), false),
+                };
+                if !is_named(&ty, "ClusterTime") {
+                    return Err(syn::Error::new_spanned(&field.ty, "a deadline is a ClusterTime, or an Option<ClusterTime> (None: no deadline)"));
+                }
+                index = Some(fident.to_string());
+                deadline = true;
+                deadlines.push(fident.to_string());
+                secondaries.push(IndexAttr { name: fident.to_string(), constant: fident.clone(), ty, unique: false, optional, over: Over::Field(fident.clone()) });
+                continue;
+            }
             if a.path().is_ident("primary_key") {
+                if find_type(&field.ty, &|n| n == "AgreedTime").is_some() {
+                    return Err(syn::Error::new_spanned(&field.ty, "an AgreedTime can't be a primary key: two writes agreed together have the same one"));
+                }
                 is_primary = true;
                 if primary.is_some() {
                     return Err(syn::Error::new_spanned(&a, "a model has one #[primary_key]"));
@@ -437,31 +698,40 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
                 blobs.push(fident.clone());
                 is_blob = true;
             } else if a.path().is_ident("index") {
-                index = Some(fident.to_string());
-                let (mut unique, mut optional) = (false, false);
+                let mut args = IndexArgs::default();
                 if let Meta::List(_) = &a.meta {
-                    a.parse_nested_meta(|m| {
-                        if m.path.is_ident("unique") {
-                            unique = true;
-                        } else if m.path.is_ident("optional") {
-                            optional = true;
-                        } else {
-                            return Err(m.error("expected `unique` or `optional`"));
-                        }
-                        Ok(())
-                    })?;
+                    a.parse_nested_meta(|m| args.arg(m, false))?;
+                }
+                let IndexArgs { unique, optional, name, by, key, .. } = args;
+                if by.is_none() && let Some(key) = key {
+                    return Err(syn::Error::new_spanned(key, "`key` is the type `by` returns: a field's own index has the field's"));
+                }
+                if unique && find_type(&field.ty, &|n| n == "AgreedTime").is_some() {
+                    return Err(syn::Error::new_spanned(&field.ty, "an AgreedTime can't have a unique index: two writes agreed together have the same one"));
                 }
                 let ty = if optional {
                     option_inner(&field.ty).ok_or_else(|| syn::Error::new_spanned(&field.ty, "an optional index is on an Option<T>"))?
                 } else {
                     field.ty.clone()
                 };
-                secondaries.push(IndexAttr { field: fident.clone(), ty, unique, optional });
+                let constant = name.unwrap_or_else(|| fident.clone());
+                let (ty, over) = match by {
+                    Some(by) => (key.unwrap_or(ty), Over::By(by, Some(fident.clone()))),
+                    None => {
+                        // The field's own index, for tools that map indexes to columns.
+                        index = Some(constant.to_string());
+                        (ty, Over::Field(fident.clone()))
+                    }
+                };
+                secondaries.push(IndexAttr { name: constant.to_string(), constant, ty, unique, optional, over });
             } else {
                 keep.push(a);
             }
         }
         field.attrs = keep;
+        if deadline && secondaries.iter().filter(|s| matches!(&s.over, Over::Field(f) if *f == fident)).count() > 1 {
+            return Err(syn::Error::new_spanned(&fident, "#[deadline] is an index already: leave out the #[index]"));
+        }
         // A top-level `Ref` (or `Option` of one): checked with no attribute.
         let optional_ref = option_inner(&field.ty).filter(|t| is_named(t, "Ref"));
         let top = if is_named(&field.ty, "Ref") { Some((field.ty.clone(), false)) } else { optional_ref.map(|t| (t, true)) };
@@ -497,16 +767,10 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             quote!(#db::Shape::Json)
         } else if is_blob {
             blob_shape(ty)
-        } else if let Some(t) = &time {
-            if generic_of(ty, "Option").is_some() {
-                quote!(#db::Shape::Option(::std::boxed::Box::new(#db::Shape::Time(#t))))
-            } else {
-                quote!(#db::Shape::Time(#t))
-            }
         } else {
             probe(ty)
         };
-        described.push(Described { name, shape, primary: is_primary, serial: is_primary && serial, index, flatten: serde.flatten, mariadb_type, postgres_type, export_skip });
+        described.push(Described { name, shape, primary: is_primary, serial: is_primary && serial, index, flatten: serde.flatten, mariadb_type, postgres_type, export_skip, secret });
     }
     let (pk, pk_ty) = primary.ok_or_else(|| syn::Error::new_spanned(&ident, "a model needs a #[primary_key] field"))?;
 
@@ -514,22 +778,89 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         Some("postcard") => quote!(#db::Encoding::Postcard),
         _ => quote!(#db::Encoding::Json),
     };
+    let types: Vec<(Ident, Type)> = fields.named.iter().map(|f| (f.ident.clone().expect("named"), f.ty.clone())).collect();
+    for (args, at) in model_indexes {
+        secondaries.push(model_index(args, &at, &types)?);
+    }
+    for (i, s) in secondaries.iter().enumerate() {
+        // A field's own index may be its reference's too (it is the same index).
+        let own = matches!(&s.over, Over::Field(f) if *f == s.constant);
+        if secondaries[..i].iter().any(|t| t.name == s.name) || (!own && top_refs.iter().any(|r| plain(&r.field) == s.name)) {
+            return Err(syn::Error::new_spanned(&s.constant, format!("two indexes are called {:?}: give one a `name = \"..\"`", s.name)));
+        }
+    }
     let pushes = secondaries.iter().map(|s| {
-        let (f, n) = (&s.field, s.field.to_string());
-        if s.optional {
-            quote! {
-                if let ::core::option::Option::Some(k) = &self.#f {
-                    keys.push(#db::IndexKey { index: #n.to_string(), key: #db::ToKey::to_key(k) });
+        let (n, ty) = (&s.name, &s.ty);
+        let some = quote!(::core::option::Option::Some);
+        let push = |k: proc_macro2::TokenStream| quote!(keys.push(#db::IndexKey { index: #n.to_string(), key: #db::ToKey::to_key(#k) }););
+        match &s.over {
+            Over::Field(f) if s.optional => {
+                let push = push(quote!(k));
+                quote!(if let #some(k) = &self.#f { #push })
+            }
+            Over::Field(f) => push(quote!(&self.#f)),
+            Over::Fields(parts) => {
+                let names: Vec<Ident> = (0..parts.len()).map(|i| format_ident!("k{}", i)).collect();
+                let patterns = parts.iter().zip(&names).map(|((_, optional), k)| if *optional { quote!(#some(#k)) } else { quote!(#k) });
+                let values = parts.iter().map(|(f, _)| quote!(&self.#f));
+                let push = push(quote!(&(#(#names),*)));
+                if s.optional {
+                    quote!(if let (#(#patterns),*) = (#(#values),*) { #push })
+                } else {
+                    quote!({ let (#(#patterns),*) = (#(#values),*); #push })
                 }
             }
-        } else {
-            quote! { keys.push(#db::IndexKey { index: #n.to_string(), key: #db::ToKey::to_key(&self.#f) }); }
+            // The types are written out, so that a function returning another is an error here.
+            Over::By(by, Some(f)) => {
+                let push = push(quote!(&k));
+                if s.optional {
+                    quote!(if let #some(v) = &self.#f { let k: #ty = #by(v); #push })
+                } else {
+                    quote!({ let k: #ty = #by(&self.#f); #push })
+                }
+            }
+            Over::By(by, None) => {
+                let push = push(quote!(&k));
+                if s.optional {
+                    quote! {{
+                        let k: ::core::option::Option<#ty> = #by(self);
+                        if let #some(k) = k { #push }
+                    }}
+                } else {
+                    quote!({ let k: #ty = #by(self); #push })
+                }
+            }
         }
     });
     let index_list = secondaries.iter().map(|s| {
-        let (n, u) = (s.field.to_string(), s.unique);
+        let (n, u) = (&s.name, s.unique);
         quote!((#n, #u))
     });
+    // Described for tools: the fields by the names serde gives them.
+    let serde_name = |f: &Ident| -> String {
+        let of = walked.iter().position(|(w, _)| w == f);
+        of.map_or_else(|| plain(f), |i| described[i].name.clone())
+    };
+    let index_infos: Vec<proc_macro2::TokenStream> = secondaries
+        .iter()
+        .map(|s| {
+            let (n, unique, shape) = (&s.name, s.unique, probe(&s.ty));
+            let (over, by): (Vec<String>, Option<String>) = match &s.over {
+                Over::Field(f) => (vec![serde_name(f)], None),
+                Over::Fields(parts) => (parts.iter().map(|(f, _)| serde_name(f)).collect(), None),
+                Over::By(by, f) => (f.iter().map(&serde_name).collect(), Some(quote!(#by).to_string().replace(' ', ""))),
+            };
+            let by = match by {
+                Some(by) => quote!(::core::option::Option::Some(::std::string::String::from(#by))),
+                None => quote!(::core::option::Option::None),
+            };
+            quote!(#db::IndexInfo { name: #n.to_string(), unique: #unique, fields: ::std::vec![#(#over.to_string()),*], by: #by, key: #shape })
+        })
+        .chain(top_refs.iter().filter(|r| !secondaries.iter().any(|s| s.name == plain(&r.field))).map(|r| {
+            let (n, field, shape) = (plain(&r.field), serde_name(&r.field), probe(&r.ty));
+            quote!(#db::IndexInfo { name: #n.to_string(), unique: false, fields: ::std::vec![#field.to_string()], by: ::core::option::Option::None, key: #shape })
+        }))
+        .collect();
     // Every field's references, through `References` (none for a type without it).
     let path = |f: &Ident| {
         let raw = f.to_string();
@@ -544,6 +875,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         quote!((&&#db::reference_probe::RefProbe::<#ty>::new()).ref_keys(&self.#f, #p, &mut out);)
     });
     let clearing = top_refs.iter().filter(|r| r.on_delete == "set_null").map(|r| path(&r.field));
+    let cascading = top_refs.iter().filter(|r| r.on_delete == "cascade").map(|r| path(&r.field));
     let refusing = top_refs.iter().filter(|r| r.on_delete == "restrict").map(|r| path(&r.field));
     // Checked at compile time: each top-level reference names a model.
     let targets = top_refs.iter().map(|r| {
@@ -566,6 +898,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             for r in out.iter_mut() {
                 match r.index.as_str() {
                     #(#clearing => r.on_delete = #db::OnDelete::SetNull,)*
+                    #(#cascading => r.on_delete = #db::OnDelete::Cascade,)*
                     #(#refusing => r.on_delete = #db::OnDelete::Restrict,)*
                     _ => {}
                 }
@@ -609,7 +942,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         }
     };
     let field_defs = described.iter().map(|d| {
-        let (name, shape, primary, serial, flatten, export_skip) = (&d.name, &d.shape, d.primary, d.serial, d.flatten, d.export_skip);
+        let (name, shape, primary, serial, flatten, export_skip, secret) = (&d.name, &d.shape, d.primary, d.serial, d.flatten, d.export_skip, d.secret);
         let opt = |o: &Option<String>| match o {
             Some(s) => quote!(::core::option::Option::Some(::std::string::String::from(#s))),
             None => quote!(::core::option::Option::None),
@@ -624,6 +957,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             f.mariadb_type = #mariadb;
             f.postgres_type = #postgres;
             f.export_skip = #export_skip;
+            f.secret = #secret;
             f
         }}
     });
@@ -631,12 +965,12 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     let mut key_consts: Vec<proc_macro2::TokenStream> = secondaries
         .iter()
         .map(|s| {
-            let (f, ty, n) = (&s.field, &s.ty, s.field.to_string());
+            let (f, n, ty) = (&s.constant, &s.name, lookup_type(&s.ty, &db));
             quote!(pub const #f: #db::Index<#ident, #ty> = #db::Index::new(#n);)
         })
         .collect();
     // A top-level reference is indexed whether or not it says #[index].
-    for r in top_refs.iter().filter(|r| !secondaries.iter().any(|s| s.field == r.field)) {
+    for r in top_refs.iter().filter(|r| !secondaries.iter().any(|s| s.constant == r.field)) {
         let (f, ty, n) = (&r.field, &r.ty, path(&r.field));
         key_consts.push(quote!(pub const #f: #db::Index<#ident, #ty> = #db::Index::new(#n);));
     }
@@ -664,8 +998,10 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         quote!()
     };
 
+    let untyped = untyped.errors();
     Ok(quote! {
         #input
+        #untyped
 
         impl #db::Model for #ident {
             const TABLE_ID: u32 = #id;
@@ -698,6 +1034,17 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
                 &[#(#index_list),*]
             }
 
+            #[allow(clippy::needless_borrow)]
+            fn index_infos() -> ::std::vec::Vec<#db::IndexInfo> {
+                #[allow(unused_imports)]
+                use #db::core::fields::probe::{Described as _, Undescribed as _};
+                ::std::vec![#(#index_infos),*]
+            }
+
+            fn deadlines() -> &'static [&'static str] {
+                &[#(#deadlines),*]
+            }
+
             // `&&Probe` picks `Describe` or the JSON fallback (autoref specialisation).
             #[allow(clippy::needless_borrow)]
             fn fields() -> #db::FieldsDef {
@@ -725,5 +1072,97 @@ fn option_inner(ty: &Type) -> Option<Type> {
     match args.args.first()? {
         GenericArgument::Type(t) => Some(t.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the macro says about a field, given as its attributes, name and type.
+    fn refusal(field: proc_macro2::TokenStream) -> Option<String> {
+        let item = quote!(struct Thing { #[primary_key] id: u64, #field });
+        let out = match expand(quote!(table_id = 1, version = 1, crate = "haplak_db"), item.clone()) {
+            Ok(out) => out.to_string(),
+            Err(e) => return Some(e.to_string()),
+        };
+        // An embedded struct's fields are checked as a model's are (it has no indexes).
+        let embedded = expand_embedded(quote!(crate = "haplak_db"), quote!(struct Thing { #field })).unwrap().to_string();
+        let found = |out: &str| out.split("compile_error ! {").nth(1).map(|e| e.split('}').next().unwrap().trim().trim_matches('"').to_string());
+        assert_eq!(found(&out), found(&embedded));
+        assert!(out.contains("Model for Thing"), "the rest is there, so this is the only error");
+        found(&out)
+    }
+
+    #[test]
+    fn a_time_without_a_clock_is_refused() {
+        for ty in ["SystemTime", "std::time::SystemTime", "Option<chrono::DateTime<Utc>>", "Vec<NaiveDateTime>", "jiff::Timestamp", "Zoned", "OffsetDateTime", "PrimitiveDateTime", "haplak::LocalTime", "(u8, Instant)"] {
+            let ty: Type = syn::parse_str(ty).unwrap();
+            let said = refusal(quote!(when: #ty)).unwrap_or_else(|| panic!("{} was let through", quote!(#ty)));
+            assert!(said.contains("ClusterTime") && said.contains("AgreedTime"), "{said}");
+        }
+        for (name, ty) in [("changed_ms", "u64"), ("opened_at", "Option<i64>"), ("seen_secs", "u32"), ("t_us", "u128"), ("unix_timestamp", "i64"), ("timestamp", "u64"), ("at", "Vec<u64>")] {
+            let (f, ty): (Ident, Type) = (format_ident!("{name}"), syn::parse_str(ty).unwrap());
+            assert!(refusal(quote!(#f: #ty)).is_some_and(|e| e.contains("#[not_a_time]") && e.contains(name)), "{name}");
+            assert_eq!(refusal(quote!(#[not_a_time] #f: #ty)), None, "{name}");
+            assert_eq!(refusal(quote!(#[serde(skip)] #f: #ty)), None, "{name} isn't stored");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_time_is_left_alone() {
+        for (name, ty) in [("at", "ClusterTime"), ("opened_at", "AgreedTime"), ("paid_at", "Option<ExternalTime>"), ("on_at", "Date"), ("items", "u64"), ("format", "u32"), ("looked_at", "String"), ("data", "Vec<u8>"), ("flat", "u64")] {
+            let (f, ty): (Ident, Type) = (format_ident!("{name}"), syn::parse_str(ty).unwrap());
+            assert_eq!(refusal(quote!(#f: #ty)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn agreed_times_and_deadlines_have_rules_of_their_own() {
+        let model = |item| expand(quote!(table_id = 1, version = 1, crate = "haplak_db"), item);
+        let said = |item| model(item).expect_err("refused").to_string();
+        assert!(said(quote!(struct T { #[primary_key] at: AgreedTime })).contains("primary key"));
+        assert!(said(quote!(struct T { #[primary_key] id: u64, #[index(unique)] at: AgreedTime })).contains("unique"));
+        assert!(said(quote!(struct T { #[primary_key] id: u64, #[deadline] at: AgreedTime })).contains("a deadline is a ClusterTime"));
+        assert!(said(quote!(struct T { #[primary_key] id: u64, #[deadline] #[index] at: ClusterTime })).contains("already"));
+        let out = model(quote!(struct T { #[primary_key] id: u64, #[index] made: AgreedTime, #[deadline] due: Option<ClusterTime> })).unwrap().to_string();
+        assert!(out.contains("& [\"due\"]"), "{out}");
+        assert!(out.contains("made : haplak_db :: Index < T , haplak_db :: ClusterTime >"), "looked up by a time anyone can make: {out}");
+    }
+
+    #[test]
+    fn indexes_over_several_fields_or_a_function_are_checked() {
+        let model = |args: proc_macro2::TokenStream, fields: proc_macro2::TokenStream| {
+            let item = quote!(struct T { #[primary_key] id: u64, a: u32, b: Option<String>, at: AgreedTime, who: Ref<U>, #fields });
+            expand(quote!(table_id = 1, version = 1, crate = "haplak_db", #args), item).map(|t| t.to_string()).map_err(|e| e.to_string())
+        };
+        let made = |args, fields| model(args, fields).unwrap();
+        let refused = |args, fields, why: &str| {
+            let e = model(args, fields).expect_err("refused");
+            assert!(e.contains(why), "{e}");
+        };
+        let none = || quote!();
+        let out = made(quote!(index(fields(who, at))), none());
+        assert!(out.contains("who_at : haplak_db :: Index < T , (Ref < U > , haplak_db :: ClusterTime ,) >"), "{out}");
+        assert!(made(quote!(index(fields(a, b), name = "ab", unique)), none()).contains("ab : haplak_db :: Index < T , (u32 , Option < String > ,) >"));
+        assert!(made(quote!(index(fields(a, b), optional)), none()).contains("a_b : haplak_db :: Index < T , (u32 , String ,) >"));
+        assert!(made(quote!(index(name = "n", by = T::n, key = u8)), none()).contains("n : haplak_db :: Index < T , u8 >"));
+        assert!(made(none(), quote!(#[index(by = f)] c: String)).contains("c : haplak_db :: Index < T , String >"));
+        assert!(made(none(), quote!(#[index] #[index(by = f, name = "c_f", key = u8)] c: String)).contains("c_f : haplak_db :: Index < T , u8 >"));
+
+        refused(quote!(index(fields(a))), none(), "mark the field #[index]");
+        refused(quote!(index(fields(a, nothing))), none(), "no such field");
+        refused(quote!(index(fields(a, at), unique)), none(), "AgreedTime can't have a unique index");
+        refused(quote!(index(fields(a, who), optional)), none(), "has an Option<T>");
+        refused(quote!(index(by = T::n, key = u8)), none(), "needs a `name");
+        refused(quote!(index(by = T::n, name = "n")), none(), "what type the function returns");
+        refused(quote!(index(fields(a, b), key = u8)), none(), "`key` is the type");
+        refused(quote!(index(fields(a, b), by = T::n)), none(), "not both");
+        refused(quote!(index(fields(a, b)), index(fields(a, b), unique)), none(), "two indexes are called \"a_b\"");
+        refused(quote!(index(fields(a, b), name = "who")), none(), "two indexes are called \"who\"");
+        refused(none(), quote!(#[index] #[index(by = f)] c: String), "two indexes are called \"c\"");
+        refused(none(), quote!(#[index(fields(a, b))] c: String), "on the model's line");
+        refused(none(), quote!(#[index(key = u8)] c: String), "`key` is the type");
+        refused(none(), quote!(#[reference(on_delete = "ignore")] c: Ref<U>), "\"cascade\"");
     }
 }

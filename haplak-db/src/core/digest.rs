@@ -1,7 +1,7 @@
 //! Two hashes that show whether nodes' databases are the same.
 //!
 //! - **The rolling digest** ([`roll`]): after each slot, the SHA-256 of the previous digest,
-//!   the slot, and each command's global index and outcome (with, for a committed one, the
+//!   the slot and its agreed time, and each command's global index and outcome (with, for a committed one, the
 //!   hash of the transaction it applied). The applier publishes its first 8 bytes through
 //!   haplak-consensus's state digests every [`DIGEST_EVERY`] slots; every frame carries them, so a
 //!   node whose applying diverged is outvoted by a quorum, and stops.
@@ -29,12 +29,13 @@ pub enum Applied<'a> {
     Done(&'a Outcome, &'a str),
 }
 
-/// The rolling digest after `slot`, whose commands (from global index `index`) went as
+/// The rolling digest after `slot`, agreed at `time` (which rows hold), whose commands (from global index `index`) went as
 /// `commands` says.
-pub fn roll(prev: &[u8; 32], slot: u64, index: u64, commands: &[Applied]) -> [u8; 32] {
+pub fn roll(prev: &[u8; 32], slot: u64, time: u64, index: u64, commands: &[Applied]) -> [u8; 32] {
     let mut bytes = Vec::with_capacity(64 + commands.len() * 48);
     bytes.extend_from_slice(prev);
     bytes.extend_from_slice(&slot.to_be_bytes());
+    bytes.extend_from_slice(&time.to_be_bytes());
     for (k, c) in commands.iter().enumerate() {
         bytes.extend_from_slice(&(index + k as u64).to_be_bytes());
         match c {
@@ -98,7 +99,7 @@ mod tests {
     use crate::core::schema::Schema;
 
     fn put(k: u32, v: &str) -> Envelope {
-        Envelope::new(vec![], vec![Write::Put { model: 1, key: k.to_key(), value: Value::Json(v.into()), indexes: vec![], model_version: 0, items: vec![] }])
+        Envelope::new(vec![], vec![Write::Put { model: 1, key: k.to_key(), value: Value::Json(v.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Default::default() }])
     }
 
     #[test]
@@ -106,12 +107,12 @@ mod tests {
         let sc = Schema::new().model(1, "Item", 1, &[]);
         let (mut a, mut b) = (MemStore::with_schema(&sc), MemStore::with_schema(&sc));
         assert_eq!(state_hash(&a), state_hash(&b));
-        apply(&mut a, 0, &put(1, "1"));
-        apply(&mut b, 0, &put(1, "1"));
+        apply(&mut a, 0, 0, &put(1, "1"));
+        apply(&mut b, 0, 0, &put(1, "1"));
         assert_eq!(state_hash(&a), state_hash(&b));
-        apply(&mut b, 1, &put(1, "2"));
+        apply(&mut b, 1, 0, &put(1, "2"));
         assert_ne!(state_hash(&a), state_hash(&b), "a value");
-        apply(&mut a, 1, &put(1, "2"));
+        apply(&mut a, 1, 0, &put(1, "2"));
         assert_eq!(state_hash(&a), state_hash(&b));
         let mut c = a.clone();
         crate::core::apply::skip(&mut c, 2);
@@ -122,13 +123,14 @@ mod tests {
     fn the_rolling_digest_follows_outcomes_and_transactions() {
         let z = [0u8; 32];
         let ok = Outcome::Committed;
-        let d1 = roll(&z, 0, 0, &[Applied::Done(&ok, "a")]);
-        assert_eq!(d1, roll(&z, 0, 0, &[Applied::Done(&ok, "a")]));
-        assert_ne!(d1, roll(&z, 0, 0, &[Applied::Done(&ok, "b")]), "another transaction");
+        let d1 = roll(&z, 0, 5, 0, &[Applied::Done(&ok, "a")]);
+        assert_eq!(d1, roll(&z, 0, 5, 0, &[Applied::Done(&ok, "a")]));
+        assert_ne!(d1, roll(&z, 0, 5, 0, &[Applied::Done(&ok, "b")]), "another transaction");
         let invalid = Outcome::Invalid { reason: "x".into() };
-        assert_ne!(d1, roll(&z, 0, 0, &[Applied::Done(&invalid, "a")]), "another outcome");
-        assert_ne!(d1, roll(&z, 0, 0, &[Applied::Duplicate]));
-        assert_ne!(d1, roll(&z, 1, 0, &[Applied::Done(&ok, "a")]), "another slot");
-        assert_ne!(roll(&d1, 1, 1, &[]), roll(&z, 1, 1, &[]), "it chains");
+        assert_ne!(d1, roll(&z, 0, 5, 0, &[Applied::Done(&invalid, "a")]), "another outcome");
+        assert_ne!(d1, roll(&z, 0, 5, 0, &[Applied::Duplicate]));
+        assert_ne!(d1, roll(&z, 1, 5, 0, &[Applied::Done(&ok, "a")]), "another slot");
+        assert_ne!(d1, roll(&z, 0, 7, 0, &[Applied::Done(&ok, "a")]), "another time");
+        assert_ne!(roll(&d1, 1, 5, 1, &[]), roll(&z, 1, 5, 1, &[]), "it chains");
     }
 }

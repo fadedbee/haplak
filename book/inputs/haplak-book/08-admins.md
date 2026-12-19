@@ -85,8 +85,8 @@ links costs nothing.
 Using one is a transaction that registers the new user and records the link's number as
 used, by inserting a row with that number as its key. A second use, on any node, would
 insert the same key, so it's refused: the link works once, even if two people use it on
-two nodes at the same moment. It's the same rule that kept product codes unique in
-Chapter 5.
+two nodes at the same moment. It's much the rule that kept product codes unique in
+Chapter 5, kept by the primary key itself instead of a unique index.
 
 `AuthConfig` can let every user, not only admins, make invitations (`invitations`) or
 register others (`users_register`). The shop leaves both to admins.

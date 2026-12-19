@@ -13,7 +13,7 @@ fn app() -> haplak::App {
 /// The start of a PNG file, as far as the shop looks.
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR a teapot";
 
-const PAGE: &str = "/admin/products/brown-betty-4/picture";
+const PAGE: &str = "/admin/products/1/picture";
 
 // ANCHOR: upload
 #[tokio::test(flavor = "multi_thread")]
@@ -45,8 +45,7 @@ async fn a_picture_uploaded_on_one_node_is_served_by_another() {
     // node 2 has applied the save: a page reads its own node's copy).
     let n2 = &cluster.nodes[2].context.db;
     n2.catch_up(haplak::db::Freshness::Latest).unwrap();
-    let product =
-        http(cluster.addr(2), "GET", "/products/brown-betty-4", None, &[]);
+    let product = http(cluster.addr(2), "GET", "/products/1", None, &[]);
     let product = product.await.unwrap().body;
     let src = product
         .split("<img src=\"/pictures/")
@@ -113,15 +112,14 @@ async fn changing_a_product_keeps_its_picture() {
         ("stock", "6"),
         ("description", "Now a pound dearer."),
     ];
-    let edit = "/admin/products/brown-betty-4/edit";
+    let edit = "/admin/products/1/edit";
     let mut form = LiveClient::connect(addr, edit, Some(&staff)).await;
     form.as_mut()
         .unwrap()
         .submit("save", &changed)
         .await
         .unwrap();
-    let product =
-        http(addr, "GET", "/products/brown-betty-4", None, &[]).await;
+    let product = http(addr, "GET", "/products/1", None, &[]).await;
     let product = product.unwrap().body;
     assert!(
         product.contains("£25.00") && product.contains("/pictures/"),

@@ -1,7 +1,7 @@
 #!/bin/sh
 # {{package}}'s postrm, written by `haplak package`. Removed, its route goes,
 # so haplak-mux stops sending it anything; purged, its config and secrets go
-# too. Its data is always kept.
+# too, and its firewall rules. Its data is always kept.
 set -e
 P={{package}}
 FORM={{form}}
@@ -10,18 +10,25 @@ case "$1" in
 remove | purge)
     rm -f "$ETC/route.json"
     if [ "$FORM" = mux ] && [ -x /usr/bin/haplak-mux ]; then
-        [ -f /etc/haplak/haplak-mux/firewall.nft ] && haplak-mux firewall --apply || true
+        [ -d /run/systemd/system ] && haplak-mux ports --apply || true
+        [ -f /etc/haplak/haplak-mux/firewall.ufw ] && haplak-mux firewall --apply || true
         [ -d /run/systemd/system ] && systemctl reload haplak-mux || true
     fi
     [ -d /run/systemd/system ] && systemctl daemon-reload || true
     ;;
 esac
 if [ "$1" = purge ]; then
-    rm -rf "$ETC"
+    # Its own firewall rules (direct form; haplak-mux's are made again above).
+    if [ "$FORM" = direct ] && [ -f "$ETC/firewall.ufw" ] && command -v ufw >/dev/null; then
+        ufw status numbered | sed -n "s/^\[ *\([0-9][0-9]*\)\].*# haplak:$P *\$/\1/p" | sort -rn |
+            while read -r n; do ufw --force delete "$n" >/dev/null; done
+    fi
+    rm -rf "$ETC" "/var/cache/haplak/$P"
     if [ -d "/var/lib/haplak/$P" ]; then
         echo "$P: its data is kept, in /var/lib/haplak/$P (its log, database and"
         echo "certificates); to delete it, and its user:"
-        echo "    rm -rf /var/lib/haplak/$P && userdel $P"
+        echo "    rm -rf /var/lib/haplak/$P /var/lib/haplak/$P-before-wipe"
+        echo "    userdel $P"
     fi
 fi
 exit 0

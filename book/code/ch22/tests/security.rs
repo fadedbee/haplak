@@ -17,7 +17,7 @@ async fn every_answer_carries_the_security_headers() {
             .await;
     let paths = [
         "/", // a live page
-        "/products/brown-betty-4",
+        "/products/1",
         "/login",        // haplak-auth's
         "/api/products", // JSON
         "/feed.xml",     // Atom

@@ -17,14 +17,19 @@ deep.
 | Forms and validation | form helpers, model validations | `forms.Form` | changesets | `FormData` and the form's checks, live (Chapter 5) |
 | Models | Active Record | the ORM | Ecto schemas | `#[haplak::model]` structs (Chapter 3) |
 | Queries | `where`, scopes | querysets | `Ecto.Query` | `get`, `range` and `range_by` on keys and indexes (Chapters 3, 11) |
+| The newest, `LIMIT`, counts | `order(..).limit(20)`, `count` | `order_by(..)[:20]`, `count()` | `limit`, `Repo.aggregate` | `last_n_by`, `first_n_by`, `count`, `count_by` (Chapter 11) |
+| The next page, by key | a gem (`pagy`) | `CursorPagination` in REST framework | a library (`paginator`) | `after` and `before` on an index (Chapter 11) |
+| Indexes over several columns, partial ones | `add_index` | `Meta.indexes` | `create index` | `index(fields(a, b))`, `index(name = "..", by = function)` on the model (Chapter 11) |
+| Deleting what belongs to a row | `dependent: :destroy` | `on_delete=CASCADE` | `on_delete: :delete_all` | `#[reference(on_delete = "cascade")]` (Chapter 13) |
+| Looking at the data | `rails console`, `dbconsole` | `manage.py shell`, the admin | `iex -S mix` | `shop console`, and the data pages for admins (Chapters 3, 22) |
 | Associations | `belongs_to`, `has_many` | `ForeignKey` | `belongs_to`, `has_many` | a `Ref<M>` field, checked by the database, followed with `tx.follow`; `tx.belonging_to::<B>(&row)` for the other direction (Chapters 6, 8, 9, 13) |
-| Ids | `id` column | `AutoField` | `id` column (`:id`) | `#[primary_key(serial)]` and `tx.insert_serial` (Chapters 3, 9) |
+| Ids | `id` column | `AutoField` | `id` column (`:id`) | an `id` field you write, `#[primary_key(serial)]`, and `tx.insert_serial` (Chapter 3) |
 | Transactions | `transaction do` | `atomic()` | `Repo.transaction` | `db.write(\|tx\| ..)` (Chapter 3) |
 | Migrations | `db/migrate` | `migrations/` | `priv/repo/migrations` | a new model version and `migrate_from` (Chapter 14) |
 | Seeds | `db/seeds.rb` | fixtures | `seeds.exs` | the router fills an empty catalogue (Chapter 3) |
 | Users and logging in | Devise, `has_secure_password` | `django.contrib.auth` | `phx.gen.auth` | haplak-auth (Chapters 7, 8, 13) |
 | Two-factor login | `devise-two-factor`, `rotp` | `django-otp`, `django-two-factor-auth` | `nimble_totp` | haplak's `auth-totp` feature, and `admins_need_2fa` (Chapter 21) |
-| Background jobs | Active Job, Sidekiq | Celery | Oban | a thread on each node, with rules for which node acts (Chapter 10) |
+| Background jobs | Active Job, Sidekiq | Celery | Oban | a row with a `#[deadline]`, handed to a function when its time passes (Chapter 10) |
 | Email | Action Mailer | `send_mail` | Swoosh | haplak-mail's outbox (Chapter 9) |
 | Real time | Action Cable, Turbo | Channels | LiveView, PubSub | live pages and watches (Chapter 4) |
 | Files | Active Storage | `FileField` | uploads | blobs (Chapter 12) |
@@ -49,7 +54,8 @@ key you declared (an index), or by scanning a range of either, and anything else
 in Rust (Chapter 11). For reports and analysis, export to PostgreSQL (Chapter 15, Appendix D)
 and use SQL there.
 
-A table's `id` column (MariaDB's `AUTO_INCREMENT`, PostgreSQL's `SERIAL` or identity column) is
+Models have surrogate keys here too, but no `id` appears by itself: you write the field. A
+table's `id` column (MariaDB's `AUTO_INCREMENT`, PostgreSQL's `SERIAL` or identity column) is
 `#[primary_key(serial)]`, and `tx.insert_serial(|id| ..)` inserts a row with the next one
 (Chapter 3). Unlike theirs, the number is taken in the inserting transaction, so a refused
 insert leaves no gap; in return, two inserts into one table at once take turns (Chapter 9).
@@ -69,21 +75,21 @@ Every committed write waits for a majority of nodes to agree (Chapter 4). On thr
 one region that's a few milliseconds; across continents, far more. Reads cost nothing extra.
 Design pages that write once per action, not once per keystroke.
 
-### Background work runs everywhere
+### A job is a row with a deadline
 
-There's no separate job queue or worker. Every node runs the shop's background thread, and
-pure rules decide which node acts on what (an idle basket is its own node's to empty, and
-anyone's after a grace period), with each action a transaction that checks again, so doing
-anything twice is harmless (Chapter 10).
+There's no separate job queue or worker. A row says when something should be done to it, in a
+field marked `#[deadline]`, and once that time passes the database hands the row to a function
+of yours, in a transaction, on one node. If that node dies, another does it. A scheduled task is
+a row whose function moves its deadline to the next time (Chapter 10).
 
 ### No uniqueness by luck
 
 Uniqueness comes from a key: a primary key, or a unique index
-(`#[index(unique)]`), checked by every node as it applies each change. A username is
-a user's primary key, so two nodes can't both register "ann" (Chapter 7); an email address is
-unique through a unique index on it, stored in lower case (Chapter 13). In a transaction, "is it taken?" and "take it" are one
-step, checked again when the change is applied, so there's no gap between them for another
-node to fill.
+(`#[index(unique)]`), checked by every node as it applies each change. A product's
+code has a unique index, so two nodes can't both add `teapot-cosy` (Chapter 5), and so do a
+user's name (Chapter 7) and their email address, stored in lower case (Chapter 13). In a
+transaction, "is it taken?" and "take it" are one step, checked again when the change is
+applied, so there's no gap between them for another node to fill.
 
 ### Links between tables are typed, and checked
 

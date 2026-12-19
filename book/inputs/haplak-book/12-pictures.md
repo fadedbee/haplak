@@ -18,8 +18,7 @@ A product's picture is a field of its row, marked `#[blob]`:
 ```{.rust include="ch12/src/models/product.rs" anchor="product"}
 ```
 
-1. to 4. As in Chapter 3.
-5. A *blob*\index{blob} isn't stored in the row, or in the log. The row holds the file's
+1. A *blob*\index{blob} isn't stored in the row, or in the log. The row holds the file's
    *commitment*, a hash of its contents, and the file itself is held beside the log by every
    node, found by that hash.
 
@@ -90,7 +89,7 @@ A picture is served at an address that names its contents:
 ```{.rust include="ch12/src/models/product.rs" anchor="picture"}
 ```
 
-`/pictures/brown-betty-4/3f2a9c...` is that picture and no other. When an admin uploads a new
+`/pictures/1/3f2a9c...` is that picture and no other. When an admin uploads a new
 one, the product's address for its picture changes with it. So a browser can keep a picture
 for a year without asking again, and still never shows an old one: a page with the new
 picture names a new address. It's the same trick as the fingerprints on the shop's own

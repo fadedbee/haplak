@@ -3,10 +3,10 @@
 Kettle & Crumb is deployed, and its customers are shopping. Now you need to know how it's
 doing without logging in to each machine: whether every node is up, whether they agree, how
 full their disks are getting, and what went wrong when something did. This chapter covers the
-four ways a Haplak app tells you: a status page for its admins, its logs, its metrics for a
-monitoring system, and its health check. Then it looks at the two kinds of trouble only a
-replicated system has: a node whose database disagrees with the others', and what to do about
-it; and the errors any web app has, reported where you'll see them.
+ways a Haplak app tells you: a status page and the data itself for its admins, its logs, its
+metrics for a monitoring system, and its health check. Then it looks at the trouble only a
+replicated system has, a node whose database disagrees with the others', and what to do about
+it; and at the errors any web app has, reported where you'll see them.
 
 ## The Status Page
 
@@ -22,17 +22,27 @@ It lives at `/admin/status`, in the shop's own layout (the layout's bar gains a 
 for admins), and lets only admins in, as haplak-auth's users page does. It shows:
 
 - whether the node is **serving** (most nodes are up, and it has caught up), and if not, why;
+- the **cluster**'s name and size, and how many of its nodes are **functioning**, against the
+  quorum it needs ("3 of 5 nodes functioning (a quorum is 3)"), flagged when too few are;
 - the **leader**, and how many changes the node has **applied** of those it knows were decided;
 - the **log**: where it starts (after compaction, Chapter 20), its size, and how often it has
   been compacted;
 - the node's **clock**, against the cluster's (a node more than a minute out proposes nothing
-  until it's set right);
+  until its host's clock is set right, which it notices without a restart);
 - whether its database **agrees** with the other nodes' (below);
+- any **failing deadlines** (Chapter 10): which row, how often this node has tried it, and what
+  went wrong the last time;
 - the files kept beside the log, and how long the node has been up;
-- and **every node**: up or not, when it was last heard from, and the round trip to it.
+- with HTTPS, its **certificate**: the names it carries and how many days it has left,
+  flagged with fewer than 14 (it's renewed with about 30 left, so fewer means renewing has
+  failed), or while the first is still being ordered;
+- how many **live pages** are open on the node (its WebSockets: roughly, browser tabs), and
+  how many large messages to other nodes it has dropped because their queue was full;
+- and **every node**: up or not, its address, when it was last heard from, and the round trip
+  to it, the latest and the lowest seen.
 
 The page looks again every second, so it's a live view of the cluster: stop a node and,
-within half a minute, every other node's page shows it "not heard from". Each node's page is
+within a few seconds, every other node's page shows it "not heard from". Each node's page is
 that node's view. Open `https://node2.kettle-and-crumb.example/admin/status` to see the
 cluster as node 2 does (each node's certificate carries its own name, Chapter 20, and you
 log in there separately, since a cookie belongs to one name). For a moment after a failure,
@@ -43,6 +53,33 @@ two nodes may see the cluster differently.
 
 The page is in French for an admin who reads French, like the rest of the shop: haplak has a
 catalogue of its own now, beside haplak-view's and haplak-auth's.
+
+## The Data Pages
+
+The status page says how the cluster is. `haplak::data` says what's in it: the questions
+Chapter 3's console answers, as pages, of a node that's running. The shop adds them with
+another line, and the layout's bar gains a "Data" link:
+
+```{.rust include="ch22/src/lib.rs" anchor="data"}
+```
+
+`/admin/data` lists every table, the framework's included, and how many rows each has. A
+table's page shows its rows, the newest first, and finds others by key or by any index, typed
+as the console takes them: `2400..` in the `on_sale` index is every product still sold at £24 or
+more. A row's page shows its fields in full, with a link wherever one names another row, and
+links to the rows that may name it: from an order to its customer, and from a customer to
+their orders.
+
+They only read, and only admins get in. Even so, an admin needn't see everything: a field marked
+`#[export(skip)]`, such as a user's `email` or an order's `delivery`, shows as `(hidden)`, and
+one marked `#[secret]`, such as `password_hash`, as `(secret)`. Nor can rows be looked up by
+an index of such a field, since trying addresses until one is found would show it.
+
+```{.rust include="ch22/tests/watching.rs" anchor="data"}
+```
+
+Mark your own models' fields the same way: `#[export(skip)]` for what's personal, and
+`#[secret]` for what no one should ever read, such as a token.
 
 ## Logs and Metrics
 
@@ -122,7 +159,9 @@ A few alerts catch nearly everything that goes wrong:
 `/up` is the shortest check of all, as Rails' is: it answers **200** when the node is serving,
 and **503** when it isn't, for one of two reasons. Either too few nodes are up for anything
 to be decided (writes would wait), or the node is still catching up with changes made while
-it was away. Load balancers, uptime monitors and `deploy.sh` (which waits for each node's
+it was away. (A node that can't go on at all, because its disk has failed, say, doesn't answer:
+the program says why in its log and exits, so that visitors are sent elsewhere, and systemd
+starts it again.) Load balancers, uptime monitors and `deploy.sh` (which waits for each node's
 `/up` before restarting the next) need nothing more. Asked from the node's own machine, it
 also says why, which is what `shop status` shows:
 
@@ -153,8 +192,8 @@ is close to the same thing.
 
 Consensus makes every node's log the same. Each node then applies the log to its own
 database, and if they all apply it the same way, their databases are the same. "If" is
-doing a lot of work there: a transaction that read the clock instead of agreed time
-(Chapter 10), or a bug in a new version that runs on one node but not yet the others, would
+doing a lot of work there: a bug in how a new version applies the log, on the one node that
+runs it so far, or a disk that gives back something other than what was written to it, would
 make one database differ, silently, from then on.
 
 So the nodes check as they go. As each node applies the log, it keeps a *digest*: a short
@@ -223,7 +262,8 @@ table checks each.
 ## Summary
 
 The status page shows admins the cluster as one node sees it, live: who's up, who leads, how
-far each has got, and whether the databases agree. The logs say little until something needs
+far each has got, and whether the databases agree. The data pages show them what's in it, but
+for what a model marks as personal or secret. The logs say little until something needs
 a person. `/metrics` gives the same figures to a monitoring system on the node's own machine,
 and a handful of alerts covers most trouble. `/up` answers 200 or 503, for load balancers and
 `deploy.sh`. Nodes compare digests of their databases as they go: a node outvoted by the

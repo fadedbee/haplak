@@ -30,7 +30,7 @@
 //!   the applier carries on from the snapshot's slot. Watchers are told they lagged, and
 //!   waiting writers find their outcomes in the imported `outcomes` table.
 
-use crate::core::apply::{apply_command_with, skip, Change, Halt, Outcome};
+use crate::core::apply::{apply_command_with, skip, Change, Outcome};
 use crate::core::digest::{self, DIGEST_EVERY};
 use crate::store_redb::{RedbStore, ABORTED, LAST_TIME, NEXT_INDEX, NEXT_SLOT, OUTCOMES, OUTCOME_ORDER};
 use haplak_consensus::{Feed, LogEvent};
@@ -81,6 +81,9 @@ pub(crate) struct State {
     pub installing: bool,
     /// Snapshots installed since this database was opened.
     pub installed: u64,
+    /// The latest agreed time (ms since 1970) whose every write has been applied here: no
+    /// write applied later has an earlier one.
+    pub agreed_ms: u64,
 }
 
 impl State {
@@ -111,8 +114,8 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn new(db: Arc<redb::Database>, next_slot: u64, next_index: u64) -> Shared {
-        let state = State { next_slot, next_index, ..State::default() };
+    pub fn new(db: Arc<redb::Database>, next_slot: u64, next_index: u64, agreed_ms: u64) -> Shared {
+        let state = State { next_slot, next_index, agreed_ms, ..State::default() };
         Shared { state: Mutex::new(state), changed: Condvar::new(), watchers: Mutex::default(), db: RwLock::new(db) }
     }
 
@@ -189,12 +192,13 @@ impl Applier {
             let mut next = Some(first);
             let mut compacted = None;
             let mut snapshot = None;
+            let mut agreed = None;
             while let Some(f) = next {
                 match f {
                     Feed::Slot(ev) => slots.push(ev),
                     Feed::Compacted { base } => compacted = Some(base),
                     Feed::Snapshot { slot, file } => snapshot = Some((slot, file)),
-                    Feed::AgreedTime { .. } => {}
+                    Feed::AgreedTime { time, .. } => agreed = Some(time),
                 }
                 let more = slots.len() < MAX_BATCH && compacted.is_none() && snapshot.is_none();
                 next = if more { self.feed.try_recv().ok() } else { None };
@@ -212,6 +216,12 @@ impl Applier {
                     Ok(()) => dirty = true,
                     Err(e) => break Some(e),
                 }
+            }
+            if let Some(time) = agreed {
+                // Every slot it follows has been applied just above.
+                let mut st = self.shared.state.lock().unwrap();
+                st.agreed_ms = st.agreed_ms.max(time);
+                self.shared.changed.notify_all();
             }
             if let Some(base) = compacted {
                 let Some(d) = &self.digests else {
@@ -282,8 +292,9 @@ impl Applier {
             let result = self.import(slot, file);
             let mut st = self.shared.state.lock().unwrap();
             st.installing = false;
-            let (next_slot, next_index) = result?;
+            let (next_slot, next_index, time) = result?;
             (st.next_slot, st.next_index) = (next_slot, next_index);
+            st.agreed_ms = st.agreed_ms.max(time);
             st.needs_snapshot = false;
             st.installed += 1;
         }
@@ -299,8 +310,8 @@ impl Applier {
     }
 
     /// Imports the dump at `file` into a new database file and puts it in place: returns
-    /// where it is (`next_slot`, `next_index`).
-    fn import(&self, slot: u64, file: &Path) -> Result<(u64, u64), String> {
+    /// where it is (`next_slot`, `next_index`, and the last slot's agreed time).
+    fn import(&self, slot: u64, file: &Path) -> Result<(u64, u64, u64), String> {
         let fail = |e: std::io::Error| format!("installing the snapshot at slot {slot}: {e}");
         let mut new = self.path.clone().into_os_string();
         new.push(".new");
@@ -322,7 +333,7 @@ impl Applier {
             let txn = db.begin_read().map_err(|e| e.to_string())?;
             let meta = txn.open_table(crate::store_redb::META).map_err(|e| e.to_string())?;
             let get = |k: &str| meta.get(k).map(|v| v.map_or(0, |v| v.value())).map_err(|e| e.to_string());
-            (get(NEXT_SLOT)?, get(NEXT_INDEX)?)
+            (get(NEXT_SLOT)?, get(NEXT_INDEX)?, get(LAST_TIME)?)
         };
         *self.shared.db.write().unwrap() = db;
         Ok(position)
@@ -364,14 +375,11 @@ impl Applier {
                         outcomes.push(None);
                         continue;
                     }
-                    let outcome = match apply_command_with(&mut store, index, &cmd.text, watching.then_some(&mut slot_changes)) {
+                    let outcome = match apply_command_with(&mut store, index, ev.time, &cmd.text, watching.then_some(&mut slot_changes)) {
                         Ok(o) => o,
-                        Err(Halt::UnknownFormat(f)) => {
-                            return Err(format!("slot {}: transaction format {f} is newer than this code (format {})", ev.slot, crate::core::envelope::FORMAT));
-                        }
+                        Err(halt) => return Err(format!("slot {}: {halt}", ev.slot)),
                     };
-                    if outcome == Outcome::Committed {
-                    } else {
+                    if outcome != Outcome::Committed {
                         match aborted.last_mut() {
                             Some((s, positions)) if *s == ev.slot => positions.push(i as u32),
                             _ => aborted.push((ev.slot, vec![i as u32])),
@@ -387,7 +395,7 @@ impl Applier {
                     .zip(&ev.entry.cmds)
                     .map(|(o, c)| o.as_ref().map_or(digest::Applied::Duplicate, |o| digest::Applied::Done(o, &c.text)))
                     .collect();
-                rolling = digest::roll(&rolling, ev.slot, ev.index, &applied);
+                rolling = digest::roll(&rolling, ev.slot, ev.time, ev.index, &applied);
                 if !slot_changes.is_empty() {
                     changed.push((ev.slot, slot_changes));
                 }
@@ -431,6 +439,9 @@ impl Applier {
 
         let mut st = self.shared.state.lock().unwrap();
         st.next_slot = next_slot;
+        if let Some(ev) = slots.last() {
+            st.agreed_ms = st.agreed_ms.max(ev.time);
+        }
         if let Some(n) = next_index {
             st.next_index = n;
         }
@@ -458,10 +469,9 @@ impl haplak_consensus::SnapshotSource for DumpSource {
     }
 
     /// The blobs rows hold in `shard`, from `blob_refs`, as of the slot applied;
-    /// none while the references are incomplete (rows written by format-1 transactions may
-    /// hold items nobody declared), or while the database isn't following the log.
+    /// none while the database isn't following the log.
     fn live_items(&self, shard: u8) -> std::io::Result<Option<(u64, Vec<haplak_consensus::Commitment>)>> {
-        use crate::store_redb::{ITEMS_INCOMPLETE, META, BLOB_REFS};
+        use crate::store_redb::{META, BLOB_REFS};
         let Some(shared) = self.shared.upgrade() else { return Ok(None) };
         {
             let st = shared.state.lock().unwrap();
@@ -473,17 +483,14 @@ impl haplak_consensus::SnapshotSource for DumpSource {
         drop(shared);
         let fail = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
         let txn = db.begin_read().map_err(|e| fail(&e))?;
-        let (slot, incomplete) = match txn.open_table(META) {
+        let slot = match txn.open_table(META) {
             Ok(t) => {
                 let get = |k: &str| t.get(k).map(|v| v.map_or(0, |v| v.value())).map_err(|e| fail(&e));
-                (get(NEXT_SLOT)?, get(ITEMS_INCOMPLETE)? == 1)
+                get(NEXT_SLOT)?
             }
-            Err(redb::TableError::TableDoesNotExist(_)) => (0, false),
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
             Err(e) => return Err(fail(&e)),
         };
-        if incomplete {
-            return Ok(None);
-        }
         let t = match txn.open_table(BLOB_REFS) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Some((slot, Vec::new()))),

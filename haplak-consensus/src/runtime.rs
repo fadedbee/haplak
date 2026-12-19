@@ -200,6 +200,10 @@ struct Shared {
     /// What this node adds to its clock for cluster time, in ms
     /// (`i64::MIN`: not yet known).
     clock_offset_ms: AtomicI64,
+    /// Cluster time at `start`, as best this node knows, in ms since the Unix epoch.
+    cluster_epoch_ms: AtomicU64,
+    /// Whether this node makes floor promises, so agreed time moves on while idle.
+    floors: bool,
     /// This run's incarnation number.
     inc: AtomicU32,
     /// What does not change while the node runs, for [`Status`].
@@ -210,6 +214,9 @@ struct Shared {
     /// The short-lived TXT records served (see [`crate::core::txt`]), their
     /// expiry in ms after `start`.
     txt: RwLock<Vec<LiveTxt>>,
+    /// The application's DNS records (see [`NodeHandle::set_records`]).
+    #[cfg(feature = "dns")]
+    records: RwLock<Arc<crate::core::dns::records::RecordSet>>,
     /// For every node, the newest generation of this node's TXT records it
     /// has acknowledged.
     txt_acked: Vec<AtomicU64>,
@@ -510,6 +517,24 @@ impl NodeHandle {
         set_txt(&self.tx, &self.wake, records)
     }
 
+    /// Replaces the application's records in this node's zone: MX, TXT and SRV,
+    /// served beside the generated ones until the next call or a restart.
+    ///
+    /// They aren't sent to peers, unlike [`set_txt`](Self::set_txt)'s: derive
+    /// them from replicated state and call this on every node, at its start
+    /// and whenever that state changes, and every node serves the same.
+    /// Without a `dns` config they're checked, and served to nobody.
+    #[cfg(feature = "dns")]
+    pub fn set_records(&self, records: &[crate::AppRecord]) -> Result<(), String> {
+        let apex = match &self.dns {
+            Some(dns) => dns.apex().clone(),
+            None => crate::core::dns::wire::Name::parse(crate::dns::DEFAULT_ZONE)?,
+        };
+        let set = crate::core::dns::records::RecordSet::new(&apex, records)?;
+        *self.status.records.write().expect("records lock") = Arc::new(set);
+        Ok(())
+    }
+
     /// A cloneable handle that sets this node's TXT records from other
     /// threads (as [`NodeHandle::set_txt`]).
     pub fn txt_handle(&self) -> io::Result<TxtHandle> {
@@ -523,12 +548,20 @@ impl NodeHandle {
         self.join_inner()
     }
 
-    /// Asks the node to stop (as [`NodeHandle::shutdown`] does, after flushing its log),
-    /// without waiting, from a shared handle: for a program that stops a node whose
-    /// database others still hold (`haplak::Running::stop`). Its DNS server, if any, stops
-    /// when the handle is dropped.
-    pub fn request_stop(&self) {
+    /// Stops the node (as [`NodeHandle::shutdown`] does, after flushing its log) and waits
+    /// for its protocol loop to finish, from a shared handle: for a program that stops a node
+    /// whose database others still hold (`haplak::Running::stop`). Once it returns, the node
+    /// votes for nothing more. Its DNS server, if any, stops when the handle is dropped.
+    pub fn stop(&self) -> io::Result<()> {
         self.send(Event::Shutdown);
+        let asked = Instant::now();
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            if asked.elapsed() > Duration::from_secs(10) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the node did not stop"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
 
     /// Waits for the node to stop (it only stops on error or shutdown), then
@@ -742,6 +775,21 @@ impl NodeStatus {
         self.status.leader.load(Ordering::SeqCst)
     }
 
+    /// Cluster time now, in ms since the Unix epoch: this node's clock, corrected by the
+    /// median of how far the cluster's clocks are from it (see [`crate::core::clock`]). While
+    /// no quorum is heard from it keeps the last correction, and before the first it is this
+    /// node's own clock, so it always answers, at once. It can step back a little as
+    /// corrections change.
+    pub fn cluster_ms(&self) -> u64 {
+        self.status.cluster_epoch_ms.load(Ordering::SeqCst) + self.status.start.elapsed().as_millis() as u64
+    }
+
+    /// Whether agreed time moves on while the cluster is idle ([`Feed::AgreedTime`]): not
+    /// with `timing.floor_margin_ms` at 0.
+    pub fn agreed_time_while_idle(&self) -> bool {
+        self.status.floors
+    }
+
     /// For every node, by id, how long ago this node last received a message
     /// from it (a working peer sends something at least every
     /// `heartbeat_ms`, a heartbeat if nothing else).  `None`: not since
@@ -946,11 +994,15 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
         snapshots_installed: AtomicU64::new(0),
         snapshot: Mutex::new(SnapshotStatus::default()),
         clock_offset_ms: AtomicI64::new(i64::MIN),
+        cluster_epoch_ms: AtomicU64::new(epoch_us / 1000),
+        floors: cfg.timing.floor_margin_ms > 0,
         inc: AtomicU32::new(0),
         cluster: cfg.cluster.clone(),
         peers: cfg.peers.clone(),
         alive_ms: alive_ms(&cfg),
         txt: RwLock::new(Vec::new()),
+        #[cfg(feature = "dns")]
+        records: RwLock::default(),
         txt_acked: cfg.peers.iter().map(|_| AtomicU64::new(0)).collect(),
         blobs: blobs.clone(),
         verdict: Mutex::new(Verdict::Agree),
@@ -964,6 +1016,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
             let view = move || crate::core::dns::zone::View {
                 functioning: reader.functioning(window),
                 leader: reader.leader(),
+                records: reader.status.records.read().expect("records lock").clone(),
                 txt: reader.txt_records().into_iter().filter_map(|(n, v)| Some((crate::core::dns::wire::Name::parse(&n).ok()?, v))).collect(),
             };
             let server = bound.serve(zone, view)?;
@@ -1412,6 +1465,10 @@ impl Loop {
             poll::wait(&mut fds, wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32)?;
 
             let mut outs = Vec::new();
+            // The system clock, in case it was set (ntpd correcting it, say).
+            if let Ok(wall) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+                self.link.set_wall(self.now_us(), wall.as_micros() as u64);
+            }
             // The core stamps proposals with cluster time, and proposes
             // nothing while this node's clock is out of step with it.
             self.core.set_clock(self.link.epoch_ms(), self.link.clock_offset_ms(self.now_us()));
@@ -2435,6 +2492,7 @@ impl Loop {
             self.status.needs_snapshot.store(NEVER, Ordering::SeqCst);
         }
         self.status.clock_offset_ms.store(self.core.clock_offset_ms().unwrap_or(i64::MIN), Ordering::SeqCst);
+        self.status.cluster_epoch_ms.store(self.link.cluster_epoch_ms(self.now_us()), Ordering::SeqCst);
         self.status.inc.store(self.core.inc(), Ordering::SeqCst);
         self.status.leader.store(self.core.leader(), Ordering::SeqCst);
         for (slot, heard) in self.status.heard.iter().zip(self.core.last_heard()) {

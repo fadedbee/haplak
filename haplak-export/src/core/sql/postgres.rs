@@ -23,6 +23,7 @@ pub fn column_type(kind: &Kind, _keyed: bool) -> String {
         Kind::Json => "JSONB".into(),
         Kind::Bytes => "BYTEA".into(),
         Kind::Time => "TIMESTAMPTZ".into(),
+        Kind::Date => "DATE".into(),
         Kind::Commitment => "CHAR(64)".into(),
     }
 }
@@ -51,6 +52,7 @@ pub fn literal(cell: &Cell, kind: &Kind) -> Result<String, String> {
         }
         Cell::Bytes(b) => format!("'\\x{}'::bytea", hex(b)),
         Cell::Time(t) => format!("'{}+00'", time_text(*t)),
+        Cell::Date(d) => format!("'{d}'"),
     })
 }
 
@@ -69,6 +71,7 @@ fn copy_value(cell: &Cell) -> Result<String, String> {
         }
         Cell::Bytes(b) => format!("\\\\x{}", hex(b)),
         Cell::Time(t) => format!("{}+00", time_text(*t)),
+        Cell::Date(d) => d.to_string(),
     })
 }
 

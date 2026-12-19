@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 /// A line as the page shows it.
 pub struct Shown {
-    code: String,
+    /// Its product's id.
+    id: u64,
     name: String,
     quantity: u32,
     price: Money,
@@ -75,10 +76,9 @@ impl LiveView<App> for BasketPage {
     ) {
         let Some(id) = self.id.clone() else { return };
         if event == "remove" {
-            let code = params.value("code").to_string();
+            let product = params.value("product").parse().unwrap_or(0);
             let db = ctx.state().db.clone();
-            let now = crate::clock::now_ms();
-            if baskets::remove(&db, id, code, now).await.is_err() {
+            if baskets::remove(&db, id, product).await.is_err() {
                 ctx.put_flash("error", msg!("app-not-changed"));
             }
         }
@@ -116,7 +116,7 @@ async fn shown(
         .into_iter()
         .map(|(product, quantity)| Shown {
             price: product.price(),
-            code: product.code,
+            id: product.id,
             name: product.name,
             quantity,
         })

@@ -21,9 +21,10 @@ It installs in seconds, because it doesn't depend on the framework: the framewor
 compiled the first time you build your application.
 
 ::: {.note title="Draft"}
-Until Haplak is published on crates.io, build the creator from the workspace
-(`cargo build -p haplak-cli`), and give `haplak new` the framework's checkout:
-`--path ../haplak`. Everything else in this chapter is the same.
+Haplak 0.1.0 is on crates.io, but this book is ahead of it until the next release. Until
+then, build the creator from the workspace (`cargo build -p haplak-cli`), and give `haplak
+new` the framework's checkout: `--path ../haplak`. Everything else in this chapter is the
+same.
 :::
 
 Now create the shop. The `minimal` starter is one page and the layout around it:

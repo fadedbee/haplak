@@ -18,11 +18,9 @@ pub struct MemStore {
     indexes: BTreeMap<(TableId, String), BTreeSet<(Key, Key)>>,
     versions: BTreeMap<Table, u64>,
     schema: Schema,
-    /// The blobs each row holds, how many rows hold each, and whether some row may
-    /// hold items no write declared.
+    /// The blobs each row holds, how many rows hold each.
     row_items: BTreeMap<(TableId, Key), Vec<String>>,
     item_refs: BTreeMap<String, u64>,
-    pub items_incomplete: bool,
 }
 
 impl MemStore {
@@ -82,6 +80,14 @@ impl Store for MemStore {
 
     fn index_owners(&self, model: TableId, index: &str, key: &Key) -> Vec<Key> {
         self.index_scan(model, index, &KeyRange::only(key)).into_iter().map(|(_, pk)| pk).collect()
+    }
+
+    fn row_count(&self, model: TableId) -> u64 {
+        Snapshot::row_count(self, model)
+    }
+
+    fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64 {
+        Snapshot::key_count(self, model, index, key)
     }
 
     fn rows_in(&self, model: TableId, range: &KeyRange) -> Vec<(Key, Row)> {
@@ -165,10 +171,6 @@ impl Store for MemStore {
         } else {
             self.item_refs.insert(c.to_string(), n);
         }
-    }
-
-    fn set_items_incomplete(&mut self) {
-        self.items_incomplete = true;
     }
 }
 

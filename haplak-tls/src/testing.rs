@@ -103,6 +103,7 @@ impl Pebble {
             ca_file: Some(self.ca_file.clone()),
             dns_wait_ms: 5_000,
             retry_ms: 1_000,
+            names_delay_ms: 500,
             ..TlsConfig::default()
         }
     }

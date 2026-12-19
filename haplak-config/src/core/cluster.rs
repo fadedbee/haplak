@@ -1,7 +1,7 @@
 //! Every node's config, as JSON, for a cluster laid out on machines: the same function for a
 //! cluster on one machine ([`dev_layout`]) and on many (the creator's `deploy init`).
 
-use crate::core::route::Form;
+use crate::core::route::{FIRST_CLAIMED, Form};
 use crate::{DeployConfig, DevConfig};
 use serde_json::{Value, json};
 
@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
     pub id: u16,
+    /// Its name besides `nodeN`, if it has one.
+    pub name: Option<String>,
     /// Its peer address (`host:port`), as the other nodes reach it.
     pub peer: String,
     /// Where it serves its pages (`host:port`).
@@ -17,6 +19,8 @@ pub struct Place {
     pub https: Option<String>,
     /// Where its DNS listens, if not on the default port at its own addresses.
     pub dns: Option<String>,
+    /// The public ports it claims, each with where it serves it (`host:port`).
+    pub ports: Vec<(u16, String)>,
     /// Its consensus log and blobs.
     pub data_dir: String,
     /// Its database file.
@@ -71,8 +75,9 @@ pub fn var(package: &str) -> String {
 
 /// A cluster on the hosts `deploy` names, one node each, for the app whose binary is `app`.
 /// In mux form each node's peer port is the block's first, on its host's address, and its
-/// HTTP, HTTPS and DNS are the next three, on loopback, behind haplak-mux; in direct form
-/// they are ports 80, 443 and 53 on every address.
+/// HTTP, HTTPS and DNS are the next three, on loopback, behind haplak-mux, then any ports it
+/// claims; in direct form they are ports 80, 443 and 53, and the claimed ports, on every
+/// address.
 pub fn deploy_layout(deploy: &DeployConfig, app: &str) -> Result<Layout, String> {
     deploy.check()?;
     let package = deploy.package(app)?;
@@ -83,13 +88,18 @@ pub fn deploy_layout(deploy: &DeployConfig, app: &str) -> Result<Layout, String>
         .iter()
         .enumerate()
         .map(|(i, host)| {
-            let ip: std::net::IpAddr = host.parse().expect("checked");
             let local = |n: u16| format!("127.0.0.1:{}", base + n);
             let (http, https, dns) = match deploy.form {
                 Form::Mux => (local(1), Some(local(2)), Some(local(3))),
                 Form::Direct => ("[::]:80".into(), Some("[::]:443".into()), None),
             };
-            Place { id: i as u16, peer: std::net::SocketAddr::new(ip, base).to_string(), http, https, dns, data_dir: format!("{var}/log"), db_path: format!("{var}/{package}.redb") }
+            let ports = (deploy.ports.iter().enumerate())
+                .map(|(j, &port)| match deploy.form {
+                    Form::Mux => (port, local(FIRST_CLAIMED + j as u16)),
+                    Form::Direct => (port, format!("[::]:{port}")),
+                })
+                .collect();
+            Place { id: i as u16, name: host.name.clone(), peer: std::net::SocketAddr::new(host.ip, base).to_string(), http, https, dns, ports, data_dir: format!("{var}/log"), db_path: format!("{var}/{package}.redb") }
         })
         .collect();
     let acme = match deploy.acme.as_str() {
@@ -114,10 +124,12 @@ pub fn dev_layout(dev: &DevConfig, dir: &str, cluster: &str) -> Layout {
     let places = (0..dev.nodes)
         .map(|i| Place {
             id: i,
+            name: None,
             peer: format!("{}:{}", dev.host, dev.base_port + i),
             http: format!("{}:{}", dev.host, dev.http_base + i),
             https: None,
             dns: None,
+            ports: Vec::new(),
             data_dir: format!("{dir}/n{i}"),
             db_path: format!("{dir}/n{i}.redb"),
         })
@@ -127,7 +139,11 @@ pub fn dev_layout(dev: &DevConfig, dir: &str, cluster: &str) -> Layout {
 
 /// Each node's config file: its name (`n0.json`) and contents.
 pub fn configs(layout: &Layout) -> Vec<(String, Value)> {
-    let peers: Vec<Value> = layout.places.iter().map(|p| json!({"id": p.id, "addr": p.peer})).collect();
+    let peer = |p: &Place| match &p.name {
+        Some(name) => json!({"id": p.id, "addr": p.peer, "name": name}),
+        None => json!({"id": p.id, "addr": p.peer}),
+    };
+    let peers: Vec<Value> = layout.places.iter().map(peer).collect();
     layout
         .places
         .iter()
@@ -150,6 +166,9 @@ pub fn configs(layout: &Layout) -> Vec<(String, Value)> {
             }
             if layout.proxy_protocol {
                 config["proxy_protocol"] = json!(true);
+            }
+            if !p.ports.is_empty() {
+                config["ports"] = p.ports.iter().map(|(port, at)| (port.to_string(), json!(at))).collect::<serde_json::Map<_, _>>().into();
             }
             // On the internet: peer traffic encrypted, the log written through to disk, the
             // cluster's own DNS, and HTTPS.
@@ -209,9 +228,13 @@ mod tests {
         assert!(n1["node"].get("dns").is_none() && n1.get("tls").is_none());
     }
 
+    fn hosts(hosts: &[&str]) -> Vec<crate::Host> {
+        hosts.iter().map(|h| h.parse().unwrap()).collect()
+    }
+
     fn deploy() -> DeployConfig {
         DeployConfig {
-            hosts: vec!["192.0.2.10".into(), "198.51.100.20".into(), "2001:db8::30".into()],
+            hosts: hosts(&["192.0.2.10", "198.51.100.20", "2001:db8::30"]),
             zone: "shop.example".into(),
             contact: vec!["mailto:ops@shop.example".into()],
             agree_tos: true,
@@ -254,6 +277,32 @@ mod tests {
     }
 
     #[test]
+    fn named_hosts_name_their_peers() {
+        let named = DeployConfig { hosts: hosts(&["192.0.2.10,ev", "198.51.100.20", "2001:db8::30,hk"]), ..deploy() };
+        let named = configs(&deploy_layout(&named, "shop").unwrap());
+        for (_, config) in &named {
+            let peers = &config["node"]["peers"];
+            assert_eq!((&peers[0]["name"], &peers[2]["name"]), (&json!("ev"), &json!("hk")), "every node knows every name");
+            assert!(peers[1].get("name").is_none(), "and node 1 has none: {peers}");
+        }
+        // Names change nothing else.
+        let plain = configs(&deploy_layout(&deploy(), "shop").unwrap());
+        for ((_, mut named), (_, plain)) in named.into_iter().zip(plain) {
+            for peer in named["node"]["peers"].as_array_mut().unwrap() {
+                peer.as_object_mut().unwrap().remove("name");
+            }
+            assert_eq!(named, plain);
+        }
+    }
+
+    #[test]
+    fn a_hosts_target_is_found_by_address() {
+        let d = DeployConfig { host_targets: vec![("2001:DB8:0::30".into(), "aarch64-unknown-linux-musl".into())], ..deploy() };
+        assert_eq!(d.check(), Ok(()));
+        assert_eq!(d.target_of("2001:db8::30".parse().unwrap()), "aarch64-unknown-linux-musl");
+    }
+
+    #[test]
     fn a_staging_cluster_is_another_package() {
         let layout = deploy_layout(&DeployConfig { staging: true, zone: "staging-shop.example".into(), ..deploy() }, "shop").unwrap();
         let (_, n0) = &configs(&layout)[0];
@@ -277,11 +326,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_claiming_ports_has_twenty() {
+        let mail = DeployConfig { port_base: Some(30000), ports: vec![25, 587, 993], ..deploy() };
+        let (_, n1) = &configs(&deploy_layout(&mail, "mailcluster").unwrap())[1];
+        assert_eq!(n1["ports"], json!({"25": "127.0.0.1:30004", "587": "127.0.0.1:30005", "993": "127.0.0.1:30006"}));
+        let route = crate::RouteConfig::of_config(n1).unwrap();
+        assert_eq!((route.ports.len(), route.block()), (3, 30000..30020));
+        let direct = DeployConfig { form: Form::Direct, ..mail.clone() };
+        let (_, n0) = &configs(&deploy_layout(&direct, "mailcluster").unwrap())[0];
+        assert_eq!(n0["ports"]["25"], "[::]:25");
+        assert_eq!(crate::RouteConfig::of_config(n0).unwrap().ports.len(), 3);
+        let (_, plain) = &configs(&deploy_layout(&deploy(), "shop").unwrap())[0];
+        assert!(plain.get("ports").is_none());
+        let err = |d: DeployConfig| deploy_layout(&d, "mailcluster").unwrap_err();
+        assert!(err(DeployConfig { ports: vec![25, 443], ..mail.clone() }).contains("--ports"));
+        assert!(err(DeployConfig { port_base: Some(65520), ..mail.clone() }).contains("block of 20"));
+    }
+
+    #[test]
     fn a_deployment_is_checked() {
         let err = |d: DeployConfig| deploy_layout(&d, "shop").unwrap_err();
-        assert!(err(DeployConfig { hosts: vec!["a.example.com".into()], ..deploy() }).contains("IP address"));
-        assert!(err(DeployConfig { hosts: vec!["192.0.2.1".into(), "192.0.2.2".into()], ..deploy() }).contains("2 nodes"));
-        assert!(err(DeployConfig { hosts: vec!["192.0.2.1".into(), "192.0.2.1".into(), "192.0.2.3".into()], ..deploy() }).contains("twice"));
+        assert!(err(DeployConfig { hosts: hosts(&["192.0.2.1", "192.0.2.2"]), ..deploy() }).contains("2 nodes"));
+        assert!(err(DeployConfig { hosts: hosts(&["192.0.2.1", "192.0.2.1,ny", "192.0.2.3"]), ..deploy() }).contains("twice"));
+        assert!(err(DeployConfig { hosts: hosts(&["2001:db8::1", "2001:DB8:0::1", "192.0.2.3"]), ..deploy() }).contains("twice"), "one address, written two ways");
+        assert!(err(DeployConfig { hosts: hosts(&["192.0.2.1,ny", "192.0.2.2", "192.0.2.3,NY"]), ..deploy() }).contains("two nodes are named ny"));
         assert!(err(DeployConfig { zone: "".into(), ..deploy() }).contains("--zone"));
         assert!(err(DeployConfig { agree_tos: false, ..deploy() }).contains("--agree-tos"));
         assert!(err(DeployConfig { contact: vec!["ops@shop.example".into()], ..deploy() }).contains("mailto:"));

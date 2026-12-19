@@ -1,24 +1,24 @@
 <h1>{t("app-stock-heading")}</h1>
 <p class="muted">{t("app-stock-help")}</p>
 <ul class="products">
-  <li :for={(p, sold) <- &@products} :key={p.code.clone()}
+  <li :for={(p, sold) <- &@products} :key={p.id}
       class={if p.stock <= @low { "low" } else { "" }}>
-    <.navigate to={&paths::edit_product(&p.code)}>{&p.name}</.navigate>
+    <.navigate to={&paths::edit_product(p.id)}>{&p.name}</.navigate>
     <span>{t("app-in-stock", count = p.stock)}</span>
     <span class="muted">{t("app-stock-sold", count = *sold)}</span>
-    <button phx-click="adjust" phx-value-code={&p.code} phx-value-by="-1">
+    <button phx-click="adjust" phx-value-product={p.id} phx-value-by="-1">
       {t("app-stock-less")}
     </button>
-    <button phx-click="adjust" phx-value-code={&p.code} phx-value-by="1">
+    <button phx-click="adjust" phx-value-product={p.id} phx-value-by="1">
       {t("app-stock-more")}
     </button>
     <button :if={!p.discontinued} phx-click="discontinue"
-            phx-value-code={&p.code}>
+            phx-value-product={p.id}>
       {t("app-stock-discontinue")}
     </button>
     <span :if={p.discontinued}>{t("app-stock-discontinued")}</span>
     <button :if={p.discontinued} phx-click="bring-back"
-            phx-value-code={&p.code}>
+            phx-value-product={p.id}>
       {t("app-stock-bring-back")}
     </button>
   </li>

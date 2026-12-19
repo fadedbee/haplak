@@ -31,9 +31,9 @@ pub struct Stamp {
     pub echo: u32,
     /// How long ago, in µs, the sender received `echo`.
     pub held: u32,
-    /// The sender's stamp clock in full, in ms since the Unix epoch, so the
-    /// receiver can estimate how far apart their clocks are (see
-    /// [`super::clock`]); `ts` wraps too often for that.  0: unknown.
+    /// The sender's clock (its system clock, which `ts` doesn't follow when
+    /// it is set), in ms since the Unix epoch, so the receiver can estimate
+    /// how far apart their clocks are (see [`super::clock`]).  0: unknown.
     pub clock: u64,
 }
 

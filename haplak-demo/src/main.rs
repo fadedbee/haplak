@@ -7,6 +7,7 @@
 //!   for a running node, an admin downloads `/admin/export` instead.
 //! - `haplak-demo --config n0.json import backup.jsonl`: restores a JSON export into
 //!   a new cluster, through this node (while the others serve).
+//! - `haplak-demo console --config n0.json`: looks at a stopped node's data.
 //! - `haplak-demo status --config n0.json`, `verify`, and `cluster-config`.
 
 fn main() -> haplak::Result<()> {

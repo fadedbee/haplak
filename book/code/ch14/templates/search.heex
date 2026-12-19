@@ -10,8 +10,8 @@
   {t("app-search-found", count = @found.len())}
 </p>
 <ul class="products">
-  <li :for={p <- &@found} :key={p.code.clone()}>
-    <.navigate to={&paths::product(&p.code)}>{&p.name}</.navigate>
+  <li :for={p <- &@found} :key={p.id}>
+    <.navigate to={&paths::product(p.id)}>{&p.name}</.navigate>
     <span class="price">{p.price()}</span>
   </li>
 </ul>

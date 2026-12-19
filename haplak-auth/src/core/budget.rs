@@ -5,13 +5,16 @@
 //!
 //! The generic cell rate algorithm, as haplak-view's rate limits use, kept as one time (when the
 //! budget spent so far is paid off). The time is stored in the database (`AuthSettings`),
-//! charged inside the registering transaction, so every node agrees on it; the clock it is
-//! charged by is the registering node's, as data, like `registered_at_ms`.
+//! charged inside the registering transaction, so every node agrees on it, and charged by
+//! the cluster's clock (`db.now()`), so one node whose own is wrong neither uses the budget up
+//! nor fills it.
 //!
 //! Pure: times are passed in.
 
-/// A day, in ms.
-pub const DAY_MS: u64 = 86_400_000;
+use haplak_db::ClusterTime;
+use std::time::Duration;
+
+const DAY: Duration = Duration::from_secs(86_400);
 
 /// A burst, then a steady rate a day: `Budget::new(25, 100)` allows 25 at once, then one
 /// every 14.4 minutes.
@@ -26,18 +29,18 @@ impl Budget {
         Budget { burst, per_day }
     }
 
-    /// The ms one unit uses up (rounded up).
-    fn span(&self) -> u64 {
-        DAY_MS.div_ceil(self.per_day.max(1))
+    /// The time one unit uses up (in whole ms, rounded up).
+    fn span(&self) -> Duration {
+        Duration::from_millis((DAY.as_millis() as u64).div_ceil(self.per_day.max(1)))
     }
 
-    /// Charges one unit at `now_ms`, against a budget paid off at `until_ms`: `Ok` with the
-    /// new `until_ms`, or `Err` with when it would fit.
-    pub fn charge(&self, until_ms: u64, now_ms: u64) -> Result<u64, u64> {
+    /// Charges one unit at `now`, against a budget paid off at `until`: `Ok` with the new
+    /// `until`, or `Err` with when it would fit.
+    pub fn charge(&self, until: ClusterTime, now: ClusterTime) -> Result<ClusterTime, ClusterTime> {
         let span = self.span();
-        let after = until_ms.max(now_ms) + span;
-        let room = span.saturating_mul(self.burst.max(1));
-        if after > now_ms.saturating_add(room) { Err(after - room) } else { Ok(after) }
+        let after = until.max(now) + span;
+        let room = span.saturating_mul(u32::try_from(self.burst.max(1)).unwrap_or(u32::MAX));
+        if after > now + room { Err(after - room) } else { Ok(after) }
     }
 }
 
@@ -48,16 +51,18 @@ mod tests {
     #[test]
     fn a_burst_then_a_steady_rate() {
         let b = Budget::new(2, 24); // a burst of 2, then one an hour
-        let hour = 3_600_000;
-        let u = b.charge(0, 0).unwrap();
-        let u = b.charge(u, 0).unwrap();
-        assert_eq!(b.charge(u, 0), Err(hour), "the third fits in an hour");
-        assert_eq!(b.charge(u, hour - 1), Err(hour));
+        let start = ClusterTime::from_unix_ms(1_764_000_000_000);
+        let hours = |n: u64| start + Duration::from_secs(3600 * n);
+        let hour = hours(1);
+        let u = b.charge(ClusterTime::from_unix_ms(0), start).unwrap();
+        let u = b.charge(u, start).unwrap();
+        assert_eq!(b.charge(u, start), Err(hour), "the third fits in an hour");
+        assert_eq!(b.charge(u, hour - Duration::from_millis(1)), Err(hour));
         let u = b.charge(u, hour).unwrap();
         assert!(b.charge(u, hour).is_err());
         // A long quiet spell refills the burst, and no more.
-        let u = b.charge(u, 100 * hour).unwrap();
-        let u = b.charge(u, 100 * hour).unwrap();
-        assert!(b.charge(u, 100 * hour).is_err());
+        let u = b.charge(u, hours(100)).unwrap();
+        let u = b.charge(u, hours(100)).unwrap();
+        assert!(b.charge(u, hours(100)).is_err());
     }
 }

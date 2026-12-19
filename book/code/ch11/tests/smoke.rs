@@ -64,19 +64,17 @@ async fn the_catalogue_is_seeded_once_and_listed_cheapest_first() {
     assert!(at("Linen tea towel") < at("Baking at Home"));
     assert!(!list.contains("Cast-iron kettle")); // on a later page
 
-    let teapot = http(addr, "GET", "/products/brown-betty-4", None, &[])
-        .await
-        .unwrap();
+    let teapot = http(addr, "GET", "/products/1", None, &[]).await.unwrap();
     assert!(
         teapot.body.contains("£24.00")
             && teapot.body.contains("6 in stock"),
         "{}",
         teapot.body
     );
-    let missing = http(addr, "GET", "/products/coffee-maker", None, &[])
-        .await
-        .unwrap();
-    assert_eq!(missing.status, 404);
+    for missing in ["/products/99", "/products/coffee-maker"] {
+        let missing = http(addr, "GET", missing, None, &[]).await.unwrap();
+        assert_eq!(missing.status, 404);
+    }
 
     // The node seeded the catalogue as it started; seeding again writes
     // nothing.

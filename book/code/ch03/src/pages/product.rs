@@ -1,4 +1,4 @@
-//! One product, found by its code.
+//! One product, found by its id.
 
 use super::unavailable;
 use crate::App;
@@ -19,10 +19,10 @@ impl LiveView<App> for ProductPage {
         ctx: &mut LiveContext<App>,
         params: &Params,
     ) -> Result<Self, Refusal> {
-        let code = params.value("code").to_string(); // <1>
+        let id: u64 = params.value("id").parse().unwrap_or(0); // <1>
         let db = ctx.state().db.clone();
         let read = db.read_async(Freshness::Local, move |tx| {
-            tx.get::<Product, _>(&code) // <2>
+            tx.get::<Product, _>(&id) // <2>
         });
         let Some(product) = read.await.map_err(unavailable)? else {
             let missing = msg!("app-no-such-product");

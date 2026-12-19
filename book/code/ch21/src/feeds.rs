@@ -10,10 +10,10 @@ use haplak::axum::http::{HeaderMap, StatusCode, header};
 use haplak::axum::response::{IntoResponse, Response};
 use haplak::axum::routing::get;
 use haplak::db::Freshness;
-use haplak::view::{Timestamp, escape};
+use haplak::view::escape;
 use std::sync::Arc;
 
-/// How many products the feed lists.
+/// How many products the feed lists, at most.
 const NEWEST: usize = 20;
 
 /// The routes.
@@ -52,9 +52,7 @@ async fn sitemap(
     };
     let sold = products.iter().filter(|p| !p.discontinued);
     let fixed = [paths::home(), paths::about(), paths::products()];
-    let pages = fixed
-        .into_iter()
-        .chain(sold.map(|p| paths::product(&p.code)));
+    let pages = fixed.into_iter().chain(sold.map(|p| paths::product(p.id)));
     let mut xml = String::from(concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
         "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
@@ -71,22 +69,21 @@ async fn sitemap(
 // ANCHOR_END: sitemap
 
 // ANCHOR: feed
-/// The newest products, as an Atom feed.
+/// The last products added that are still sold, newest first, as an Atom
+/// feed.
 async fn feed(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let base = base(&app, &headers);
     let read = app.db.read_async(Freshness::Local, |tx| {
-        tx.range_by(ProductIndex::added_ms, ..) // <1>
+        tx.last_n_by(ProductIndex::added_at, .., NEWEST) // <1>
     });
     let Ok(products) = read.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sold = products.iter().filter(|p| !p.discontinued);
-    let newest: Vec<&Product> = sold.rev().take(NEWEST).collect(); // <2>
-    let time = |ms: u64| {
-        let at = Timestamp::from_millisecond(ms as i64);
-        at.unwrap_or(Timestamp::UNIX_EPOCH).to_string() // <3>
-    };
-    let updated = time(newest.first().map_or(0, |p| p.added_ms));
+    let sold = products.iter().filter(|p| !p.discontinued); // <2>
+    let newest: Vec<&Product> = sold.collect();
+    let added = |p: &Product| p.added_at.map(|at| at.to_string()); // <3>
+    let updated = newest.first().and_then(|p| added(p));
+    let updated = updated.unwrap_or_else(|| app.db.now().to_string());
     let mut xml = format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
@@ -101,7 +98,7 @@ async fn feed(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         updated = updated,
     );
     for p in newest {
-        let url = escape(&format!("{base}{}", paths::product(&p.code)));
+        let url = escape(&format!("{base}{}", paths::product(p.id)));
         xml += &format!(
             concat!(
                 "  <entry>\n    <title>{}</title>\n    <id>{}</id>\n",
@@ -111,7 +108,7 @@ async fn feed(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             escape(&p.name),
             url,
             url,
-            time(p.added_ms),
+            added(p).unwrap_or_default(),
             escape(&p.description),
         );
     }

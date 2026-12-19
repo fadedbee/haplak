@@ -23,11 +23,6 @@
 
 use crate::core::outbox::{Content, Email, EmailIndex};
 use haplak_db::{Error, Tx};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
 
 /// 128 random bits, as 32 hex digits.
 fn random_id() -> Result<String, Error> {
@@ -39,7 +34,9 @@ fn random_id() -> Result<String, Error> {
 /// An email, ready to queue.
 #[derive(Clone, Debug)]
 pub struct Mail {
-    email: Email,
+    id: String,
+    content: Content,
+    about: Option<String>,
 }
 
 impl Mail {
@@ -54,33 +51,31 @@ impl Mail {
     }
 
     fn with(content: Content) -> Result<Mail, Error> {
-        Ok(Mail { email: Email::queued(random_id()?, content, None, now_ms()) })
+        Ok(Mail { id: random_id()?, content, about: None })
     }
 
-    /// The same email (its id, time, recipient and subject), with this text: for words known
+    /// The same email (its id, recipient and subject), with this text: for words known
     /// only inside the transaction that queues it. Pure.
     pub fn text(&self, text: &str) -> Mail {
-        let mut email = self.email.clone();
-        if let Some(content) = &mut email.content {
-            content.text = text.to_string();
-        }
-        Mail { email }
+        let mut mail = self.clone();
+        mail.content.text = text.to_string();
+        mail
     }
 
     /// Whom it is about, so [`forget`] clears it: a tag naming no one (haplak-auth's is the
     /// user's id, `user:42`, from `User::mail_tag`).
     pub fn about(mut self, who: &str) -> Mail {
-        self.email.about = Some(who.to_string());
+        self.about = Some(who.to_string());
         self
     }
 
     pub fn id(&self) -> &str {
-        &self.email.id
+        &self.id
     }
 
-    /// Adds it to the outbox, in `tx`.
+    /// Adds it to the outbox, in `tx`, to go once that commits.
     pub fn queue(&self, tx: &mut Tx) -> Result<(), Error> {
-        tx.put(self.email.clone())
+        tx.put(Email::queued(self.id.clone(), self.content.clone(), self.about.clone(), tx.began()))
     }
 }
 
@@ -91,9 +86,8 @@ impl Mail {
 /// (`db.catch_up(Freshness::Latest)`).
 pub fn forget(tx: &mut Tx, who: &str) -> Result<usize, Error> {
     let emails = tx.all_by(EmailIndex::about, who)?;
-    let now = now_ms();
     for mut e in emails.iter().cloned() {
-        e.forgotten(now);
+        e.forgotten();
         tx.put(e)?;
     }
     Ok(emails.len())
@@ -108,10 +102,9 @@ mod tests {
         let mail = Mail::new("ann@example.com", "Your order", "").unwrap().about("ann");
         let filled = mail.text("Order #42");
         assert_eq!(filled.id(), mail.id(), "the same email, so a retry queues it once");
-        assert_eq!(filled.email.queued_at_ms, mail.email.queued_at_ms);
-        let content = filled.email.content.as_ref().unwrap();
+        let content = &filled.content;
         assert_eq!((content.to.as_str(), content.subject.as_str(), content.text.as_str()), ("ann@example.com", "Your order", "Order #42"));
-        assert_eq!(filled.email.about.as_deref(), Some("ann"));
-        assert_eq!(mail.text("Order #42").email, filled.email, "pure");
+        assert_eq!(filled.about.as_deref(), Some("ann"));
+        assert_eq!(mail.text("Order #42").content, filled.content, "pure");
     }
 }

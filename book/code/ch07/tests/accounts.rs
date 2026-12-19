@@ -71,8 +71,8 @@ async fn a_basket_is_kept_when_its_visitor_logs_in() {
     let addr = cluster.addr(0);
     post(addr, "/register", None, ANN).await;
 
-    let code = [("code", "linen-tea-towel")];
-    let added = post(addr, "/basket/add", None, &code).await;
+    let towel = [("product", "8")];
+    let added = post(addr, "/basket/add", None, &towel).await;
     let anonymous = cookie(&added);
 
     let logged_in = post(addr, "/login", Some(&anonymous), &ANN[..2]).await;
@@ -117,8 +117,8 @@ async fn a_customer_stays_logged_in_when_their_basket_is_made() {
     let addr = cluster.addr(0);
     let session = cookie(&post(addr, "/register", None, ANN).await);
 
-    let code = [("code", "linen-tea-towel")];
-    let added = post(addr, "/basket/add", Some(&session), &code).await;
+    let towel = [("product", "8")];
+    let added = post(addr, "/basket/add", Some(&session), &towel).await;
     let session = cookie(&added); // a new basket: a new cookie
     let basket = http(addr, "GET", "/basket", Some(&session), &[]).await;
     let basket = basket.unwrap().body;

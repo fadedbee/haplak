@@ -123,12 +123,58 @@ pub fn cargo_version(cargo_toml: &str) -> Option<String> {
     None
 }
 
+/// What `cargo zigbuild --help` showed, when `haplak package` checks it can build. (Not
+/// `--version`, which cargo-zigbuild 0.25 refuses after `zigbuild`.)
+#[derive(Debug, PartialEq, Eq)]
+pub enum ZigbuildCheck {
+    Ok,
+    /// Cargo has no `zigbuild` command: cargo-zigbuild isn't installed, or isn't on the PATH.
+    Missing,
+    /// It ran, and failed: what it printed.
+    Failed(String),
+}
+
+impl ZigbuildCheck {
+    /// From whether the command succeeded, and what it printed (cargo says "no such command"
+    /// for a subcommand it can't find).
+    pub fn of(success: bool, output: &str) -> ZigbuildCheck {
+        match (success, output.contains("no such command")) {
+            (true, _) => ZigbuildCheck::Ok,
+            (false, true) => ZigbuildCheck::Missing,
+            (false, false) => ZigbuildCheck::Failed(output.trim().to_string()),
+        }
+    }
+}
+
+/// What to tell someone building for `target` when the check didn't pass.
+pub fn zigbuild_problem(target: &str, check: &ZigbuildCheck) -> Option<String> {
+    let install = format!(
+        "    cargo install --locked cargo-zigbuild\n    rustup target add {target}\n    pip3 install ziglang     # or Zig from https://ziglang.org/download/"
+    );
+    match check {
+        ZigbuildCheck::Ok => None,
+        ZigbuildCheck::Missing => Some(format!(
+            "building for {target} needs cargo-zigbuild and Zig, and cargo-zigbuild isn't installed. Install them (once) with:\n\n{install}\n\n\
+             then run this again. (haplak never installs anything itself; --binary packages a binary built otherwise.)"
+        )),
+        ZigbuildCheck::Failed(output) => {
+            let said = if output.is_empty() { "    (it printed nothing)".to_string() } else { output.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n") };
+            Some(format!(
+                "building for {target} needs cargo-zigbuild and Zig. cargo-zigbuild is installed, but `cargo zigbuild --help` failed:\n\n{said}\n\n\
+                 It finds Zig as `zig` on the PATH, or as the ziglang Python package, imported by the `python3` on the PATH \
+                 (so not from a virtualenv that isn't active). If either is missing, install it:\n\n{install}\n\n\
+                 then run this again."
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn deploy() -> DeployConfig {
-        DeployConfig { hosts: vec!["192.0.2.10".into()], zone: "shop.example".into(), agree_tos: true, ..DeployConfig::default() }
+        DeployConfig { hosts: vec!["192.0.2.10".parse().unwrap()], zone: "shop.example".into(), agree_tos: true, ..DeployConfig::default() }
     }
 
     #[test]
@@ -179,8 +225,54 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_shell() {
+        let scripts = [POSTINST, PRERM, POSTRM, MUX_POSTINST, MUX_PRERM, MUX_POSTRM];
+        for text in scripts {
+            let filled = text.replace("{{package}}", "shop").replace("{{form}}", "mux");
+            let out = std::process::Command::new("sh").args(["-n", "-c", &filled]).output().unwrap();
+            assert!(out.status.success(), "{}\n{filled}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    /// postinst's reader of the ports a route claims, run on a route as `shop route` writes it.
+    #[test]
+    fn postinst_finds_the_claimed_ports() {
+        let line = POSTINST.lines().find(|l| l.starts_with("claimed() {")).expect("postinst's claimed()");
+        let dir = std::env::temp_dir().join(format!("haplak-cli-claimed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |route: &serde_json::Value| {
+            std::fs::write(dir.join("route.json"), serde_json::to_string_pretty(route).unwrap()).unwrap();
+            let out = std::process::Command::new("sh").args(["-c", &format!("{line}\nclaimed {}", dir.join("route.json").display())]).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let route = serde_json::json!({"package": "mail", "form": "mux", "zone": "mail.example", "port_base": 30000, "http": "127.0.0.1:30001",
+            "peers": ["192.0.2.10"], "ports": {"25": "127.0.0.1:30004", "587": "127.0.0.1:30005"}});
+        assert_eq!(read(&route), "25\n587\n");
+        let mut plain = route.clone();
+        plain.as_object_mut().unwrap().remove("ports");
+        assert_eq!(read(&plain), "", "none claimed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_version() {
         assert_eq!(cargo_version("[package]\nname = \"shop\"\nversion = \"0.2.1\"\n[dependencies]\nversion = \"9\"\n").as_deref(), Some("0.2.1"));
         assert_eq!(cargo_version("[dependencies]\nversion = \"9\"\n"), None);
+    }
+
+    #[test]
+    fn a_failed_zigbuild_check_says_why() {
+        assert_eq!(ZigbuildCheck::of(true, "Usage: cargo-zigbuild zigbuild [OPTIONS]"), ZigbuildCheck::Ok);
+        assert_eq!(zigbuild_problem("x86_64-unknown-linux-musl", &ZigbuildCheck::Ok), None);
+        let missing = ZigbuildCheck::of(false, "error: no such command: `zigbuild`\n\nhelp: view all installed commands with `cargo --list`");
+        assert_eq!(missing, ZigbuildCheck::Missing);
+        let told = zigbuild_problem("x86_64-unknown-linux-musl", &missing).unwrap();
+        assert!(told.contains("cargo-zigbuild isn't installed") && told.contains("cargo install --locked cargo-zigbuild"), "{told}");
+        // Installed, but failing: its own words, and where Zig is looked for.
+        let failed = ZigbuildCheck::of(false, "Error: Failed to find zig\n");
+        let told = zigbuild_problem("x86_64-unknown-linux-musl", &failed).unwrap();
+        assert!(told.contains("cargo-zigbuild is installed, but") && told.contains("    Error: Failed to find zig"), "{told}");
+        assert!(told.contains("`zig` on the PATH") && told.contains("virtualenv"), "{told}");
+        assert!(zigbuild_problem("t", &ZigbuildCheck::of(false, "")).unwrap().contains("(it printed nothing)"));
     }
 }

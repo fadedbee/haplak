@@ -69,6 +69,17 @@ fn every_operation() {
         assert_eq!(tx.range::<Account>(..=1)?.len(), 1);
         assert_eq!(tx.range_by(AccountIndex::email, "b".to_string().."c".to_string())?.len(), 1);
         assert_eq!(tx.count::<Account>()?, 3);
+        assert_eq!((tx.count_by(AccountIndex::team, &7)?, tx.count_by(AccountIndex::team, &8)?, tx.count_by(AccountIndex::email, "cy@x")?), (2, 0, 1));
+        assert_eq!((tx.first::<Account>()?.map(|a| a.id), tx.last::<Account>()?.map(|a| a.id)), (Some(1), Some(3)));
+        assert_eq!((tx.first_by(AccountIndex::email, ..)?.map(|a| a.id), tx.last_by(AccountIndex::email, ..)?.map(|a| a.id)), (Some(1), Some(3)));
+        // Newest first, and the page after it.
+        let ids = |rows: Vec<Account>| rows.iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!((ids(tx.last_n(.., 2)?), ids(tx.last_n(..2, 2)?)), (vec![3, 2], vec![1]));
+        assert_eq!(ids(tx.last_n_by(AccountIndex::email, .."c".to_string(), 9)?), [2, 1]);
+        // One team's, newest first.
+        assert_eq!(ids(tx.last_n_by(AccountIndex::team.only(&7), .., 1)?), [2]);
+        assert_eq!(ids(tx.range_by(AccountIndex::team.only(&7), ..)?), [1, 2]);
+        assert!(tx.range_by(AccountIndex::team.only(&8), ..)?.is_empty());
         assert_eq!(tx.all::<Account>()?.len(), 3);
         assert_eq!(tx.get::<Note, _>(&("ann".to_string(), 1))?.map(|n| n.text), Some("hello".into()), "postcard round trip");
         // A read cannot write.
@@ -215,7 +226,10 @@ fn reopening_follows_the_schema_rules() {
         #[serde(default)]
         nickname: Option<String>,
     }
-    let db = open(&dir, port, Models::new().define::<AccountV2>().unwrap()).unwrap();
+    // (Only if the code says that it can read them.)
+    let refused = open(&dir, port, Models::new().define::<AccountV2>().unwrap()).err();
+    assert_eq!(refused, Some(Error::NoUpgrade { model: "Account".into(), from: 1, to: 2 }));
+    let db = open(&dir, port, Models::new().define::<AccountV2>().unwrap().reads_older::<AccountV2>()).unwrap();
     let recorded = db.snapshot().unwrap();
     assert_eq!(haplak_db::core::store::Snapshot::schema(&recorded).models[&1].version, 2);
     drop(recorded);

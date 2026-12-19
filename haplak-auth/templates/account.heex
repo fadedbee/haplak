@@ -49,6 +49,35 @@
   </form>
 </section>
 
+<section :if={@recovery_on} id="recovery">
+  <h2>{t("auth-recovery-heading")}</h2>
+  <p class="muted">{t("auth-recovery-help")}</p>
+  <p :if={@recovery.is_none()}>{t("auth-recovery-none")}</p>
+  <p :if={@recovery.is_some()}>{t("auth-recovery-is", address = @recovery.as_deref().unwrap_or(""))}
+    <span :if={@recovery_confirmed}>{t("auth-email-confirmed")}</span>
+    <span :if={!@recovery_confirmed}>{t("auth-email-unconfirmed")}</span>
+  </p>
+  <form method="post" action={paths::account_recovery()}>
+    <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <label>{t("auth-field-recovery")} <input type="email" name="email" required maxlength="254" autocomplete="email"></label>
+    <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
+    <button>{t("auth-email-button")}</button>
+  </form>
+  <form :if={@recovery.is_some()} method="post" action={paths::account_recovery_remove()}>
+    <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
+    <button>{t("auth-email-remove-button")}</button>
+  </form>
+</section>
+
+<section :if={!@links.is_empty()} id="links">
+  <h2>{t("auth-links-heading")}</h2>
+  <p class="muted">{t("auth-links-help")}</p>
+  <ul>
+    <li :for={l <- &@links} :key={l.key}>{l.text.as_str()}</li>
+  </ul>
+</section>
+
 <h2>{t("auth-sessions")}</h2>
 <p class="muted">{t("auth-logout-everywhere-help")}</p>
 <form method="post" action={paths::logout_everywhere()}>

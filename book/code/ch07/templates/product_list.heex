@@ -1,7 +1,7 @@
 <h1>{t("app-products-heading")}</h1>
 <ul class="products">
-  <li :for={p <- &@products} :key={p.code.clone()}>
-    <.navigate to={&paths::product(&p.code)}>{&p.name}</.navigate>
+  <li :for={p <- &@products} :key={p.id}>
+    <.navigate to={&paths::product(p.id)}>{&p.name}</.navigate>
     <span class="price">{p.price()}</span>
     <span class="muted">{t("app-in-stock", count = p.stock)}</span>
   </li>

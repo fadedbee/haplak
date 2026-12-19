@@ -4,6 +4,8 @@
 Description={{package}}, one node of its cluster
 After=network-online.target{{after}}
 Wants=network-online.target
+# `deploy.sh wipe` keeps a new node from starting until its cluster does.
+ConditionPathExists=!/etc/haplak/{{package}}/hold
 
 [Service]
 User={{package}}

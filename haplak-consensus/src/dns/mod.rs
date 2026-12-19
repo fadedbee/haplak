@@ -10,7 +10,9 @@
 //! * `nodeN`: node N's addresses, whether it is functioning or not;
 //! * `leader`: a CNAME to the leader's `nodeN` name (SERVFAIL while the
 //!   leader is not functioning);
-//! * the zone's NS and SOA records.
+//! * the zone's NS and SOA records;
+//! * the MX, TXT and SRV records the application gives it
+//!   ([`NodeHandle::set_records`](crate::NodeHandle::set_records)).
 //!
 //! The answer logic and the wire format are pure code in
 //! [`crate::core::dns`]; the sockets are in [`server`].
@@ -195,7 +197,7 @@ mod tests {
         assert_eq!(dns.addrs.iter().map(|a| a.ip.to_string()).collect::<Vec<_>>(), ["127.0.0.1", "127.0.0.1", "::1"]);
         assert_eq!(dns.listen, vec!["127.0.0.1:53".parse::<SocketAddr>().unwrap()]);
         assert_eq!(dns.zone, DEFAULT_ZONE);
-        assert_eq!(dns.alive_ms, Some(25_000), "2.5 default heartbeats");
+        assert_eq!(dns.alive_ms, Some(2_500), "2.5 default heartbeats");
     }
 
     #[test]

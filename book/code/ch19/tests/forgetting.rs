@@ -21,9 +21,9 @@ async fn a_forgotten_customer_is_gone_from_every_node() {
         haplak::testing::cluster("ch13-forget", 3, app, shop::router).await;
     let addr = cluster.addr(0);
     let ann = common::customer(&cluster, 0, "ann").await;
-    let code = [("code", "linen-tea-towel")];
+    let towel = [("product", "8")];
     let ann = common::cookie(
-        &common::post(addr, "/basket/add", Some(&ann), &code).await,
+        &common::post(addr, "/basket/add", Some(&ann), &towel).await,
     );
     let checkout = [
         ("email", "ann@example.com"),

@@ -36,6 +36,9 @@ use std::net::{IpAddr, SocketAddr};
 pub const HOLD_MAX: usize = 256;
 /// How long a message waits for a session before it is dropped.
 pub const HOLD_MS: u64 = 5_000;
+/// A system clock this far (µs) from where this node's clock has got to has
+/// been set ([`Link::set_wall`]); less is the time between two readings.
+pub const STEP_US: u64 = 100_000;
 
 /// A frame to send.  Handshakes always go by UDP.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +99,12 @@ pub struct Link {
     /// Peers already warned about (they send signed frames, or speak another version).
     warned: Vec<bool>,
     notes: Vec<String>,
+    /// For the round-trip timestamps, which must never jump: see
+    /// [`LinkParams::epoch_us`].
     epoch_us: u64,
+    /// How far, in µs, the system clock has been set since the node started:
+    /// this node's clock is `epoch_us` plus this plus `now_us`.
+    stepped_us: i64,
     /// Round trips to each peer.
     rtt: Vec<Rtt>,
     /// How far each peer's clock is from this node's.
@@ -124,6 +132,7 @@ impl Link {
             warned: vec![false; n],
             notes: Vec::new(),
             epoch_us: p.epoch_us,
+            stepped_us: 0,
             rtt: vec![Rtt::default(); n],
             clocks: Clocks::new(p.me, n),
             extras: Extras::default(),
@@ -175,9 +184,10 @@ impl Link {
         Some(Out { to, stream: Stream::Bulk, bytes })
     }
 
-    /// The round-trip timestamps for a frame to `to`.
+    /// The timestamps for a frame to `to`: the round trip's, and this node's clock.
     fn stamp(&mut self, now_us: u64, to: NodeId) -> Stamp {
-        self.rtt[to as usize].stamp(self.epoch_us + now_us)
+        let clock = self.wall_ms(now_us);
+        Stamp { clock, ..self.rtt[to as usize].stamp(self.epoch_us + now_us) }
     }
 
     /// An encrypted frame carrying `msg` to `to`, which has a ready session.
@@ -207,16 +217,15 @@ impl Link {
 
     /// Notes the timestamps of a frame accepted from `from`.
     fn stamped(&mut self, now_us: u64, from: NodeId, stream: Stream, stamp: Stamp) {
-        let clock = self.epoch_us + now_us;
         if stream == Stream::Datagram {
-            self.rtt[from as usize].on_stamp(clock, stamp);
+            self.rtt[from as usize].on_stamp(self.epoch_us + now_us, stamp);
         }
         // From every frame, so a pair exchanging only large frames still
         // knows each other's clocks; half the round trip measured over UDP is
         // how long a frame takes (a TCP frame may have queued, by far less
         // than the clock guard's minute).
         let delay_ms = self.rtt[from as usize].smoothed_us().map_or(0, |us| us as u64 / 2000);
-        self.clocks.heard(from, stamp.clock, clock / 1000, delay_ms);
+        self.clocks.heard(from, stamp.clock, self.wall_ms(now_us), delay_ms);
     }
 
     /// The floor promises every frame sent from now on carries: call it only
@@ -243,20 +252,47 @@ impl Link {
         std::mem::take(&mut self.heard)
     }
 
-    /// This node's clock when its loop clock (`now_us`) read 0, in ms.
-    pub fn epoch_ms(&self) -> u64 {
-        self.epoch_us / 1000
+    /// The system clock reads `wall_us` (since the Unix epoch) at `now_us`.
+    /// If it has been set since the last call, by a time service or by hand,
+    /// this node's clock follows it.  The round-trip timestamps don't: they
+    /// count time passing, whatever the clock says.
+    pub fn set_wall(&mut self, now_us: u64, wall_us: u64) {
+        let by = wall_us as i64 - self.wall_us(now_us) as i64;
+        if by.unsigned_abs() < STEP_US {
+            return;
+        }
+        self.stepped_us += by;
+        self.clocks.stepped(by / 1000);
+        let way = if by > 0 { "forward" } else { "back" };
+        self.notes.push(format!("the system clock was set {way} by {:.1} s", by.unsigned_abs() as f64 / 1e6));
     }
 
-    /// This node's clock (the stamp clock), in ms since the Unix epoch.
+    /// This node's clock when its loop clock (`now_us`) read 0, in ms.
+    pub fn epoch_ms(&self) -> u64 {
+        self.wall_ms(0)
+    }
+
+    /// This node's clock, in µs since the Unix epoch.
+    fn wall_us(&self, now_us: u64) -> u64 {
+        (self.epoch_us + now_us).saturating_add_signed(self.stepped_us)
+    }
+
+    /// This node's clock, in ms since the Unix epoch.
     pub fn wall_ms(&self, now_us: u64) -> u64 {
-        (self.epoch_us + now_us) / 1000
+        self.wall_us(now_us) / 1000
     }
 
     /// What to add to this node's clock for cluster time (see
     /// [`super::clock`]); `None` until it has heard a quorum's clocks.
     pub fn clock_offset_ms(&self, now_us: u64) -> Option<i64> {
         self.clocks.offset_ms(self.wall_ms(now_us))
+    }
+
+    /// The best guess at cluster time when this node's loop clock (`now_us`) read 0, in ms:
+    /// add the loop clock for the time now. It keeps the last correction known (see
+    /// [`super::clock::Clocks::last_offset_ms`]).
+    pub fn cluster_epoch_ms(&self, now_us: u64) -> u64 {
+        super::clock::cluster_ms(self.epoch_ms(), self.clocks.last_offset_ms(self.wall_ms(now_us)))
     }
 
     /// The smoothed round trip to each peer, by node id, in µs, once measured.
@@ -498,6 +534,47 @@ mod tests {
         deliver(&mut nodes, 0, hs);
         let encrypted = nodes[0].send(0, 1, &record).remove(0).bytes.len();
         assert_eq!((signed, encrypted), (451, 124));
+    }
+
+    /// The time service sets a node's clock back while it runs: its clock
+    /// and offset follow at once, its peers hear the new clock in its next
+    /// frame, and the round trip is measured as if nothing had happened.
+    #[test]
+    fn a_system_clock_set_while_running_is_followed() {
+        const T: u64 = 1_764_000_000_000_000;
+        const FAST: u64 = 67_000_000;
+        let (mut a, mut b) = (link(0, 1, Some(b"k"), false), link(1, 1, Some(b"k"), false));
+        (a.epoch_us, b.epoch_us) = (T + FAST, T);
+        let (from_a, from_b) = (addrs()[0], addrs()[1]);
+        // A frame each way, 20 ms apart, until each has measured the other.
+        let exchange = |a: &mut Link, b: &mut Link, at: u64| {
+            let f = a.send(at, 1, &status(0)).remove(0).bytes;
+            b.accept(at + 20_000, from_a.ip(), Some(from_a.port()), &f);
+            let f = b.send(at + 20_000, 0, &status(0)).remove(0).bytes;
+            a.accept(at + 40_000, from_b.ip(), Some(from_b.port()), &f);
+        };
+        exchange(&mut a, &mut b, 0);
+        exchange(&mut a, &mut b, 1_000_000);
+        // Two clocks of three: the mean of 0 and the other's.
+        assert_eq!(a.clock_offset_ms(1_040_000), Some(-33_500));
+        let rtt = a.rtt_us();
+        // A reading a moment late is not a clock that was set.
+        a.set_wall(1_040_000, T + FAST + 1_040_000 + STEP_US - 1);
+        assert_eq!((a.wall_ms(1_040_000), a.take_notes().len()), ((T + FAST + 1_040_000) / 1000, 0));
+
+        a.set_wall(1_050_000, T + 1_050_000);
+        assert_eq!(a.wall_ms(1_050_000), (T + 1_050_000) / 1000);
+        assert_eq!(a.epoch_ms(), T / 1000);
+        assert_eq!(a.clock_offset_ms(1_050_000), Some(0), "before hearing from anyone again");
+        assert_eq!(a.cluster_epoch_ms(1_050_000), T / 1000);
+        assert_eq!(a.take_notes(), ["the system clock was set back by 67.0 s"]);
+        assert_eq!(b.clock_offset_ms(1_050_000), Some(33_500), "b has yet to hear");
+        exchange(&mut a, &mut b, 2_000_000);
+        assert_eq!((a.clock_offset_ms(2_040_000), b.clock_offset_ms(2_040_000)), (Some(0), Some(0)));
+        assert_eq!(a.rtt_us(), rtt, "the round trip never saw the step");
+        // Told the same clock again, nothing changes.
+        a.set_wall(3_000_000, T + 3_000_000);
+        assert!(a.take_notes().is_empty());
     }
 
     #[test]

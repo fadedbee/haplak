@@ -6,14 +6,14 @@ haplak::routes! {
     home = "/",
     about = "/about",
     products = "/products",
-    product = "/products/{code}",
+    product = "/products/{id}",
     basket = "/basket",
     search = "/search",
     language = "/language",
-    picture = "/pictures/{code}/{version}",
+    picture = "/pictures/{id}/{version}",
     // ANCHOR: outside
     api_products = "/api/products",
-    api_product = "/api/products/{code}",
+    api_product = "/api/products/{id}",
     sitemap = "/sitemap.xml",
     feed = "/feed.xml",
     // ANCHOR_END: outside
@@ -28,9 +28,9 @@ haplak::routes! {
     // ANCHOR_END: basket
     // ANCHOR: admin
     stock = "/admin/stock",
-    edit_picture = "/admin/products/{code}/picture",
+    edit_picture = "/admin/products/{id}/picture",
     new_product = "/admin/products/new",
-    edit_product = "/admin/products/{code}/edit",
+    edit_product = "/admin/products/{id}/edit",
     // ANCHOR_END: admin
 }
 // ANCHOR_END: routes

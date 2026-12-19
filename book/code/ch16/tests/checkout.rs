@@ -21,8 +21,8 @@ async fn ready(cluster: &Cluster) -> String {
 async fn ready_on(cluster: &Cluster, node: usize, name: &str) -> String {
     let addr = cluster.addr(node);
     let who = common::customer(cluster, node, name).await;
-    let code = [("code", "linen-tea-towel")];
-    let added = common::post(addr, "/basket/add", Some(&who), &code).await;
+    let towel = [("product", "8")];
+    let added = common::post(addr, "/basket/add", Some(&who), &towel).await;
     common::cookie(&added)
 }
 
@@ -149,8 +149,8 @@ async fn a_declined_card_or_a_changed_basket_is_refused() {
     let mut page = LiveClient::connect(addr, "/checkout", Some(&session))
         .await
         .unwrap();
-    let code = [("code", "linen-tea-towel")];
-    common::post(addr, "/basket/add", Some(&session), &code).await;
+    let towel = [("product", "8")];
+    common::post(addr, "/basket/add", Some(&session), &towel).await;
     let sent = page.submit("place", &form(GOOD)).await.unwrap();
     assert_eq!(sent, Outcome::Stayed); // <1>
     let html = page.html();

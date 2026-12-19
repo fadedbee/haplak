@@ -7,6 +7,8 @@
 //! capture the payment once the order has committed, or void it if the
 //! order is refused.
 
+use haplak::db::Date;
+
 // ANCHOR: authorise
 /// A card the stand-in always declines, as a provider's test cards do.
 pub const DECLINED: &str = "4000000000000002";
@@ -21,17 +23,18 @@ pub struct Approved {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declined;
 
-/// Approves `pence` on a card, unless it has expired by `today` (a month
-/// and year) or is the declined test card. The card's number has already
-/// passed its check digit (`checkout::parse_card`).
+/// Approves `pence` on a card, unless it has expired by `today` or is the
+/// declined test card. The card's number has already passed its check
+/// digit (`checkout::parse_card`).
 pub fn authorise(
     number: &str,
     expiry: (u32, u32),
-    today: (u32, u32),
+    today: Date,
     pence: u64,
 ) -> Result<Approved, Declined> {
     let (month, year) = expiry;
-    let expired = (year, month) < (today.1, today.0);
+    let this_month = (today.year().into(), today.month().into());
+    let expired = (year, month) < this_month;
     if expired || number == DECLINED {
         return Err(Declined);
     }
@@ -49,8 +52,10 @@ mod tests {
     #[test]
     fn the_stand_in_declines_expired_and_test_cards() {
         let good = "4242424242424242";
-        assert!(authorise(good, (12, 2030), (6, 2026), 2400).is_ok());
-        assert!(authorise(good, (5, 2026), (6, 2026), 2400).is_err());
-        assert!(authorise(DECLINED, (12, 2030), (6, 2026), 2400).is_err());
+        let today = Date::new(2026, 6, 30).unwrap();
+        assert!(authorise(good, (12, 2030), today, 2400).is_ok());
+        assert!(authorise(good, (6, 2026), today, 2400).is_ok());
+        assert!(authorise(good, (5, 2026), today, 2400).is_err());
+        assert!(authorise(DECLINED, (12, 2030), today, 2400).is_err());
     }
 }

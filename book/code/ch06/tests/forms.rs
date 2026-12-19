@@ -36,7 +36,7 @@ async fn the_form_checks_each_field_and_saves() {
     assert!(!html.contains("Another product has this code."), "{html}");
 
     let saved = page.submit("save", NEW).await.unwrap(); // <1>
-    let cosy = "/products/teapot-cosy";
+    let cosy = "/products/9";
     assert_eq!(saved, Outcome::Navigated(cosy.into()));
     let html = page.html();
     assert!(html.contains("£12.50") && html.contains("8 in stock"));
@@ -67,33 +67,39 @@ async fn a_form_with_a_problem_is_not_saved() {
     assert_eq!(sent, Outcome::Stayed);
     assert!(page.html().contains("Another product has this code."));
 
-    let cosy = http(addr, "GET", "/products/teapot-cosy", None, &[]);
+    let cosy = http(addr, "GET", "/products/9", None, &[]);
     assert_eq!(cosy.await.unwrap().status, 404); // <2>
     cluster.stop().await;
 }
 // ANCHOR_END: refused
 
+// ANCHOR: corrected
 #[tokio::test(flavor = "multi_thread")]
-async fn a_product_is_changed_but_keeps_its_code() {
+async fn a_products_code_is_corrected_but_its_address_stays() {
     let cluster =
         haplak::testing::cluster("ch06-edit", 1, app, shop::router).await;
     let addr = cluster.addr(0);
-    let path = "/admin/products/linen-tea-towel/edit";
+    let path = "/admin/products/8/edit";
     let mut page = LiveClient::connect(addr, path, None).await.unwrap();
     assert!(page.html().contains("value=\"9.00\""), "{}", page.html());
 
-    let changed = [
-        ("code", "another-code"),
+    let mut changed = [
+        ("code", "glass-teapot"),
         ("name", "Linen tea towel"),
         ("price", "9.50"),
         ("stock", "20"),
         ("description", "Dries a teapot without a streak."),
     ];
+    let sent = page.submit("save", &changed).await.unwrap();
+    assert_eq!(sent, Outcome::Stayed);
+    assert!(page.html().contains("Another product has this code."));
+
+    changed[0] = ("code", "linen-towel");
     let saved = page.submit("save", &changed).await.unwrap();
-    let towel = "/products/linen-tea-towel";
-    assert_eq!(saved, Outcome::Navigated(towel.into()));
+    assert_eq!(saved, Outcome::Navigated("/products/8".into()));
     assert!(page.html().contains("£9.50"), "{}", page.html());
-    let other = http(addr, "GET", "/products/another-code", None, &[]);
-    assert_eq!(other.await.unwrap().status, 404);
+    let form = http(addr, "GET", path, None, &[]).await.unwrap().body;
+    assert!(form.contains("value=\"linen-towel\""), "{form}");
     cluster.stop().await;
 }
+// ANCHOR_END: corrected

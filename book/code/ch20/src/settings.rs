@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)] // <1>
 pub struct Settings {
-    /// The hour of the day (UTC) the low-stock report is sent from.
+    /// The hour of the day (UTC) the low-stock report is sent at.
     #[arg(long, default_value_t = 7, value_name = "HOUR")] // <2>
-    pub report_hour: u64,
+    pub report_hour: u8,
     /// A product with this many or fewer in stock is low: marked on the
     /// stock page, and in the daily report.
     #[arg(long, default_value_t = 3, value_name = "COUNT")]

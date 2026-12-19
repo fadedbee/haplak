@@ -113,7 +113,7 @@ Table: Table 1-1. Where each framework keeps what.
 |---|---|---|---|
 | Data | A database server | A database server | Every node, agreed by consensus |
 | Live pages | ActionCable or channels, plus JavaScript | LiveView | LiveView's protocol, served from Rust |
-| Background jobs | A queue (Redis) and workers | Processes, or a job library and the database | The database, and one node claiming each job |
+| Background jobs | A queue (Redis) and workers | Processes, or a job library and the database | The database: a row says when, and one node does it |
 | Sessions | Cookies, or a store such as Redis | Cookies | Signed cookies any node accepts |
 | What you deploy | Several services | An application and a database | One binary, on each node |
 

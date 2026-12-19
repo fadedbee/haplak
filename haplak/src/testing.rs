@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+pub use haplak_db::testing::{agreed_time, run_deadlines};
 pub use haplak_view::testing::{HttpReply, LiveClient, Outcome, TestFile, http};
 
 /// The secret a test cluster's nodes share.
@@ -107,6 +108,15 @@ pub async fn cluster<R>(name: &str, n: u16, app: impl Fn() -> App, router: R) ->
 where
     R: Fn(&Context) -> Result<axum::Router, String> + Clone + Send + 'static,
 {
+    cluster_with(name, n, app, router, |_| {}).await
+}
+
+/// As [`cluster`], each node's config first changed by `configure`: its `app` settings, say
+/// (`config.node.id` says which node it is).
+pub async fn cluster_with<R>(name: &str, n: u16, app: impl Fn() -> App, router: R, configure: impl Fn(&mut Config)) -> Cluster
+where
+    R: Fn(&Context) -> Result<axum::Router, String> + Clone + Send + 'static,
+{
     static CLUSTERS: AtomicU32 = AtomicU32::new(0);
     let mut last_error = String::new();
     for _ in 0..5 {
@@ -127,6 +137,7 @@ where
                 config.db.path = dir.join(format!("n{i}.redb"));
                 config.http = "127.0.0.1:0".parse().expect("an address");
                 config.secret_file = dir.join("secret");
+                configure(&mut config);
                 let app = app();
                 #[cfg(feature = "mail")]
                 let app = app.mail_transport(std::sync::Arc::new(mail.clone()));

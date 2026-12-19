@@ -6,7 +6,7 @@
 
 use super::timefmt::{self, Instant};
 use haplak_db::core::schema::ModelDef;
-use haplak_db::{FieldsDef, TableId, Reference, Shape, TimeRepr};
+use haplak_db::{FieldsDef, IndexInfo, TableId, Reference, Shape};
 use serde_json::Value as J;
 
 /// What a column holds.
@@ -22,6 +22,8 @@ pub enum Kind {
     Text,
     Bytes,
     Time,
+    /// A calendar date.
+    Date,
     Json,
     /// A blob's commitment, 64 hex digits.
     Commitment,
@@ -54,7 +56,8 @@ pub struct Column {
 pub struct Index {
     /// The haplak-db index's name.
     pub name: String,
-    pub column: String,
+    /// The columns it is over: one, or several for an index over several fields.
+    pub columns: Vec<String>,
     pub unique: bool,
     /// A checked reference (`#[reference(on_delete = ..)]`): a foreign key in SQL.
     pub references: Option<Reference>,
@@ -118,6 +121,7 @@ fn kind_of(shape: &Shape) -> (Kind, bool) {
         Shape::Char | Shape::String => (Kind::Text, false),
         Shape::Seq(inner) if **inner == Shape::U8 => (Kind::Bytes, false),
         Shape::Time(_) => (Kind::Time, false),
+        Shape::Date => (Kind::Date, false),
         // A reference is a column of its key's type (no `FOREIGN KEY`: nothing checks that it
         // resolves, so a snapshot could fail to load).
         Shape::Id { key, .. } => kind_of(key),
@@ -140,8 +144,10 @@ fn is_blob(shape: &Shape) -> bool {
 }
 
 /// The table for a model: its current version's description and recorded definition. A
-/// field marked `#[export(skip)]` is left out, but for a `backup`.
-pub fn table(model: TableId, fields: &FieldsDef, def: &ModelDef, backup: bool) -> Result<Table, String> {
+/// field marked `#[export(skip)]` is left out, but for a `backup`. Of `indexes`, those over
+/// several fields become indexes of their columns (if all are there, and none is JSON); one
+/// over what a function makes has no SQL to write it in, so it is left out.
+pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: &ModelDef, backup: bool) -> Result<Table, String> {
     let fingerprint = fields.fingerprint().ok_or_else(|| format!("{} has no field description (it isn't a #[haplak_db::model])", def.name))?;
     let primary = fields.primary().ok_or_else(|| format!("{} has no primary key field", def.name))?;
     let mut columns = Vec::new();
@@ -166,7 +172,13 @@ pub fn table(model: TableId, fields: &FieldsDef, def: &ModelDef, backup: bool) -
         }
         if let Some(index) = &f.index {
             let (unique, references) = def.indexes.get(index).map_or((false, None), |i| (i.unique, i.references));
-            indexes.push(Index { name: index.clone(), column: f.name.clone(), unique, references });
+            indexes.push(Index { name: index.clone(), columns: vec![f.name.clone()], unique, references });
+        }
+    }
+    for i in indexes_of.iter().filter(|i| i.by.is_none() && i.fields.len() > 1 && def.indexes.contains_key(&i.name)) {
+        let plain = |f: &String| columns.iter().any(|c: &Column| c.name == *f && !matches!(c.kind, Kind::Json | Kind::Bytes));
+        if i.fields.iter().all(plain) {
+            indexes.push(Index { name: i.name.clone(), columns: i.fields.clone(), unique: i.unique, references: None });
         }
     }
     Ok(Table {
@@ -194,6 +206,7 @@ pub enum Cell {
     Text(String),
     Bytes(Vec<u8>),
     Time(Instant),
+    Date(haplak_db::Date),
     /// JSON text, as serde_json writes it.
     Json(String),
 }
@@ -226,7 +239,8 @@ pub fn cell(shape: &Shape, v: &J) -> Result<Cell, String> {
             let a = v.as_array().ok_or_else(|| format!("not bytes: {v}"))?;
             Cell::Bytes(a.iter().map(|b| b.as_u64().filter(|b| *b < 256).map(|b| b as u8).ok_or_else(|| format!("not a byte: {b}"))).collect::<Result<_, _>>()?)
         }
-        Shape::Time(repr) => Cell::Time(timefmt::read(*repr, v)?),
+        Shape::Time(_) => Cell::Time(timefmt::read(v)?),
+        Shape::Date => Cell::Date(v.as_str().ok_or_else(|| format!("not a date: {v}"))?.parse().map_err(|e: haplak_db::NotADate| e.to_string())?),
         Shape::Id { key, .. } => cell(key, v)?,
         Shape::Option(inner) => match (v, kind_of(inner)) {
             (J::Null, _) => Cell::Null,
@@ -280,19 +294,10 @@ pub fn key_json(table: &Table, key: &haplak_db::Key) -> Result<J, String> {
     haplak_db::core::key::decode_key(key, &table.primary_shape)
 }
 
-/// Whether a time column's representation is a time crate's (for tests and messages).
-pub fn time_repr(shape: &Shape) -> Option<TimeRepr> {
-    match shape {
-        Shape::Time(r) => Some(*r),
-        Shape::Option(inner) | Shape::Id { key: inner, .. } => time_repr(inner),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use haplak_db::FieldDef;
+    use haplak_db::{FieldDef, TimeSource};
     use serde_json::json;
 
     /// Records the blobs a row would copy.
@@ -319,7 +324,8 @@ mod tests {
                 FieldDef::new("nick", Shape::Option(Box::new(Shape::String))),
                 FieldDef::new("tags", Shape::Seq(Box::new(Shape::String))),
                 FieldDef::new("photo", Shape::Seq(Box::new(Shape::U8))),
-                FieldDef::new("at", Shape::Time(TimeRepr::EpochMs)),
+                FieldDef::new("at", Shape::Time(TimeSource::Agreed)),
+                FieldDef::new("day", Shape::Option(Box::new(Shape::Date))),
                 FieldDef::new("picture", Shape::Option(Box::new(Shape::Blob))),
                 phone,
             ],
@@ -336,10 +342,10 @@ mod tests {
         assert_eq!(snake_case("AuthSettings"), "auth_settings");
         assert_eq!(snake_case("HTTPServer"), "http_server");
         assert_eq!(snake_case("User"), "user");
-        let t = table(3, &fields(), &def(), false).unwrap();
+        let t = table(3, &fields(), &[], &def(), false).unwrap();
         assert_eq!(t.name, "auth_settings");
         assert_eq!(t.primary, "id");
-        assert_eq!(t.indexes, vec![Index { name: "email".into(), column: "email".into(), unique: true, references: None }]);
+        assert_eq!(t.indexes, vec![Index { name: "email".into(), columns: vec!["email".into()], unique: true, references: None }]);
         let kinds: Vec<(&str, &Kind, bool)> = t.columns.iter().map(|c| (c.name.as_str(), &c.kind, c.nullable)).collect();
         assert_eq!(
             kinds,
@@ -350,11 +356,12 @@ mod tests {
                 ("tags", &Kind::Json, true),
                 ("photo", &Kind::Bytes, false),
                 ("at", &Kind::Time, false),
+                ("day", &Kind::Date, true),
                 ("picture", &Kind::Commitment, true),
             ],
             "the skipped field is left out"
         );
-        let v = json!({"id": 7, "email": "a@b", "nick": null, "tags": ["x"], "photo": [1, 2], "at": 1000, "picture": {"c": "c0ffee", "len": 3}, "phone": "0100"});
+        let v = json!({"id": 7, "email": "a@b", "nick": null, "tags": ["x"], "photo": [1, 2], "at": 1000, "day": "2026-12-24", "picture": {"c": "c0ffee", "len": 3}, "phone": "0100"});
         let mut copied = Copied::default();
         let cells = row(&t, &v, &mut copied).unwrap();
         assert_eq!(cells[0], Cell::UInt(7));
@@ -362,10 +369,11 @@ mod tests {
         assert_eq!(cells[3], Cell::Json(r#"["x"]"#.into()));
         assert_eq!(cells[4], Cell::Bytes(vec![1, 2]));
         assert_eq!(cells[5], Cell::Time(Instant { secs: 1, nanos: 0 }));
-        assert_eq!(cells[6], Cell::Text("c0ffee".into()));
+        assert_eq!(cells[6], Cell::Date(haplak_db::Date::new(2026, 12, 24).unwrap()));
+        assert_eq!(cells[7], Cell::Text("c0ffee".into()));
         assert_eq!(copied.0, ["c0ffee"]);
-        let v = json!({"id": 7, "email": "a@b", "nick": null, "tags": [], "photo": [], "at": 0, "picture": null, "phone": "0100"});
-        assert_eq!(row(&t, &v, &mut Copied::default()).unwrap()[6], Cell::Null);
+        let v = json!({"id": 7, "email": "a@b", "nick": null, "tags": [], "photo": [], "at": 0, "day": null, "picture": null, "phone": "0100"});
+        assert_eq!(row(&t, &v, &mut Copied::default()).unwrap()[6..], [Cell::Null, Cell::Null]);
     }
 
     #[test]
@@ -381,7 +389,7 @@ mod tests {
                 FieldDef::new("products", Shape::Seq(Box::new(id(Shape::U64)))),
             ],
         };
-        let t = table(3, &fields, &def(), false).unwrap();
+        let t = table(3, &fields, &[], &def(), false).unwrap();
         let kinds: Vec<(&Kind, bool)> = t.columns.iter().skip(1).map(|c| (&c.kind, c.nullable)).collect();
         assert_eq!(kinds, [(&Kind::Text, false), (&Kind::Int { bytes: 4, signed: false }, true), (&Kind::Json, true)]);
         let cells = row(&t, &json!({"id": 1, "customer": "ann", "referrer": null, "products": [7]}), &mut Copied::default()).unwrap();
@@ -392,15 +400,15 @@ mod tests {
 
     #[test]
     fn a_backup_keeps_skipped_fields() {
-        let t = table(3, &fields(), &def(), true).unwrap();
+        let t = table(3, &fields(), &[], &def(), true).unwrap();
         let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(&names[6..], ["picture", "phone"]);
+        assert_eq!(&names[7..], ["picture", "phone"]);
     }
 
     #[test]
     fn removed_rows_keys_decode() {
         use haplak_db::ToKey;
-        let t = table(3, &fields(), &def(), false).unwrap();
+        let t = table(3, &fields(), &[], &def(), false).unwrap();
         assert_eq!(key_cell(&t, &7u64.to_key()).unwrap(), Cell::UInt(7));
     }
 }

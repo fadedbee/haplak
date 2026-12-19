@@ -1,12 +1,12 @@
 <h1>{t("app-basket-heading")}</h1>
 <p :if={@lines.is_empty()}>{t("app-basket-empty")}</p>
 <ul :if={!@lines.is_empty()} class="products">
-  <li :for={line <- &@lines} :key={line.code.clone()}>
-    <.navigate to={&paths::product(&line.code)}>
+  <li :for={line <- &@lines} :key={line.id}>
+    <.navigate to={&paths::product(line.id)}>
       {t("app-basket-line", quantity = line.quantity,
          name = &line.name, price = line.price)}
     </.navigate>
-    <button phx-click="remove" phx-value-code={&line.code}>
+    <button phx-click="remove" phx-value-product={line.id}>
       {t("app-basket-remove")}
     </button>
   </li>

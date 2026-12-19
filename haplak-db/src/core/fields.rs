@@ -15,6 +15,7 @@
 //!
 //! Pure: no IO, clocks or threads.
 
+use super::time::{AgreedTime, ClusterTime, Date, ExternalTime};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -42,8 +43,10 @@ pub enum Shape {
     Seq(Box<Shape>),
     Map(Box<Shape>, Box<Shape>),
     Tuple(Vec<Shape>),
-    /// A point in time, written as `TimeRepr` says.
-    Time(TimeRepr),
+    /// An instant, in milliseconds since 1970, by the clock `TimeSource` says.
+    Time(TimeSource),
+    /// A calendar date, as `2026-12-24`.
+    Date,
     /// A `#[blob]` `Blob`: its commitment and length in the row.
     Blob,
     /// An `Id<M>`: a reference to a row of the model named `model` (its `NAME`), written
@@ -53,24 +56,17 @@ pub enum Shape {
     Json,
 }
 
-/// How a time is written.
+/// Whose clock an instant came from. Part of a model's recorded shape, so a field can't
+/// change from one to another without a new model version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TimeRepr {
-    /// `std::time::SystemTime`: `{"secs_since_epoch":..,"nanos_since_epoch":..}`.
-    SystemTime,
-    /// An RFC 3339 string with an offset (chrono's `DateTime`).
-    Rfc3339,
-    /// An ISO 8601 date and time without an offset, taken as UTC (chrono's `NaiveDateTime`).
-    NaiveIso,
-    /// The `time` crate's `OffsetDateTime`: its human-readable string, or its tuple form.
-    TimeOffset,
-    /// The `time` crate's `PrimitiveDateTime`, taken as UTC.
-    TimePrimitive,
-    /// An integer: milliseconds since the Unix epoch (`#[sql(timestamp_ms)]`).
-    EpochMs,
-    /// An integer: seconds since the Unix epoch (`#[sql(timestamp_s)]`).
-    EpochS,
+pub enum TimeSource {
+    /// The cluster's clocks ([`ClusterTime`]).
+    Cluster,
+    /// The time its write was agreed ([`AgreedTime`]).
+    Agreed,
+    /// Someone else's clock ([`ExternalTime`]).
+    External,
 }
 
 /// One field of a model.
@@ -100,15 +96,54 @@ pub struct FieldDef {
     /// `#[export(skip)]`: left out of exports (personal data, say), but for a backup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub export_skip: bool,
+    /// `#[secret]`: a password's hash, say, which the data console and its page never show.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+}
+
+/// One of a model's indexes, described for tools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    pub unique: bool,
+    /// The fields it is over, by the names serde gives them (none: the whole row).
+    pub fields: Vec<String>,
+    /// The function that makes its keys of them, if one does.
+    pub by: Option<String>,
+    /// The shape of its keys.
+    pub key: Shape,
+}
+
+impl IndexInfo {
+    /// What the index's recorded definition says it is over: `None` for a field's own. (Not
+    /// the function's name, as renaming it changes no key.)
+    pub fn over(&self) -> Option<String> {
+        match (&self.by, self.fields.as_slice()) {
+            (Some(_), []) => Some("by(row)".into()),
+            (Some(_), fields) => Some(format!("by({})", fields.join(", "))),
+            (None, [_]) => None,
+            (None, fields) => Some(fields.join(", ")),
+        }
+    }
 }
 
 impl FieldDef {
     pub fn new(name: &str, shape: Shape) -> FieldDef {
-        FieldDef { name: name.into(), shape, primary: false, serial: false, index: None, flatten: false, mariadb_type: None, postgres_type: None, export_skip: false }
+        FieldDef { name: name.into(), shape, primary: false, serial: false, index: None, flatten: false, mariadb_type: None, postgres_type: None, export_skip: false, secret: false }
     }
 }
 
 impl Shape {
+    fn holds_agreed_time(&self) -> bool {
+        match self {
+            Shape::Time(TimeSource::Agreed) => true,
+            Shape::Option(s) | Shape::Seq(s) => s.holds_agreed_time(),
+            Shape::Map(k, v) => k.holds_agreed_time() || v.holds_agreed_time(),
+            Shape::Tuple(parts) => parts.iter().any(Shape::holds_agreed_time),
+            _ => false,
+        }
+    }
+
     /// The models this shape refers to (by name), through `Id`s anywhere inside it.
     pub fn references(&self, out: &mut Vec<String>) {
         match self {
@@ -139,6 +174,11 @@ impl FieldsDef {
         self.fields.is_empty()
     }
 
+    /// The fields that hold an [`AgreedTime`] (somewhere inside them), by name.
+    pub fn agreed_times(&self) -> Vec<&str> {
+        self.fields.iter().filter(|f| f.shape.holds_agreed_time()).map(|f| f.name.as_str()).collect()
+    }
+
     pub fn primary(&self) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.primary)
     }
@@ -161,11 +201,12 @@ impl FieldsDef {
             return None;
         }
         let mut shape = self.clone();
-        // Neither indexes nor numbering change how a row is stored: a model may gain
-        // either without a new version.
+        // Neither indexes, numbering nor secrecy change how a row is stored: a model may gain
+        // any of them without a new version.
         for f in &mut shape.fields {
             f.index = None;
             f.serial = false;
+            f.secret = false;
         }
         let json = serde_json::to_vec(&shape).expect("a description always serialises");
         Some(Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect())
@@ -191,7 +232,9 @@ describe! {
     f32 => Shape::F32, f64 => Shape::F64,
     char => Shape::Char,
     String => Shape::String, str => Shape::String,
-    std::time::SystemTime => Shape::Time(TimeRepr::SystemTime),
+    ClusterTime => Shape::Time(TimeSource::Cluster), AgreedTime => Shape::Time(TimeSource::Agreed),
+    ExternalTime => Shape::Time(TimeSource::External),
+    Date => Shape::Date,
 }
 
 impl<T: Describe + ?Sized> Describe for &T {
@@ -259,36 +302,6 @@ macro_rules! describe_tuples {
 }
 describe_tuples!((A), (A, B), (A, B, C), (A, B, C, D), (A, B, C, D, E), (A, B, C, D, E, F));
 
-#[cfg(feature = "chrono")]
-mod chrono_impls {
-    use super::*;
-    impl<Tz: chrono::TimeZone> Describe for chrono::DateTime<Tz> {
-        fn shape() -> Shape {
-            Shape::Time(TimeRepr::Rfc3339)
-        }
-    }
-    impl Describe for chrono::NaiveDateTime {
-        fn shape() -> Shape {
-            Shape::Time(TimeRepr::NaiveIso)
-        }
-    }
-}
-
-#[cfg(feature = "time")]
-mod time_impls {
-    use super::*;
-    impl Describe for time::OffsetDateTime {
-        fn shape() -> Shape {
-            Shape::Time(TimeRepr::TimeOffset)
-        }
-    }
-    impl Describe for time::PrimitiveDateTime {
-        fn shape() -> Shape {
-            Shape::Time(TimeRepr::TimePrimitive)
-        }
-    }
-}
-
 /// The macro's fallback for types without [`Describe`] (autoref specialisation): it calls
 /// `(&&Probe::<T>::new()).shape()`, which picks [`probe::Described`] when `T: Describe` and
 /// [`probe::Undescribed`] (`Json`) otherwise.
@@ -341,6 +354,8 @@ mod tests {
         assert_eq!((&&Probe::<Vec<u8>>::new()).shape(), Shape::Seq(Box::new(Shape::U8)));
         assert_eq!((&&Probe::<(u32, String)>::new()).shape(), Shape::Tuple(vec![Shape::U32, Shape::String]));
         assert_eq!((&&Probe::<Mine>::new()).shape(), Shape::Json);
+        assert_eq!((&&Probe::<Option<AgreedTime>>::new()).shape(), Shape::Option(Box::new(Shape::Time(TimeSource::Agreed))));
+        assert_eq!((&&Probe::<Date>::new()).shape(), Shape::Date);
         assert_eq!((&&Probe::<Option<Mine>>::new()).shape(), Shape::Json, "an Option of an undescribed type is JSON too");
     }
 
@@ -359,5 +374,10 @@ mod tests {
         widened.fields[0].shape = Shape::I64;
         assert_ne!(widened.fingerprint().unwrap(), fp);
         assert_eq!(FieldsDef::default().fingerprint(), None);
+        // A time's source is part of its shape.
+        let time = |s| FieldsDef { fields: vec![FieldDef::new("at", Shape::Option(Box::new(Shape::Time(s))))] };
+        let (agreed, cluster) = (time(TimeSource::Agreed), time(TimeSource::Cluster));
+        assert_ne!(agreed.fingerprint(), cluster.fingerprint());
+        assert_eq!((agreed.agreed_times(), cluster.agreed_times()), (vec!["at"], vec![]));
     }
 }

@@ -2,7 +2,7 @@
 //! of host its `deploy.json` names, and writes a `.deb` of it into `target/haplak/` (the
 //! files from [`crate::core::package`]). It never installs anything itself.
 
-use crate::core::package;
+use crate::core::package::{self, ZigbuildCheck, zigbuild_problem};
 use haplak_config::{DeployConfig, debian_arch};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -75,17 +75,17 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 /// C code (ring's, zstd's) included, with Zig as its C compiler. (A plain `cargo build`
 /// for a musl target fails on that C code without a musl cross-compiler.)
 fn builder(target: &str) -> Result<&'static str, String> {
-    let ok = Command::new("cargo").args(["zigbuild", "--version"]).output().is_ok_and(|o| o.status.success());
-    if ok {
-        return Ok("zigbuild");
+    let check = match Command::new("cargo").args(["zigbuild", "--help"]).output() {
+        Ok(out) => {
+            let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            ZigbuildCheck::of(out.status.success(), &printed)
+        }
+        Err(e) => ZigbuildCheck::Failed(format!("cargo: {e}")),
+    };
+    match zigbuild_problem(target, &check) {
+        None => Ok("zigbuild"),
+        Some(problem) => Err(problem),
     }
-    Err(format!(
-        "building for {target} needs cargo-zigbuild and Zig, which aren't installed. Install them (once) with:\n\n    \
-         cargo install --locked cargo-zigbuild\n    \
-         rustup target add {target}\n    \
-         pip3 install ziglang     # or Zig from https://ziglang.org/download/\n\n\
-         then run this again. (haplak never installs anything itself; --binary packages a binary built otherwise.)"
-    ))
 }
 
 /// Builds in `dir` for `target`, release, with `args` (`--bin shop`, say); the binary.

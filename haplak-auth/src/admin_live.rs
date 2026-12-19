@@ -2,9 +2,11 @@
 //!
 //! - [`UsersLive`] (`/users`, admins only): opening and closing registration, and every
 //!   user, with buttons to disable, enable, promote or demote them, remove their second
-//!   factor, or give them a new password (shown here, once);
+//!   factor, or give them a new password (shown here, once), or with
+//!   `AuthConfig::password_links`, a link to choose one;
 //! - [`InviteLive`] (`/invite`, for whoever may add people): making an invitation link, and
-//!   registering someone;
+//!   registering someone (with `AuthConfig::password_links`, by name alone, and a link to
+//!   pass on to them);
 //! - [`JoinLive`] (`/join?token=`, for anyone with a link): registering through it.
 //!
 //! As elsewhere, the plain posts do the work (see [`crate::web`]); the pages show, and the
@@ -13,7 +15,8 @@
 use crate::admin::UserAction;
 use crate::auth::HasAuth;
 use crate::core::paths;
-use crate::live::{check_new_user, form_with_problem, problem_message};
+use crate::live::{check_new_user, check_registration, form_with_problem, problem_message};
+use crate::{Refused, Registration};
 use haplak_view::{Form, LiveContext, LiveView, Params, Refusal, Rendered, Template, msg};
 
 /// What a successful post sends back (`?done=registered`), as text to show.
@@ -50,8 +53,11 @@ pub struct UsersLive {
     open_signup: bool,
     notice: Option<String>,
     problem: Option<String>,
-    /// A new password just given to a user, to read out once.
+    /// A new password just given to a user, to read out once, or a link made for them.
     shown: Option<String>,
+    link: Option<String>,
+    /// Links are made, not passwords.
+    links: bool,
     rows: Vec<Row>,
 }
 
@@ -93,12 +99,14 @@ impl<S: HasAuth> LiveView<S> for UsersLive {
             notice: notice(ctx, params),
             problem: problem_message(params.value("problem")).map(|m| ctx.t(&m)),
             shown: None,
+            link: None,
+            links: auth.config.password_links,
             rows: rows(ctx, me.id)?,
         })
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
-        if event != "new-password" {
+        if event != "new-password" && event != "password-link" {
             return;
         }
         let auth = ctx.state().auth();
@@ -106,10 +114,21 @@ impl<S: HasAuth> LiveView<S> for UsersLive {
         if auth.needs_two_factor(&me) {
             return;
         }
-        match auth.update_user(&me, id, UserAction::NewPassword, None).await {
-            Ok(c) => {
+        let done = if event == "password-link" {
+            auth.password_link(&me, id, &auth.base_url(ctx.host()), auth.mail_enabled().then(|| ctx.lang())).await.map(|c| {
+                let (user, link) = c.value;
+                (ctx.t(&msg!("auth-password-link-shown", name = user.name())), Some(link))
+            })
+        } else {
+            auth.update_user(&me, id, UserAction::NewPassword, None).await.map(|c| {
                 let password = c.value.password.unwrap_or_default();
-                self.shown = Some(ctx.t(&msg!("auth-new-password-shown", name = c.value.user.name(), password = password.as_str())));
+                (ctx.t(&msg!("auth-new-password-shown", name = c.value.user.name(), password = password.as_str())), None)
+            })
+        };
+        match done {
+            Ok((shown, link)) => {
+                self.shown = Some(shown);
+                self.link = link;
                 self.problem = None;
             }
             Err(r) => self.problem = Some(ctx.t(&problem_message(match r {
@@ -135,6 +154,11 @@ pub struct InviteLive {
     ask_email: bool,
     /// A link just made (`?make=1`).
     link: Option<String>,
+    /// People are added by name, with a link to choose a password; the one just added, and
+    /// theirs.
+    by_link: bool,
+    added: Option<String>,
+    added_link: Option<String>,
     notice: Option<String>,
     form: Form,
     trigger: bool,
@@ -161,6 +185,9 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
             may_register,
             ask_name,
             ask_email,
+            by_link: auth.config.password_links,
+            added: None,
+            added_link: None,
             link,
             notice: notice(ctx, params),
             form: form_with_problem(params),
@@ -169,6 +196,10 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
+        if self.by_link {
+            self.add(ctx, event == "register", params).await;
+            return;
+        }
         let submit = event == "register";
         self.form.update(params, submit);
         if check_new_user(&mut self.form, ctx).await && submit {
@@ -178,6 +209,34 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
         Template::render(self, ctx.lang())
+    }
+}
+
+impl InviteLive {
+    /// Adds someone by name, and shows the link to pass on to them: only here, so it isn't in
+    /// any address.
+    async fn add<S: HasAuth>(&mut self, ctx: &LiveContext<S>, submit: bool, params: &Params) {
+        self.form.update(params, submit);
+        let auth = ctx.state().auth();
+        if !check_registration(&mut self.form, auth.config.login_with, false) || !submit {
+            return;
+        }
+        let Some(me) = auth.user(ctx.session()).await.filter(|u| !auth.needs_two_factor(u)) else { return };
+        let value = |name| self.form.value(name).to_string();
+        let r = Registration { username: value("username"), email: value("email"), display_name: value("display_name"), ..Registration::default() };
+        match auth.add_user(&me, &r, &auth.base_url(ctx.host())).await {
+            Ok(c) => {
+                let (user, link) = c.value;
+                self.added = Some(user.name().to_string());
+                self.added_link = Some(link);
+                self.form = Form::new();
+            }
+            Err(Refused::Invalid(m)) => self.form.set_problem(m),
+            Err(Refused::Taken) => self.form.set_error("username", msg!("auth-username-taken")),
+            Err(Refused::InUse) => self.form.set_error("email", msg!("auth-email-in-use")),
+            Err(Refused::NotAllowed) => self.form.set_problem(msg!("auth-not-allowed")),
+            Err(_) => self.form.set_problem(msg!("auth-unavailable")),
+        }
     }
 }
 

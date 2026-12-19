@@ -5,7 +5,10 @@ use crate::App;
 use crate::core::paths;
 use crate::models::{Order, OrderIndex};
 use haplak::prelude::*;
-use haplak::view::{Money, Timestamp};
+use haplak::view::Money;
+
+/// The most orders the page lists.
+const MOST: usize = 100;
 
 #[derive(haplak::Template)]
 #[template("orders.heex")]
@@ -24,10 +27,10 @@ impl LiveView<App> for Orders {
         let me = ctx.state().auth.signed_in(ctx.session());
         let me = me.unwrap_or(Id::<User>::new(0)); // no one: ids start at 1
         let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
-            tx.all_by(OrderIndex::customer, &me) // <1>
+            let mine = OrderIndex::customer.only(&me); // <1>
+            tx.last_n_by(mine, .., MOST) // <2>
         });
-        let mut orders = read.await.map_err(unavailable)?;
-        orders.sort_by_key(|order| std::cmp::Reverse(order.placed_ms));
+        let orders = read.await.map_err(unavailable)?;
         Ok(Orders { orders })
     }
     // ANCHOR_END: orders
@@ -70,12 +73,6 @@ impl LiveView<App> for OrderPage {
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
         Template::render(self, ctx.lang())
     }
-}
-
-/// When an order was placed, for the templates.
-fn placed(order: &Order) -> Timestamp {
-    let ms = order.placed_ms as i64;
-    Timestamp::from_millisecond(ms).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// An amount in pence, for the templates.

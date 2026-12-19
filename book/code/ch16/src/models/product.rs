@@ -2,21 +2,27 @@
 
 use super::old::ProductV1;
 use crate::core::paths;
-use haplak::db::Blob;
+use haplak::db::{AgreedTime, Blob};
 use haplak::view::Money;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: product
 /// A product the shop sells.
-#[haplak::model(table_id = 1, version = 2)] // <1>
+#[haplak::model(
+    table_id = 1,
+    version = 2, // <1>
+    index(name = "on_sale", by = Product::on_sale, key = u64, optional)
+)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Product {
-    /// Its code, on its label and in its address: `brown-betty-4`.
-    #[primary_key]
+    /// Its id, 1, 2, 3: given by the database as it's added.
+    #[primary_key(serial)]
+    pub id: u64,
+    /// Its code, on its label: `brown-betty-4`. No two share one.
+    #[index(unique)]
     pub code: String,
     pub name: String,
     /// Its price, in pence.
-    #[index]
     pub price_pence: u64,
     /// How many the shop has.
     #[index] // <2>
@@ -25,12 +31,10 @@ pub struct Product {
     /// Its picture: a file beside the log, on every node.
     #[blob]
     pub picture: Option<Blob>,
-    /// When it was added to the catalogue, in ms since 1970 (0: before
-    /// version 2 recorded it).
-    #[serde(default)] // <3>
-    #[sql(timestamp_ms)]
-    #[index]
-    pub added_ms: u64,
+    /// When it was added to the catalogue (none: before version 2
+    /// recorded it).
+    #[index(optional)]
+    pub added_at: Option<AgreedTime>, // <3>
     /// No longer sold: set only when none is left, on the shelf or in a
     /// basket. A product is never deleted, since orders name it.
     #[serde(default)]
@@ -44,13 +48,14 @@ pub struct Product {
 impl From<ProductV1> for Product {
     fn from(old: ProductV1) -> Product {
         Product {
+            id: old.id,
             code: old.code,
             name: old.name,
             price_pence: old.price_pence,
             stock: old.stock,
             description: old.description,
             picture: old.picture,
-            added_ms: 0,
+            added_at: None,
             discontinued: old.discontinued,
         }
     }
@@ -64,6 +69,14 @@ impl Product {
         Money::gbp(self.price_pence as i64)
     }
 
+    // ANCHOR: on_sale_key
+    /// What the `on_sale` index is in order of: the price of a product
+    /// still sold, and nothing for one that isn't.
+    fn on_sale(&self) -> Option<u64> {
+        (!self.discontinued).then_some(self.price_pence)
+    }
+    // ANCHOR_END: on_sale_key
+
     // ANCHOR: picture
     /// Where its picture is served, if it has one. The address names this
     /// picture's contents, so it can be cached for good, and a new picture
@@ -71,7 +84,7 @@ impl Product {
     pub fn picture_path(&self) -> Option<String> {
         let file = self.picture.as_ref()?;
         let version = &file.commitment().hex()[..16];
-        Some(paths::picture(&self.code, version))
+        Some(paths::picture(self.id, version))
     }
     // ANCHOR_END: picture
 }

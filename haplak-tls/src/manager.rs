@@ -11,7 +11,7 @@ use crate::core::renew::{backoff_ms, parse_ari, plan, Plan, Window};
 use crate::store::{new_key, Held, Store};
 use crate::tls::CertResolver;
 use haplak_consensus::{TxtHandle, TxtRecord};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest sleep between looks at the certificate (and at ARI, which
@@ -22,33 +22,77 @@ const MAX_BACKOFF_MS: u64 = 24 * 3600 * 1000;
 /// Extra lifetime of the challenge records beyond the order's own limits.
 const TXT_SLACK_MS: u64 = 120_000;
 
-/// Signals the thread to stop, waking it from any sleep.
+/// What the rest of the program tells the thread, waking it from any sleep: to stop, or
+/// that the certificate's names have changed.
 #[derive(Default)]
-pub struct Stop {
-    stopped: Mutex<bool>,
+pub struct Signal {
+    state: Mutex<Told>,
     cv: Condvar,
 }
 
-impl Stop {
+#[derive(Default)]
+struct Told {
+    stopped: bool,
+    /// The extra names to take up, and when.
+    names: Option<(Vec<String>, Instant)>,
+}
+
+/// Why [`Signal::wait`] returned.
+enum Woke {
+    Time,
+    Stopped,
+    Names(Vec<String>),
+}
+
+impl Signal {
     pub fn stop(&self) {
-        *self.stopped.lock().expect("stop lock") = true;
+        self.state.lock().expect("signal lock").stopped = true;
         self.cv.notify_all();
     }
 
     pub fn is_stopped(&self) -> bool {
-        *self.stopped.lock().expect("stop lock")
+        self.state.lock().expect("signal lock").stopped
+    }
+
+    /// Has the thread take up `names` after `delay`, or with names already waiting, at their
+    /// time (so a stream of changes can't put it off for ever). `None` cancels those waiting.
+    pub fn change_names(&self, names: Option<Vec<String>>, delay: Duration) {
+        let mut told = self.state.lock().expect("signal lock");
+        let due = told.names.as_ref().map_or_else(|| Instant::now() + delay, |(_, due)| *due);
+        told.names = names.map(|n| (n, due));
+        self.cv.notify_all();
+    }
+
+    /// Sleeps for `d`, or until told to stop or names are due.
+    fn wait(&self, d: Duration) -> Woke {
+        let deadline = Instant::now() + d;
+        let mut told = self.state.lock().expect("signal lock");
+        loop {
+            let now = Instant::now();
+            if told.stopped {
+                return Woke::Stopped;
+            }
+            if let Some((names, _)) = told.names.take_if(|(_, due)| *due <= now) {
+                return Woke::Names(names);
+            }
+            if now >= deadline {
+                return Woke::Time;
+            }
+            let until = told.names.as_ref().map_or(deadline, |(_, due)| deadline.min(*due));
+            told = self.cv.wait_timeout(told, until - now).expect("signal lock").0;
+        }
     }
 
     /// Sleeps for `d`; `true` if told to stop meanwhile.
     fn sleep(&self, d: Duration) -> bool {
         let deadline = Instant::now() + d;
-        let mut stopped = self.stopped.lock().expect("stop lock");
-        while !*stopped {
+        let mut told = self.state.lock().expect("signal lock");
+        while !told.stopped {
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            stopped = self.cv.wait_timeout(stopped, deadline - now).expect("stop lock").0;
+            told = self.cv.wait_timeout(told, deadline - now).expect("signal lock").0;
         }
         true
     }
@@ -66,7 +110,12 @@ fn random_fraction() -> f64 {
 
 pub struct Manager {
     pub cfg: TlsConfig,
+    /// The names every certificate carries, from the config.
+    pub base: Vec<String>,
+    /// Those and the app's.
     pub names: Vec<String>,
+    /// `names`, for others to read.
+    pub shown: Arc<RwLock<Vec<String>>>,
     pub zone: String,
     pub tag: String,
     pub quiet: bool,
@@ -76,7 +125,7 @@ pub struct Manager {
     /// Peers heard from within this long count as serving DNS.
     pub alive: Duration,
     pub resolver: Arc<CertResolver>,
-    pub stop: Arc<Stop>,
+    pub stop: Arc<Signal>,
 }
 
 impl Manager {
@@ -131,7 +180,7 @@ impl Manager {
                             if !self.stop.is_stopped() {
                                 self.warn(&format!("certificate order failed: {e}; trying again in {} s", wait / 1000));
                             }
-                            if self.stop.sleep(Duration::from_millis(wait)) {
+                            if self.rest(Duration::from_millis(wait)) {
                                 return;
                             }
                             continue;
@@ -139,8 +188,24 @@ impl Manager {
                     }
                 }
             };
-            if self.stop.sleep(Duration::from_secs(wait_s)) {
+            if self.rest(Duration::from_secs(wait_s)) {
                 return;
+            }
+        }
+    }
+
+    /// Sleeps for `d`, or until the names change (taking them up); `true` if told to stop.
+    fn rest(&mut self, d: Duration) -> bool {
+        match self.stop.wait(d) {
+            Woke::Time => false,
+            Woke::Stopped => true,
+            Woke::Names(extra) => {
+                if let Err(e) = self.store.save_extra_names(&extra) {
+                    self.warn(&format!("keeping the names added: {e}"));
+                }
+                self.names = names::with_extra(&self.base, &extra);
+                *self.shown.write().expect("names lock") = self.names.clone();
+                false
             }
         }
     }

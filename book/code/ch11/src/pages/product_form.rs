@@ -6,7 +6,7 @@ use crate::App;
 use crate::core::paths;
 use crate::core::product_form::ProductFields;
 use crate::core::stock;
-use crate::models::Product;
+use crate::models::{Product, ProductIndex};
 use haplak::db::Error;
 use haplak::prelude::*;
 use haplak::view::Form;
@@ -15,8 +15,8 @@ use haplak::view::Form;
 #[derive(haplak::Template)]
 #[template("product_form.heex")]
 pub struct ProductForm {
-    /// The code of the product being changed, or `None` for a new one.
-    editing: Option<String>,
+    /// The id of the product being changed, or `None` for a new one.
+    editing: Option<u64>,
     form: Form,
 }
 // ANCHOR_END: state
@@ -28,10 +28,10 @@ impl LiveView<App> for ProductForm {
         ctx: &mut LiveContext<App>,
         params: &Params,
     ) -> Result<Self, Refusal> {
-        let editing = params.get("code").map(str::to_string);
-        let form = match &editing {
+        let editing = params.get("id").map(|id| id.parse().unwrap_or(0));
+        let form = match editing {
             None => Form::new(),
-            Some(code) => ProductFields::form(&current(ctx, code).await?),
+            Some(id) => ProductFields::form(&current(ctx, id).await?),
         };
         let title = match editing {
             None => msg!("app-form-new-title"),
@@ -55,7 +55,7 @@ impl LiveView<App> for ProductForm {
         let fields = ProductFields::from_form(form, ctx.lang()); // <2>
         let code = self.form.trimmed("code").to_string();
         let code_ok = self.form.error("code").is_none();
-        if self.editing.is_none() && code_ok && taken(ctx, code).await {
+        if code_ok && taken(ctx, code, self.editing).await {
             let taken = msg!("app-form-code-taken");
             self.form.set_error("code", taken); // <3>
             return;
@@ -79,34 +79,33 @@ impl ProductForm {
         ctx: &mut LiveContext<App>,
         fields: ProductFields,
     ) {
-        let mut product = fields.product();
-        if let Some(code) = &self.editing {
-            product.code = code.clone(); // <1>
-        }
-        let code = product.code.clone();
-        let new = self.editing.is_none();
+        let product = fields.product();
+        let editing = self.editing;
         let written = ctx
             .state()
             .db
             .write_async(move |tx| {
-                if new {
-                    tx.insert(product.clone())?; // <2>
-                    return crate::search::index(tx, &product);
+                let product = product.clone();
+                if let Some(id) = editing {
+                    let mut product = Product { id, ..product }; // <1>
+                    // The form doesn't say whether it's discontinued.
+                    if let Some(current) = tx.get::<Product, _>(&id)? {
+                        stock::keep_discontinued(&mut product, &current)
+                            .map_err(Error::Refused)?;
+                    }
+                    let old = tx.update(product.clone())?;
+                    crate::search::reindex(tx, &old, &product)?;
+                    return Ok(id);
                 }
-                // The form doesn't say whether it's discontinued: keep it.
-                let mut product = product.clone();
-                let found = tx.get::<Product, _>(&product.code)?;
-                if let Some(current) = found {
-                    stock::keep_discontinued(&mut product, &current)
-                        .map_err(Error::Refused)?;
-                }
-                let old = tx.update(product.clone())?;
-                crate::search::reindex(tx, &old, &product)
+                let new = |id| Product { id, ..product };
+                let product = tx.insert_serial(new)?; // <2>
+                crate::search::index(tx, &product)?;
+                Ok(product.id)
             })
             .await;
         match written {
-            Ok(_) => ctx.push_navigate(paths::product(&code)), // <3>
-            Err(Error::AlreadyExists { .. }) => {
+            Ok(id) => ctx.push_navigate(paths::product(id.value)), // <3>
+            Err(Error::UniqueViolation { .. }) => {
                 let taken = msg!("app-form-code-taken");
                 self.form.set_error("code", taken); // <4>
             }
@@ -120,12 +119,12 @@ impl ProductForm {
 /// The product being changed, as this node has it.
 async fn current(
     ctx: &LiveContext<App>,
-    code: &str,
+    id: u64,
 ) -> Result<Product, Refusal> {
-    let code = code.to_string();
-    let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
-        tx.get::<Product, _>(&code)
-    });
+    let read = ctx
+        .state()
+        .db
+        .read_async(Freshness::Local, move |tx| tx.get::<Product, _>(&id));
     match read.await.map_err(unavailable)? {
         Some(product) => Ok(product),
         None => Err(Refusal::not_found(msg!("app-no-such-product"))),
@@ -133,10 +132,15 @@ async fn current(
 }
 
 // ANCHOR: taken
-/// Whether a product already has this code, as this node knows it.
-async fn taken(ctx: &LiveContext<App>, code: String) -> bool {
+/// Whether another product already has this code, as this node knows it.
+async fn taken(
+    ctx: &LiveContext<App>,
+    code: String,
+    editing: Option<u64>,
+) -> bool {
     let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
-        Ok(tx.get::<Product, _>(&code)?.is_some())
+        let found = tx.get_by(ProductIndex::code, &code)?;
+        Ok(found.is_some_and(|product| Some(product.id) != editing))
     });
     read.await.unwrap_or(false)
 }

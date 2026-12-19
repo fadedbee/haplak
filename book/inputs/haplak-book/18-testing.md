@@ -11,7 +11,7 @@ The tests come in four kinds, from cheapest to dearest:
 | Kind | Where | How many | Each takes |
 |---|---|---|---|
 | Pure code | `src/core/`, `#[cfg(test)]` | 18 | microseconds |
-| One node, in the test's process | `tests/*.rs` | most of 41 | a fraction of a second |
+| One node, in the test's process | `tests/*.rs` | most of 48 | a fraction of a second |
 | Three nodes, in the test's process | `tests/*.rs` | a dozen | about a second (more if they wait for a majority on purpose) |
 | A real cluster, from outside | `check.sh` | 19 checks | half a minute, building included |
 
@@ -23,12 +23,12 @@ the pieces work together.
 Since Chapter 3 the shop has kept its rules in `src/core/`: code that reads no files, clocks or
 network, and whose results depend only on its arguments. Its tests need nothing started:
 
-```{.rust include="ch18/src/core/idle.rs" anchor="tests"}
+```{.rust include="ch18/src/core/daily.rs" anchor="tests"}
 ```
 
 They're where the shop's subtle logic is tested hardest, because they're cheap enough to test
-every edge: the cursor that pages past equal prices (Chapter 11), the card's check digit
-(Chapter 9), the owner of an idle basket (Chapter 10). Everything a transaction's closure
+every edge: the range of words a search covers (Chapter 11), the card's check digit
+(Chapter 9), the last morning of the year (Chapter 10). Everything a transaction's closure
 decides should be in pure functions like these, which is also what makes the closure safe to
 run twice.
 

@@ -48,7 +48,7 @@ fn drive(db: &Database, log: &Log, from: usize, to: usize, per: usize) {
         {
             let mut store = RedbStore::new(&txn);
             for (e, _, _) in log.iter().skip(i).take(per.min(to - i)) {
-                apply(&mut store, i as u64, e);
+                apply(&mut store, i as u64, slot_time(i), e);
                 i += 1;
             }
             assert_eq!(store.error(), None);

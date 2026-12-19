@@ -77,7 +77,7 @@ impl Dialect {
 
     /// The column's SQL type.
     pub fn column_type(self, t: &Table, c: &Column) -> String {
-        let keyed = c.name == t.primary || t.indexes.iter().any(|i| i.column == c.name);
+        let keyed = c.name == t.primary || t.indexes.iter().any(|i| i.columns == [c.name.as_str()]);
         if t.serial && c.name == t.primary {
             return match self {
                 #[cfg(feature = "mariadb")]
@@ -159,13 +159,29 @@ pub fn create_table(d: Dialect, t: &Table) -> String {
     format!("-- {} version {} ({})\nCREATE TABLE {} (\n{}\n){suffix};\n", t.model_name, t.version, t.fingerprint, d.ident(&t.name), cols.join(",\n"))
 }
 
-pub fn create_index(d: Dialect, t: &Table, index: &str, column: &str, unique: bool) -> String {
+/// An index of `columns`. MariaDB indexes at most 3072 bytes, so in an index of several
+/// columns it has only the start of each text; it then can't say whether rows are unique, so
+/// it isn't asked to (the database exported has already made sure).
+pub fn create_index(d: Dialect, t: &Table, index: &str, columns: &[String], unique: bool) -> String {
+    let text = |c: &String| t.columns.iter().any(|x| x.name == *c && x.kind == Kind::Text);
+    let start = match d {
+        #[cfg(feature = "mariadb")]
+        Dialect::MariaDb if columns.len() > 1 => columns.iter().filter(|c| text(c)).count().checked_sub(1).map(|more| 191.min(700 / (more + 1))),
+        _ => None,
+    };
+    let named: Vec<String> = columns
+        .iter()
+        .map(|c| match start {
+            Some(n) if text(c) => format!("{}({n})", d.ident(c)),
+            _ => d.ident(c),
+        })
+        .collect();
     format!(
         "CREATE {}INDEX IF NOT EXISTS {} ON {} ({});\n",
-        if unique { "UNIQUE " } else { "" },
+        if unique && start.is_none() { "UNIQUE " } else { "" },
         d.ident(&index_name(t, index)),
         d.ident(&t.name),
-        d.ident(column)
+        named.join(", ")
     )
 }
 
@@ -196,6 +212,7 @@ pub fn foreign_keys(d: Dialect, tables: &[&Table]) -> String {
                 Dialect::MariaDb => match r.on_delete {
                     haplak_db::OnDelete::Restrict => " ON DELETE RESTRICT",
                     haplak_db::OnDelete::SetNull => " ON DELETE SET NULL",
+                    haplak_db::OnDelete::Cascade => " ON DELETE CASCADE",
                 },
                 #[cfg(feature = "postgres")]
                 Dialect::Postgres => " DEFERRABLE INITIALLY DEFERRED",
@@ -204,7 +221,7 @@ pub fn foreign_keys(d: Dialect, tables: &[&Table]) -> String {
                 "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){rule};\n",
                 d.ident(&t.name),
                 d.ident(&foreign_key_name(t, &i.name)),
-                d.ident(&i.column),
+                d.ident(&i.columns[0]),
                 d.ident(&target.name),
                 d.ident(&target.primary)
             ));
@@ -247,11 +264,11 @@ pub fn changes_end(d: Dialect) -> &'static str {
 
 /// Every secondary index of a table.
 pub fn create_indexes(d: Dialect, t: &Table) -> String {
-    t.indexes.iter().map(|i| create_index(d, t, &i.name, &i.column, i.unique)).collect()
+    t.indexes.iter().map(|i| create_index(d, t, &i.name, &i.columns, i.unique)).collect()
 }
 
 fn keyed(t: &Table, c: &Column) -> bool {
-    c.name == t.primary || t.indexes.iter().any(|i| i.column == c.name)
+    c.name == t.primary || t.indexes.iter().any(|i| i.columns == [c.name.as_str()])
 }
 
 /// One row's values, as a parenthesised list.

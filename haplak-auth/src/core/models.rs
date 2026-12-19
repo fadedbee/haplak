@@ -1,7 +1,8 @@
 //! The models, kept in haplak-db like any other: the users, the cluster's settings (whether
-//! sign-ups are open, and the sign-up budget), and the invitations used.
+//! sign-ups are open, and the sign-up budget), the invitations used, recovery addresses, and
+//! the one-time links admins made.
 
-use haplak_db::Ref;
+use haplak_db::{AgreedTime, ClusterTime, Ref};
 use serde::{Deserialize, Serialize};
 
 /// A registered user, numbered by the database (a serial key): 1 is the first. Everything
@@ -25,10 +26,12 @@ pub struct User {
     /// As typed (trimmed); may be empty in an app that logs in by email.
     pub display_name: String,
     /// argon2id, in PHC string format.
+    #[secret]
     pub password_hash: String,
-    /// The registering node's clock when it registered, in ms since the Unix epoch (data
-    /// the submitter chose, not something applying computes).
-    pub registered_at_ms: u64,
+    /// When they registered. Never changed: every session carries it, to say which
+    /// registration its user id belongs to. (A `ClusterTime`, not an `AgreedTime`, as the
+    /// session is made before the registration is read back.)
+    pub registered_at: ClusterTime,
     /// Every session carries the generation it was issued under; ending every session
     /// ("log out everywhere", or a new password) moves this on, so older ones no longer
     /// count. A counter rather than a time, so no node's clock matters.
@@ -55,13 +58,13 @@ pub struct User {
 impl User {
     /// A new user, registered by nobody, with no other rights, and no id yet (the
     /// registering transaction gives it one).
-    pub fn new(username: Option<&str>, display_name: &str, password_hash: String, registered_at_ms: u64) -> User {
+    pub fn new(username: Option<&str>, display_name: &str, password_hash: String, registered_at: ClusterTime) -> User {
         User {
             id: 0,
             username: username.map(str::to_string),
             display_name: display_name.into(),
             password_hash,
-            registered_at_ms,
+            registered_at,
             session_generation: 0,
             admin: false,
             disabled: false,
@@ -71,11 +74,13 @@ impl User {
         }
     }
 
-    /// Whether a session issued under `generation` is still good, as far as this copy of
-    /// the row knows. A session newer than the row (this node has not yet applied the change
-    /// that issued it) is good.
-    pub fn accepts(&self, generation: u64) -> bool {
-        !self.disabled && generation >= self.session_generation
+    /// Whether a session for this id is still good, as far as this copy of the row knows: one
+    /// issued to the user who registered at `registered_at`, under `generation`. A session
+    /// newer than the row (this node has not yet applied the change that issued it) is good.
+    /// One with another registration time is someone else's, who had this id in a database
+    /// since wiped, or restored from a backup older than they are.
+    pub fn accepts(&self, registered_at: ClusterTime, generation: u64) -> bool {
+        !self.disabled && registered_at == self.registered_at && generation >= self.session_generation
     }
 
     /// What to call them, on their own pages and to admins: their display name, else their
@@ -113,20 +118,22 @@ pub struct TwoFactor {
     /// The shared secret, sealed (AES-256-GCM, under a key from the app's secret, with the
     /// user's id as associated data). Personal: left out of exports but backups.
     #[export(skip)]
+    #[secret]
     pub secret: String,
     /// False while enrolling, until the first correct code.
     pub confirmed: bool,
     /// The last time step a code was accepted for: a code for it, or an earlier one, is
     /// refused (so a code works once, on any node).
     pub last_step: u64,
-    /// Wrong codes in a row, and the lock they cause (ms).
+    /// Wrong codes in a row, and until when they lock it (`None`: they never have).
     pub failures: u32,
-    pub locked_until_ms: u64,
+    pub locked_until: Option<ClusterTime>,
     /// SHA-256 hashes (hex) of the unused recovery codes.
     #[export(skip)]
+    #[secret]
     pub recovery: Vec<String>,
-    /// When it was turned on (confirmed), in ms.
-    pub enabled_at_ms: u64,
+    /// When it was turned on (confirmed).
+    pub enabled_at: Option<AgreedTime>,
 }
 
 /// The cluster's settings for users: one row ([`SETTINGS_ID`]). Until an admin first changes
@@ -138,8 +145,8 @@ pub struct AuthSettings {
     pub id: u32,
     /// Whether anyone may register themselves at `/register`.
     pub open_signup: bool,
-    /// When the sign-ups so far are paid off (see [`crate::core::budget`]), in ms.
-    pub signups_until_ms: u64,
+    /// When the sign-ups so far are paid off (see [`crate::core::budget`]).
+    pub signups_until: ClusterTime,
 }
 
 /// The settings row's key.
@@ -158,24 +165,77 @@ pub struct InviteUsed {
     pub user: Option<Ref<User>>,
 }
 
+/// Where a user's reset links go, in an app with `AuthConfig::recovery_addresses`: an address
+/// that isn't the one they log in with, so it may be shared (a family's, say), and finds no
+/// one.
+#[haplak_db::model(table_id = 65_004, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The user's id.
+    #[primary_key]
+    pub user: u64,
+    /// The same, as a checked reference (`crate::remove_user` removes both).
+    pub account: Ref<User>,
+    /// In lower case. Personal data: left out of exports but backups.
+    #[export(skip)]
+    pub address: String,
+    /// They followed the link sent to it: only then does a reset go there.
+    pub confirmed: bool,
+}
+
+/// A one-time link an admin made, through which a user chooses a password
+/// (`AuthConfig::password_links`): kept, so the user can see who made one, and when. (The
+/// link itself isn't kept.)
+#[haplak_db::model(table_id = 65_005, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PasswordLink {
+    #[primary_key(serial)]
+    pub id: u64,
+    /// Whose password it sets. The links go with the user (`crate::remove_user`).
+    pub account: Ref<User>,
+    /// Who made it: none once their account is removed.
+    pub by: Option<Ref<User>>,
+    pub made_at: AgreedTime,
+    /// When a password was chosen through it: it works once.
+    pub used_at: Option<AgreedTime>,
+    /// For a new user, who hadn't chosen a password yet.
+    pub first: bool,
+    /// The user has seen that it was made.
+    pub seen: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn at(ms: u64) -> ClusterTime {
+        ClusterTime::from_unix_ms(ms)
+    }
+
     fn user(id: u64, name: &str) -> User {
-        User { id, ..User::new(Some(name), "", String::new(), 0) }
+        User { id, ..User::new(Some(name), "", String::new(), at(0)) }
     }
 
     #[test]
     fn a_session_is_good_until_its_generation_is_ended() {
         let mut u = user(1, "ann");
-        assert!(u.accepts(0));
+        assert!(u.accepts(at(0), 0));
         u.session_generation = 1;
-        assert!(!u.accepts(0), "ended");
-        assert!(u.accepts(1));
-        assert!(u.accepts(2), "issued by a change this copy has not seen yet");
+        assert!(!u.accepts(at(0), 0), "ended");
+        assert!(u.accepts(at(0), 1));
+        assert!(u.accepts(at(0), 2), "issued by a change this copy has not seen yet");
         u.disabled = true;
-        assert!(!u.accepts(1), "a disabled user has no sessions");
+        assert!(!u.accepts(at(0), 1), "a disabled user has no sessions");
+    }
+
+    #[test]
+    fn a_session_is_only_good_for_the_registration_it_was_issued_to() {
+        // Ann was user 2; the database was started afresh, and now Bob is.
+        let ann = User { registered_at: at(1_000), ..user(2, "ann") };
+        let bob = User { registered_at: at(2_000), ..user(2, "bob") };
+        assert!(ann.accepts(at(1_000), 0) && bob.accepts(at(2_000), 0));
+        assert!(!bob.accepts(at(1_000), 0), "Ann's session");
+        assert!(!bob.accepts(at(1_000), 9), "whatever its generation");
     }
 
     #[test]
@@ -198,7 +258,7 @@ mod tests {
         assert_eq!((u.name(), u.mail_tag().as_str()), ("ann", "user:42"));
         u.display_name = "Ann Smith".into();
         assert_eq!(u.name(), "Ann Smith");
-        let mut e = User::new(None, "", String::new(), 0);
+        let mut e = User::new(None, "", String::new(), at(0));
         e.email = Some("ann@example.com".into());
         assert_eq!(e.name(), "ann@example.com");
     }

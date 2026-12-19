@@ -7,7 +7,6 @@ mod admin;
 pub mod api;
 pub mod background;
 pub mod baskets;
-pub mod clock;
 mod components;
 pub mod core;
 pub mod customers;
@@ -76,6 +75,12 @@ pub fn app() -> haplak::Result<haplak::App> {
     // ANCHOR: migrate
     let app = app.migrate_from::<ProductV1, Product>(Product::from)?;
     // ANCHOR_END: migrate
+    // ANCHOR: deadline
+    let app = app.on_deadline(
+        models::BasketIndex::empty_at,
+        background::empty_basket,
+    );
+    // ANCHOR_END: deadline
     Ok(app.catalogue(CATALOGUE))
 }
 // ANCHOR_END: app
@@ -92,8 +97,7 @@ pub struct App {
     pub sessions: SessionCookie,
     /// The shop's users: registering, logging in, sessions.
     pub auth: Arc<Auth>,
-    /// The shop's messages, for work done outside a page (the low-stock
-    /// report).
+    /// The shop's messages, and which languages it has them in.
     pub i18n: Arc<I18n>,
     /// The site's address, from the config, for links outside a page.
     pub base_url: Option<String>,
@@ -219,7 +223,7 @@ pub fn router(
     // ANCHOR: seeding
     // The router is built once, as the node starts, with its database open:
     // a place to fill an empty catalogue.
-    match seed(&ctx.db, clock::now_ms()) {
+    match seed(&ctx.db) {
         Ok(0) => {}
         Ok(n) => println!(
             "n{}: seeded the catalogue with {n} products",
@@ -228,6 +232,10 @@ pub fn router(
         Err(e) => return Err(format!("seeding the catalogue: {e}")),
     }
     // ANCHOR_END: seeding
+    // ANCHOR: schedule
+    background::schedule(ctx, ctx.settings()?)
+        .map_err(|e| format!("scheduling the report: {e}"))?;
+    // ANCHOR_END: schedule
     let app = Arc::new(App {
         db: ctx.db.clone(),
         node: ctx.node,
@@ -254,10 +262,6 @@ pub fn router(
         .layout(layout);
     let admin = pages::admin_routes(admin);
     // ANCHOR_END: admin
-    // ANCHOR: background
-    let nodes = ctx.db.node().cluster_size() as u16;
-    background::start(Arc::downgrade(&app), ctx.node, nodes);
-    // ANCHOR_END: background
     let posts = web::routes(app.clone());
     let live = Live::new(app.clone(), &ctx.secret)
         .i18n(ctx.i18n.clone())

@@ -5,7 +5,7 @@
 <p class="price">{@product.price()}</p>
 <p>{&@product.description}</p>
 <p>
-  <.navigate to={&paths::edit_product(&@product.code)}>
+  <.navigate to={&paths::edit_product(@product.id)}>
     {t("app-product-edit")}
   </.navigate>
 </p>

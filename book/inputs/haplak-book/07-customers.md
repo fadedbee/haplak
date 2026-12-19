@@ -13,7 +13,7 @@ at once. The next chapter uses it to close the staff's pages to everyone but adm
 Users are a feature of the `haplak` crate. Turn it on in `Cargo.toml`:
 
 ```toml
-haplak = { version = "0.1", default-features = false, features = ["auth"] }
+haplak = { version = "0.2", default-features = false, features = ["auth"] }
 ```
 
 The feature brings haplak-auth (and haplak-mail, which it uses to send password resets).
@@ -96,12 +96,17 @@ other.
 
 A session is a cookie,\index{session} signed with the cluster's secret. It holds who is
 logged in (their user id: a number the database gave them as they registered, not their
-username, so a username can change without logging anyone out), and the database slot their
-login was read at. Any node with the secret can
+username, so a username can change without logging anyone out), when that user registered,
+and the database slot their login was read at. Any node with the secret can
 check the signature, so any node accepts it, and nobody can forge or alter one. There's no
 session table to share between nodes, and no session server: the cookie is the session. It
 lasts two weeks, and is sent only to the shop (`HttpOnly`, and `SameSite=Strict`, so
 another site's page can't make the browser send it).
+
+The time they registered is there because a user id means something only in the database
+that gave it out. Delete that database while developing, or restore an older backup, and
+the numbers are given out again: without the time, the cookie of the old user 2 would log
+its holder in as the new one. With it, the cookie is refused, and they log in again.
 
 The slot answers a question Chapter 4 raised. Ann registers on node 0, and her next page
 comes from node 2, which may not have applied her registration yet. A session carries the

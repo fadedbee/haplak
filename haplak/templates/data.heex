@@ -1,0 +1,18 @@
+<h1>{t("haplak-data-title")}</h1>
+<p class="muted">{t("haplak-data-help")}</p>
+<p :if={@problem.is_some()} class="error" role="alert">{@problem.as_deref().unwrap_or("")}</p>
+<table class="data">
+  <thead>
+    <tr><th>{t("haplak-data-table")}</th><th>{t("haplak-data-rows")}</th></tr>
+  </thead>
+  <tbody>
+    <tr :for={t <- &@tables} :key={t.name.clone()}>
+      <td>
+        <.navigate :if={t.known} to={&Asked::table(&t.name).path()}>{&t.name}</.navigate>
+        <span :if={!t.known}>{&t.name}</span>
+        <span :if={!t.known} class="muted">{t("haplak-data-unknown")}</span>
+      </td>
+      <td>{t.rows}</td>
+    </tr>
+  </tbody>
+</table>

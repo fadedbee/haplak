@@ -114,6 +114,13 @@ fn each_email_goes_once_through_one_node_and_its_content_is_cleared() {
     for id in &ids {
         assert!(dbs.iter().all(|db| email(db, id).content.is_none()), "{id}");
     }
+    // What happened is dated in the order of the log, the same on every node.
+    for id in &ids {
+        let e = email(&dbs[0], id);
+        let State::Sent { at, .. } = e.state else { unreachable!() };
+        assert!(e.queued_at.time().is_some() && e.queued_at <= at, "{e:?}");
+        assert_eq!(email(&dbs[1], id), e);
+    }
     stop(dir, workers, dbs);
 }
 
@@ -129,7 +136,7 @@ fn failures_are_recorded_and_a_permanent_one_is_given_up_on() {
     assert!(eventually(|| matches!(email(&dbs[0], a.id()).state, State::Failed { .. })));
     let e = email(&dbs[2], a.id());
     assert_eq!(e.attempts, 1);
-    assert!(e.due_ms.unwrap() >= e.queued_at_ms + 60_000, "tried again after a minute");
+    assert!(e.due_at.unwrap() >= e.queued_at.time().unwrap() + Duration::from_secs(59), "tried again after a minute");
 
     memory.fail_next(SendError { error: "550 no such user".into(), permanent: true });
     let b = Mail::new("bob@example.com", "Second", "text").unwrap();
@@ -138,6 +145,20 @@ fn failures_are_recorded_and_a_permanent_one_is_given_up_on() {
     assert!(dbs.iter().all(|db| email(db, b.id()).content.is_none()));
     assert!(memory.sent().is_empty());
     stop(dir, workers, dbs);
+}
+
+#[test]
+fn an_email_is_due_when_its_transaction_begins() {
+    let dir = temp_dir("due");
+    let dbs = cluster(&dir);
+    let mail = Mail::new("ann@example.com", "Hello", "text").unwrap();
+    std::thread::sleep(Duration::from_millis(300)); // however long ago it was made
+    let before = dbs[0].now();
+    let queued = dbs[0].write(|tx| mail.queue(tx)).unwrap();
+    let e = email(&dbs[1], mail.id());
+    assert!(e.due_at.unwrap() >= before && e.due_at.unwrap() <= dbs[0].now(), "{e:?} from {before}");
+    assert_eq!(Some(e.queued_at), queued.time);
+    stop(dir, Vec::new(), dbs);
 }
 
 #[test]

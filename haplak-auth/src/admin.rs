@@ -6,12 +6,12 @@
 //! only if `AuthConfig::users_register` or `AuthConfig::invitations` says so. An admin can't
 //! disable themselves, or stop being an admin, so a cluster always keeps the admin who acts.
 
-use crate::auth::{Auth, LoginWith, Refused, Registration, charge_signup, hash, insert_user, now_ms, settings_in};
+use crate::auth::{Auth, LoginWith, Refused, Registration, charge_signup, hash, insert_user, settings_in};
 use crate::core::checks::generated_password;
 use crate::core::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex};
 use crate::core::paths;
 use crate::core::tokens::{invite_token, read_invite};
-use haplak_db::{Committed, Error, Freshness, Ref};
+use haplak_db::{ClusterTime, Committed, Error, Freshness, Ref};
 use haplak_view::{Lang, Message, msg};
 
 /// What an admin does to another user.
@@ -23,7 +23,8 @@ pub enum UserAction {
     MakeAdmin,
     RemoveAdmin,
     /// A new, generated password, shown once to the admin, and every session ends: the
-    /// reset for a user with no email address.
+    /// reset for a user with no email address. (Refused with `AuthConfig::password_links`:
+    /// see `Auth::password_link`.)
     NewPassword,
     /// Removes their two-factor login (a lost phone, and lost recovery codes), ends every
     /// session, and emails them.
@@ -78,7 +79,7 @@ impl Auth {
     /// The settings, on this node's copy.
     pub fn settings(&self) -> AuthSettings {
         let open = self.config.open_signup;
-        self.db.read(Freshness::Local, move |tx| settings_in(tx, open)).unwrap_or(AuthSettings { id: 0, open_signup: open, signups_until_ms: 0 })
+        self.db.read(Freshness::Local, move |tx| settings_in(tx, open)).unwrap_or(AuthSettings { id: 0, open_signup: open, signups_until: ClusterTime::from_unix_ms(0) })
     }
 
     /// Whether anyone may register themselves, as this node knows.
@@ -108,9 +109,9 @@ impl Auth {
         user.admin || self.config.users_register
     }
 
-    /// Whether `user` may make invitation links.
+    /// Whether `user` may make invitation links (nobody, with `AuthConfig::password_links`).
     pub fn may_invite(&self, user: &User) -> bool {
-        user.admin || self.config.invitations
+        (user.admin || self.config.invitations) && !self.config.password_links
     }
 
     /// `by` registers someone else (who is not charged to the sign-up budget, and may
@@ -119,13 +120,17 @@ impl Auth {
         if !self.may_register_others(by) {
             return Err(Refused::NotAllowed);
         }
+        if self.config.password_links {
+            return Err(Refused::NotAllowed); // see `Auth::add_user`
+        }
         let mut user = self.new_user(r).await?;
         user.registered_by = Some(Ref::of(by));
         let confirmation = self.confirmation_parts(&user, mail);
+        let config = self.config.clone();
         let written = self
             .db
             .write_async(move |tx| {
-                let user = insert_user(tx, &user)?;
+                let user = insert_user(tx, &config, &user)?;
                 if let Some(c) = &confirmation {
                     c.queue(tx, &user)?;
                 }
@@ -150,14 +155,14 @@ impl Auth {
         if !self.may_invite(by) {
             return Err(Refused::NotAllowed);
         }
-        let token = invite_token(&self.signer, by.id, &random_hex(), now_ms() as i64 / 1000);
+        let token = invite_token(&self.signer, by.id, &random_hex(), self.db.now().unix_secs() as i64);
         Ok(format!("{base}{}?token={}", paths::join(), haplak_view::encode(&token)))
     }
 
     /// Who made an invitation, and its nonce, if it may still be used (as this node knows:
     /// joining checks again).
     pub async fn check_invite(&self, token: &str) -> Result<(User, String), Message> {
-        let (by, nonce) = read_invite(&self.signer, token, now_ms() as i64 / 1000)?;
+        let (by, nonce) = read_invite(&self.signer, token, self.db.now().unix_secs() as i64)?;
         let inviter = self.find(by, Freshness::Local).await.ok().flatten();
         let Some(inviter) = inviter.filter(|u| !u.disabled && self.may_invite(u)) else { return Err(msg!("auth-link-invalid")) };
         let n = nonce.clone();
@@ -174,20 +179,20 @@ impl Auth {
         let mut user = self.new_user(r).await?;
         user.registered_by = Some(Ref::of(&inviter));
         let confirmation = self.confirmation_parts(&user, mail);
-        let (config, now) = (self.config.clone(), now_ms());
+        let (config, now) = (self.config.clone(), self.db.now());
         let written = self
             .db
             .write_async(move |tx| {
                 // The inviter as the log has them now, and the link not yet used.
                 match tx.get::<User, _>(&inviter.id)? {
-                    Some(u) if !u.disabled && (u.admin || config.invitations) => {}
+                    Some(u) if !u.disabled && (u.admin || config.invitations) && !config.password_links => {}
                     _ => return Err(haplak_db::refused("auth-link-invalid")),
                 }
                 if tx.get::<InviteUsed, str>(&nonce)?.is_some() {
                     return Err(haplak_db::refused("auth-invite-used"));
                 }
                 charge_signup(tx, &config, false, now)?;
-                let user = insert_user(tx, &user)?;
+                let user = insert_user(tx, &config, &user)?;
                 tx.insert(InviteUsed { nonce: nonce.clone(), user: Some(Ref::of(&user)) })?;
                 if let Some(c) = &confirmation {
                     c.queue(tx, &user)?;
@@ -216,6 +221,10 @@ impl Auth {
         }
         if by.id == id {
             return Err(Refused::Invalid(msg!("auth-not-yourself")));
+        }
+        // With links, no admin knows a user's password.
+        if action == UserAction::NewPassword && self.config.password_links {
+            return Err(Refused::NotAllowed);
         }
         let password = (action == UserAction::NewPassword).then(random_password);
         let new_hash = match &password {
@@ -261,7 +270,25 @@ impl Auth {
                 Ok(u)
             })
             .await;
-        written.map(|c| Committed { value: Updated { user: c.value, password: password.clone() }, slot: c.slot, index: c.index, time: c.time }).map_err(Refused::from_write)
+        written.map(|c| c.map(|user| Updated { user, password: password.clone() })).map_err(Refused::from_write)
+    }
+
+    /// Adds a user with the password in `r`, unless there is one by that name: for an app's
+    /// own use (samples to try it with, tests), as nothing is checked but the form of what is
+    /// given. Every node may call it at start: the one that added them gets the user.
+    pub async fn ensure_user(&self, r: &Registration, admin: bool) -> Result<Option<User>, Refused> {
+        let name = if r.email.trim().is_empty() { r.username.trim() } else { r.email.trim() };
+        if self.named(name, Freshness::Latest).await.map_err(Refused::Unavailable)?.is_some() {
+            return Ok(None);
+        }
+        let mut user = self.new_user(r).await?;
+        user.admin = admin;
+        let config = self.config.clone();
+        match self.db.write_async(move |tx| insert_user(tx, &config, &user)).await.map_err(Refused::from_write) {
+            Ok(c) => Ok(Some(c.value)),
+            Err(Refused::Taken | Refused::InUse) => Ok(None),
+            Err(r) => Err(r),
+        }
     }
 
     /// Registers the first user (`AuthConfig::first_user`), an admin, with a random password,
@@ -278,11 +305,12 @@ impl Auth {
             _ => Error::Encode("hashing the first user's password".into()),
         })?;
         let by_email = self.config.login_with == LoginWith::Email;
-        let mut user = if by_email { User::new(None, "", hashed, now_ms()) } else { User::new(Some(&name), &name, hashed, now_ms()) };
+        let mut user = if by_email { User::new(None, "", hashed, self.db.now()) } else { User::new(Some(&name), &name, hashed, self.db.now()) };
         if by_email {
             user.email = Some(name.clone());
         }
         user.admin = true;
+        let config = self.config.clone();
         let made = self
             .db
             .write_async(move |tx| {
@@ -290,7 +318,7 @@ impl Auth {
                 if there.is_some() {
                     return Ok(false);
                 }
-                insert_user(tx, &user)?;
+                insert_user(tx, &config, &user)?;
                 Ok(true)
             })
             .await;

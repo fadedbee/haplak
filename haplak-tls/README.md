@@ -55,6 +55,7 @@ In a webserver's JSON config, the `"tls"` object (a Haplak app's config has it b
 | `ca_file` | `--tls-ca-file PATH` | none | Extra roots to trust for the ACME server's own HTTPS (for a test server such as Pebble) |
 | `dns_wait_ms` | `--tls-dns-wait-ms MS` | 30000 | How long to wait for every node to serve a challenge before going ahead with the functioning ones |
 | `retry_ms` | `--tls-retry-ms MS` | 600000 | The wait after a failed order; it doubles with each further failure, up to a day |
+| `names_delay_ms` | `--tls-names-delay-ms MS` | 600000 | The wait after the app changes the certificate's names (see below), so that several changes make one order |
 
 The JSON object and the options are the same struct, `TlsConfig`. Unknown fields are refused.
 
@@ -66,6 +67,7 @@ The JSON object and the options are the same struct, `TlsConfig`. Unknown fields
 | `privkey.pem` | the certificate's key (P-256, PKCS#8, mode 0600), new for every certificate |
 | `fullchain.pem` | the certificate, then its issuers |
 | `directory` | the ACME directory the certificate came from. A certificate without one (kept by an older release) counts as from another server, so it is replaced once |
+| `extra-names.json` | names the app added while running, if any |
 
 Each file is replaced atomically. On starting, a node serves the certificate it holds at once; if the key and chain do not match (a crash between writing the two), it orders a new one. The deploy hook runs with `RENEWED_LINEAGE` set to the state directory and `RENEWED_DOMAINS` to the names, as certbot's does, so an existing certbot hook may work as it is.
 
@@ -90,6 +92,9 @@ for tcp in std::net::TcpListener::bind("0.0.0.0:443")?.incoming() {
   - `accept(tcp)` and `acceptor()`, which complete the server's side of the handshake, offering HTTP/1.1 by ALPN;
   - `server_config()` and `resolver()`, for building on rustls directly (it is re-exported as `haplak_tls::rustls`);
   - `shutdown()`, which abandons any order in progress.
+  - `handle()`, a cloneable `TlsHandle` for the rest of the program:
+    - `stream_config()` is a rustls config for any protocol, including one that starts in plain text (STARTTLS);
+    - `set_extra_names(names)` changes the names the certificate carries, besides the config's, while the program runs. A certificate with them is ordered after `names_delay_ms`. One name that can't be validated fails the whole order, renewals too, so add a name outside the zone only once its CNAME is in place.
 - **Without a certificate**, the resolver has nothing to offer, so handshakes fail with a TLS alert. A webserver can answer plain HTTP with 503 until then, and redirect it to HTTPS afterwards.
 
 The `cli` feature (on by default) adds the clap derives, so that a webserver's command line can flatten `TlsConfig` beside haplak-consensus's `NodeConfig`.
@@ -102,7 +107,7 @@ The `cli` feature (on by default) adds the clap derives, so that a webserver's c
   - Pebble asks only node 0's DNS, so nodes 1 and 2 succeed only because their challenges reach node 0 by peer message;
   - real handshakes are checked against Pebble's root;
   - a restarted node serves what it holds without ordering;
-  - a change of names gets a new certificate without a restart;
+  - a change of names gets a new certificate without a restart, whether in the config or by the app, whose changes are gathered into one order and kept over a restart;
   - a control test, with Pebble asking a DNS server that is not there, gets no certificate and keeps retrying.
 
   Pebble is looked for at `$PEBBLE`, then at `tools/bin/pebble` in the workspace (git-ignored). Without it, these tests say so and pass. `KEEP_TEST_DIR=1` keeps the first test's files, Pebble's log included.

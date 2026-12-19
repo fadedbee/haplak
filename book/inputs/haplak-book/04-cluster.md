@@ -51,16 +51,20 @@ shows why:
 
 ```console
 $ jq -c '{slot, key: .cmds[0].key}' .haplak/dev/n0/log/0.jsonl
-{"slot":0,"key":"schema.0-a9b47ddef338d69e407b62ac"}
-{"slot":1,"key":"0-d903149c9d15e454aebe143f.1"}
-{"slot":2,"key":"1-f72df746ed47171a047f1594.1"}
-{"slot":3,"key":"2-595ed6aa3c5e0cb968aa5117.1"}
+{"slot":0,"key":"schema.0-42aab94b1e099ee2adfb30f5"}
+{"slot":1,"key":"0-5071c19545514ee44d4caedb.1"}
+{"slot":2,"key":"2-7bf66698e93ca5f15a21a63b.1"}
+{"slot":3,"key":"1-55428fd29766b5d49d558f1c.1"}
+{"slot":4,"key":"0-27bc1448c679782523a1266b.1"}
+{"slot":5,"key":"1-e9b08746af9435ed0cc12e14.1"}
+{"slot":6,"key":"2-e4ce861c69d85a6a107a2520.1"}
 ```
 
-A transaction's key starts with the node that ran it, and ends with its attempt. All three
-nodes found an empty table and sent their eight products (slots 1 to 3). Every node checked
-them in the same order: slot 1's reads still held, so it committed; slots 2 and 3 had read
-a table that slot 1 had since filled, so every node rejected them. Nodes 1 and 2 then ran
+A transaction's key starts with the node that ran it, and ends with its attempt. In slots 1
+to 3, each node records which models its code knows, as in Chapter 3. Then all three nodes
+found an empty table and sent their eight products (slots 4 to 6). Every node checked
+them in the same order: slot 4's reads still held, so it committed; slots 5 and 6 had read
+a table that slot 4 had since filled, so every node rejected them. Nodes 1 and 2 then ran
 their closures again, found eight products, and wrote nothing. That's the optimistic
 transaction of Chapter 3, working as designed.
 
@@ -115,7 +119,7 @@ The product page watches its own product, from the moment its WebSocket connects
 
 1. A page has a *mailbox* only once it's connected: the first, plain HTTP render has none,
    and needs none, since it's sent once and done.
-2. A watch of one key: the product's own code, from and to itself.
+2. A watch of one key: the product's own id, from and to itself.
 3. Every change becomes a letter, `Changed`, in the page's mailbox. When the page closes,
    sending fails, and `forward` stops.
 
@@ -295,8 +299,9 @@ it's a hundred or more.
 ## Every Node Checks Every Other: State Digests
 
 Consensus makes every node's *log* the same. But each node applies that log with its own
-copy of the code, and a bug there (a transaction rule that read the clock, say) could make
-one node's *database* differ from the others' without anyone noticing. So the nodes check.
+copy of the code, to its own disk. A bug in a new release that only one node runs so far, or a
+disk going bad, could make that node's *database* differ from the others' without anyone
+noticing. So the nodes check.
 
 Every 16 slots, each node's database publishes a *digest*\index{state digest} of its
 contents: a short fingerprint that changes if anything in it does. Nodes carry their latest

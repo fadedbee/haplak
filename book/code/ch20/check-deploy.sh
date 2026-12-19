@@ -25,11 +25,13 @@ echo "ok:   deploy/ is what haplak deploy init writes"
 
 shown=$(cd "$tmp" && bash deploy/production/deploy.sh --dry-run 2>&1)
 for line in \
-    "deploy.sh: node 2, on 203.0.113.30" \
+    "deploy.sh: checking node 2, on 203.0.113.30" \
+    "deploy.sh: upgrading node 2, on 203.0.113.30" \
     "+ haplak package --mux" \
-    "+ ssh -t 192.0.2.10 sudo sh .shop-deploy/install-shop-n0.sh" \
+    "+ ssh -t 192.0.2.10 sudo sh .shop-deploy/host.sh check" \
+    "+ ssh -t 192.0.2.10 sudo sh .shop-deploy/host.sh install 192.0.2.10" \
     "deploy/production/n1/config.json deploy/production/secret" \
-    "| apt-get install -y -q --reinstall ./shop-for-"; do
+    "linux-musl.deb 198.51.100.20:.shop-deploy/app.deb"; do
     grep -qF -- "$line" <<<"$shown" || fail "no \"$line\" in:
 $shown"
 done

@@ -1,6 +1,6 @@
 [package]
 name = "haplak-consensus"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "QuePaxa consensus (SOSP 2023) replicating an append-only log of strings"
 license = "MIT OR Apache-2.0"

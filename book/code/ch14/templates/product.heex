@@ -9,10 +9,10 @@
 <p class="price">{@product.price()}</p>
 <p>{&@product.description}</p>
 <p :if={@admin}>
-  <.navigate to={&paths::edit_product(&@product.code)}>
+  <.navigate to={&paths::edit_product(@product.id)}>
     {t("app-product-edit")}
   </.navigate>
-  <a href={paths::edit_picture(&@product.code)}>{t("app-product-picture")}</a>
+  <a href={paths::edit_picture(@product.id)}>{t("app-product-picture")}</a>
 </p>
 <p :if={@product.discontinued} class="muted" id="stock">
   {t("app-product-discontinued")}
@@ -23,7 +23,7 @@
 <form :if={!@product.discontinued} method="post"
       action={paths::add_to_basket()}>
   <input type="hidden" name="_csrf_token" value={&@csrf}>
-  <input type="hidden" name="code" value={&@product.code}>
+  <input type="hidden" name="product" value={@product.id}>
   <button disabled={@product.stock == 0}>{t("app-basket-add")}</button>
 </form>
 <p :if={@problem.is_some()} class="error" role="alert">

@@ -2,9 +2,9 @@
 //! at a time, and each product.
 
 use crate::App;
-use crate::core::pages::{Cursor, PAGE};
+use crate::core::pages::PAGE;
 use crate::core::paths;
-use crate::models::Product;
+use crate::models::{Product, ProductIndex};
 use haplak::axum::Router;
 use haplak::axum::extract::{Path, Query, State};
 use haplak::axum::http::StatusCode;
@@ -19,6 +19,7 @@ use std::sync::Arc;
 /// nothing it shouldn't depend on (the shop's own fields may change).
 #[derive(Serialize)]
 pub struct ApiProduct {
+    pub id: u64,
     pub code: String,
     pub name: String,
     pub price_pence: u64,
@@ -34,8 +35,9 @@ pub struct ApiProduct {
 impl From<Product> for ApiProduct {
     fn from(p: Product) -> ApiProduct {
         ApiProduct {
-            url: paths::product(&p.code),
+            url: paths::product(p.id),
             picture: p.picture_path(),
+            id: p.id,
             code: p.code,
             name: p.name,
             price_pence: p.price_pence,
@@ -64,12 +66,14 @@ pub fn routes(app: Arc<App>) -> Router {
 }
 // ANCHOR_END: routes
 
-/// Where a page starts, as the query gives it.
+/// Where a page starts, as the query gives it: after the product with
+/// this price and id.
 #[derive(Deserialize)]
 struct Start {
-    after: Option<u64>,
     #[serde(default)]
-    skip: usize,
+    after: u64,
+    #[serde(default)]
+    id: u64,
 }
 
 // ANCHOR: products
@@ -79,29 +83,18 @@ async fn products(
     State(app): State<Arc<App>>,
     Query(start): Query<Start>,
 ) -> Response {
-    let cursor = start.after.map(|price| Cursor {
-        price,
-        skip: start.skip,
-    });
-    let Cursor { price, skip } = cursor.unwrap_or_default();
     let read = app.db.read_async(Freshness::Local, move |tx| {
-        let rows = crate::pages::still_sold(tx, price.., skip + PAGE + 1);
-        rows.map(|mut rows| rows.split_off(skip.min(rows.len())))
+        let rest = ProductIndex::on_sale.after(&start.after, &start.id);
+        tx.first_n_by(rest, .., PAGE + 1)
     });
     let Ok(mut rows) = read.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
-    let next = more.then(|| {
-        let prices: Vec<u64> = rows.iter().map(|p| p.price_pence).collect();
-        let next = cursor.unwrap_or_default().next(&prices);
-        format!(
-            "{}?after={}&skip={}",
-            paths::api_products(),
-            next.price,
-            next.skip
-        )
+    let next = rows.last().filter(|_| more).map(|last| {
+        let (after, id) = (last.price_pence, last.id);
+        format!("{}?after={after}&id={id}", paths::api_products())
     });
     let products = rows.into_iter().map(ApiProduct::from).collect();
     Json(ApiPage { products, next }).into_response()
@@ -111,11 +104,11 @@ async fn products(
 /// One product, or 404.
 async fn product(
     State(app): State<Arc<App>>,
-    Path(code): Path<String>,
+    Path(id): Path<u64>,
 ) -> Response {
-    let read = app.db.read_async(Freshness::Local, move |tx| {
-        tx.get::<Product, _>(&code)
-    });
+    let read = app
+        .db
+        .read_async(Freshness::Local, move |tx| tx.get::<Product, _>(&id));
     match read.await {
         Ok(Some(product)) => {
             Json(ApiProduct::from(product)).into_response()

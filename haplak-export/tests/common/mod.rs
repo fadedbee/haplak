@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use haplak_db::{Database, DbConfig, Models};
+use haplak_db::{ClusterTime, Database, DbConfig, ExternalTime, Models};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,7 @@ pub struct Account {
     pub name: String,
     pub balance_pence: i64,
     pub tags: Vec<String>,
-    #[sql(timestamp_ms)]
-    pub opened_at_ms: u64,
+    pub opened_at: ClusterTime,
     #[export(skip)]
     #[serde(default)]
     pub phone: Option<String>,
@@ -30,7 +29,7 @@ pub struct Event {
     #[primary_key]
     pub id: (String, u32),
     pub kind: String,
-    pub at: std::time::SystemTime,
+    pub at: ExternalTime,
     pub data: Vec<u8>,
 }
 
@@ -48,8 +47,7 @@ pub mod v2 {
         pub name: String,
         pub balance_pence: i64,
         pub tags: Vec<String>,
-        #[sql(timestamp_ms)]
-        pub opened_at_ms: u64,
+        pub opened_at: ClusterTime,
         #[export(skip)]
         #[serde(default)]
         pub phone: Option<String>,
@@ -71,8 +69,7 @@ pub mod v3 {
         pub name: String,
         pub balance_pence: i64,
         pub tags: Vec<String>,
-        #[sql(timestamp_ms)]
-        pub opened_at_ms: u64,
+        pub opened_at: ClusterTime,
         #[export(skip)]
         #[serde(default)]
         pub phone: Option<String>,
@@ -93,14 +90,14 @@ pub fn account(id: u64) -> Account {
         name: format!("User O'{id}"),
         balance_pence: id as i64 * 100 - 250,
         tags: vec!["a\tb".into(), format!("t{id}")],
-        opened_at_ms: 1_764_928_800_000 + id,
+        opened_at: ClusterTime::from_unix_ms(1_764_928_800_000 + id),
         phone: None,
         note: if id.is_multiple_of(2) { Some(format!("line one\nline two \\ {id}")) } else { None },
     }
 }
 
 pub fn event(n: u32) -> Event {
-    Event { id: (format!("ev{}", n % 3), n), kind: "login".into(), at: std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_123 + n as u64), data: vec![0, n as u8, 255] }
+    Event { id: (format!("ev{}", n % 3), n), kind: "login".into(), at: ExternalTime::from_unix_ms(1_700_000_000_123 + n as u64), data: vec![0, n as u8, 255] }
 }
 
 pub fn temp_dir(name: &str) -> PathBuf {
@@ -260,13 +257,27 @@ pub mod tickets {
         pub subject: String,
     }
 
-    #[haplak_db::model(table_id = 21, version = 1)]
+    /// Gone with its ticket, and indexed by several fields, and by what a function makes.
+    #[haplak_db::model(
+        table_id = 21,
+        version = 1,
+        index(fields(ticket, text), unique),
+        index(fields(id, ticket), unique),
+        index(name = "size", by = Reply::size, key = u64)
+    )]
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct Reply {
         #[primary_key(serial)]
         pub id: u64,
+        #[reference(on_delete = "cascade")]
         pub ticket: Ref<Ticket>,
         pub text: String,
+    }
+
+    impl Reply {
+        fn size(&self) -> u64 {
+            self.text.len() as u64
+        }
     }
 
     pub fn models() -> Models {

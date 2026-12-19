@@ -34,15 +34,19 @@ pub mod core;
 pub mod metrics;
 mod serving;
 #[cfg(feature = "auth")]
+pub mod data;
+#[cfg(feature = "auth")]
 pub mod status;
+mod tcp;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod up;
 
 pub use crate::app::{App, Context, Error, Result, Running, STOP_GRACE, Settings};
 pub use crate::core::security::Security;
+pub use crate::tcp::TcpLimits;
 
-/// haplak's own messages (the status page's), from `locales/` (every key starts `haplak-`).
+/// haplak's own messages (the status and data pages'), from `locales/` (every key starts `haplak-`).
 pub const CATALOGUE: haplak_view::Catalogue = haplak_view::catalogue!();
 pub use crate::config::Config;
 
@@ -64,6 +68,9 @@ pub use haplak_export as export;
 pub use haplak_mail as mail;
 #[cfg(feature = "tls")]
 pub use haplak_tls as tls;
+/// TLS for a protocol of the app's own (see [`Context::serve_tcp`]).
+#[cfg(feature = "tls")]
+pub use tokio_rustls;
 
 /// `#[haplak::model(table_id = .., version = ..)]`: makes a struct a database model (see
 /// [`db::model`]).
@@ -72,7 +79,7 @@ pub use haplak_view::{FormData, Template, TextTemplate, asset, assets, async_tra
 
 /// What nearly every file of an app uses: `use haplak::prelude::*;`.
 pub mod prelude {
-    pub use haplak_db::{Blob, Database, Freshness, Id, Model, Ref, Tx, refused};
+    pub use haplak_db::{AgreedTime, Blob, ClusterTime, Database, Freshness, Id, Model, Ref, Tx, refused};
     pub use haplak_view::{LiveContext, LiveView, Params, Refusal, Rendered, Template, async_trait, msg};
 
     #[cfg(feature = "auth")]

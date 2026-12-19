@@ -22,6 +22,7 @@
       {t("app-nav-users")}
     </a>
     <a :if={@admin} href={haplak::status::PATH}>{t("app-nav-status")}</a>
+    <a :if={@admin} href={haplak::data::PATH}>{t("app-nav-data")}</a>
     <a :if={@may_add} href={haplak::auth::paths::invite()}>
       {t("app-nav-add-people")}
     </a>

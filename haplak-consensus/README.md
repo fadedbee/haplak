@@ -120,7 +120,7 @@ A client waiting for a command that is dropped as a repeat of an earlier one wit
 
 The deciding proposer broadcasts `Decided`. A recorder asked to record a slot it already knows is decided replies with the decision instead. A node that learns of a decision beyond the end of its log (a gap, because it missed a `Decided`), or that is asked to record a slot far beyond it, asks that peer for the missing entries with `Fetch`, and gets them back in an `Entries` message. A node whose own command is still pending proposes it again after its hedging delay, and the recorders answer with the decision, so a missed decision for a node's own command is recovered within a second or so.
 
-Every node also sends a small `Status { len }` **heartbeat**, but only to a peer it has sent nothing else for `heartbeat_ms` (10 s by default); any message shows a peer that the sender is alive, so a busy cluster sends almost no heartbeats. The first `Status` a node sends each peer after starting is a **hello** (`"hello": true`), which the peer always answers with its own `Status`, so a node that starts or restarts hears from every peer at once and, if it is behind, starts fetching at once. A node also answers an ordinary heartbeat from a peer whose log is shorter than its own, and a node whose read index points beyond its log fetches at once. The heartbeat's remaining job is to keep an idle cluster's liveness (`last_heard`, and with it DNS) fresh, and to catch up a peer that missed the very last decision before the cluster went idle, which waits for up to one heartbeat. While it is still behind, each reply prompts the next `Fetch` to the same peer at once, so catching up does not wait for heartbeats. A reply holds at most the replying node's own `fetch_batch` entries, and at most `MAX_MESSAGE_BYTES` of commands, whatever was asked for. This is how a restarted node, which reloads its own log from disk, fetches only the missing tail.
+Every node also sends a small `Status { len }` **heartbeat**, but only to a peer it has sent nothing else for `heartbeat_ms` (1 s by default); any message shows a peer that the sender is alive, so a busy cluster sends almost no heartbeats. The first `Status` a node sends each peer after starting is a **hello** (`"hello": true`), which the peer always answers with its own `Status`, so a node that starts or restarts hears from every peer at once and, if it is behind, starts fetching at once. A node also answers an ordinary heartbeat from a peer whose log is shorter than its own, and a node whose read index points beyond its log fetches at once. The heartbeat's remaining job is to keep an idle cluster's liveness (`last_heard`, and with it DNS) fresh, and to catch up a peer that missed the very last decision before the cluster went idle, which waits for up to one heartbeat. While it is still behind, each reply prompts the next `Fetch` to the same peer at once, so catching up does not wait for heartbeats. A reply holds at most the replying node's own `fetch_batch` entries, and at most `MAX_MESSAGE_BYTES` of commands, whatever was asked for. This is how a restarted node, which reloads its own log from disk, fetches only the missing tail.
 
 ### Read index (linearisable reads)
 
@@ -240,7 +240,7 @@ Each node measures the round trip to each peer without sending anything extra, a
 
 Each decided slot carries an agreed time, its **stamp**, so that applications can depend on time as they depend on facts (`src/core/clock.rs`).
 
-- **Clocks in frames.** Every frame also carries its sender's clock in full (`clock`, in ms: `ts` wraps every 71 minutes). From every frame, a node estimates how far each peer's clock is from its own: the peer's clock, plus half the smoothed round trip (measured over UDP), minus its own clock on arrival. Offsets older than a minute are forgotten.
+- **Clocks in frames.** Every frame also carries its sender's clock in full (`clock`, in ms: `ts` wraps every 71 minutes). It is the system clock, read again as the node runs, so a node follows a time service that sets its host's clock right (or wrong); the round-trip timestamps count time passing, and never jump. From every frame, a node estimates how far each peer's clock is from its own: the peer's clock, plus half the smoothed round trip (measured over UDP), minus its own clock on arrival. Offsets older than a minute are forgotten.
 - **Cluster time** is this node's clock plus the median of those offsets, its own (0) included, so with three nodes one wrong clock is outvoted. It is unknown until the node has heard the clocks of enough peers to make a quorum with itself (a single node knows it at once).
 - **Stamps.** A proposer stamps its proposal with cluster time when it makes it. The stamp travels with the value, is decided with it, and is written to `log.jsonl` (`at`). Values compare by priority, proposer, commands, then stamp. A `Recorded` reply always carries the stamp, even when it leaves out the commands.
 - **The guard.** A node that doesn't yet know cluster time, or whose clock is more than a minute from it (`clock::GUARD_MS`), proposes nothing: a node two minutes fast can't push the cluster's time ahead. Its log says so when it goes out of step and when it comes back, and `NodeStatus::snapshot` reports `clock_offset_ms` and `clock_in_step`.
@@ -348,7 +348,7 @@ All pseudo-random numbers come from the crate's own xoshiro256\*\* generator ([`
   "timing": {
     "tick_ms": 5,
     "retry_ms": 50,
-    "heartbeat_ms": 10000,
+    "heartbeat_ms": 1000,
     "hedge_delay_ms": 100,
     "fetch_batch": 64,
     "adaptive_hedging": true
@@ -420,7 +420,7 @@ let log: Vec<String> = node.log();
 node.shutdown()?;
 ```
 
-`spawn` starts the node's threads (and its DNS server, when `dns` is set) and returns a `NodeHandle`, which provides `submit` (returning a channel), `submit_wait`, `submit_keyed` and `submit_wait_keyed` (with an idempotency key), `log`, `entries`, `subscribe(from)`, `read_index(timeout)`, `set_txt(records)`, `txt_handle()`, `status()`, `client_addrs()`, `dns_addrs()`, `shutdown`, `request_stop` (a shutdown without waiting, from a shared `&self`: for a program whose database still holds the handle) and `join`:
+`spawn` starts the node's threads (and its DNS server, when `dns` is set) and returns a `NodeHandle`, which provides `submit` (returning a channel), `submit_wait`, `submit_keyed` and `submit_wait_keyed` (with an idempotency key), `log`, `entries`, `subscribe(from)`, `read_index(timeout)`, `set_txt(records)`, `txt_handle()`, `set_records(records)`, `status()`, `client_addrs()`, `dns_addrs()`, `shutdown`, `request_stop` (a shutdown without waiting, from a shared `&self`: for a program whose database still holds the handle) and `join`:
 
 - The submit methods fail with "node has stopped" once the node has stopped, "timed out" when the wait runs out (the command may still commit later), or a refusal (a command over 1 MiB, or too many pending).
 - `subscribe(from)` returns a channel of `Feed`s: a `Feed::Slot(LogEvent { slot, index, entry, time, duplicates })` for each decided slot from `from` onwards, past and future, in slot order, and, between them, a `Feed::AgreedTime { next, time }` whenever [agreed time](#floor-promises-and-agreed-time) moves on while the subscriber is caught up (`entry.cmds` are the slot's commands, `index` is the global index of the first of them, `time` is the slot's effective time ([Cluster time](#cluster-time)), and `duplicates[i]` marks a command that repeats an earlier one and must not be applied). Unless the application compacts the log, `subscribe(0)` replays the whole history; a subscription from a slot compacted away gets `Feed::Compacted { base }`, and slots again once a snapshot is installed. A subscription behind a snapshot that has arrived gets `Feed::Snapshot { slot, file }`. This is how a replicated state machine consumes the log. A subscription is a position in the node's log: when a subscriber has 1024 events unread, the node simply sends it nothing more until it reads some, so a slow (or stalled) subscriber never holds the node up.
@@ -466,6 +466,7 @@ With the default names, in the zone `cluster.example.com`:
 | `leader.cluster.example.com` | a CNAME to the leader's `nodeN` name, with its A/AAAA in the same answer; **SERVFAIL** while the leader is not functioning |
 | `cluster.example.com` NS | every node's `nodeN` name (functioning or not), with glue |
 | `cluster.example.com` SOA | the zone's SOA, naming the answering node as primary and `hostmaster.cluster.example.com` as the mailbox |
+| a name with the [application's records](#an-applications-own-records), e.g. the zone's MX | those records |
 | a name with [short-lived TXT records](#short-lived-txt-records), e.g. `_acme-challenge.www.cluster.example.com` TXT | every node's records for it |
 | any other name in the zone | NXDOMAIN, with the SOA (NODATA if a TXT record lies below it, since the name then exists) |
 | a known name, another type (for example `node1` MX) | an empty answer (NODATA), with the SOA |
@@ -473,7 +474,7 @@ With the default names, in the zone `cluster.example.com`:
 
 Answers are authoritative (AA). Both IPv4 and IPv6 work throughout: a node may have any number of addresses of either family, A queries return its IPv4 ones and AAAA its IPv6 ones, and the server can listen on IPv4 and IPv6 addresses. Every name is configurable; the behaviour is not.
 
-**Functioning** means the answering node has received a message (any message, heartbeats included) from that node within `alive_ms` (by default 2.5 times `heartbeat_ms`, so 25 s). An idle peer sends a heartbeat every `heartbeat_ms` (10 s by default), so one lost datagram does not count against it; a busy one is heard from far more often. With the defaults, a node that dies stays in the answers for up to 25 s; for faster detection, lower `heartbeat_ms` (`alive_ms` follows it), as `demo-dns.sh` does (100 ms). The answering node always counts itself. Each node answers from its own view, so for a moment after a failure, or in a partition, different nodes can give different answers.
+**Functioning** means the answering node has received a message (any message, heartbeats included) from that node within `alive_ms` (by default 2.5 times `heartbeat_ms`, so 25 s). An idle peer sends a heartbeat every `heartbeat_ms` (1 s by default), so one lost datagram does not count against it; a busy one is heard from far more often. With the defaults, a node that dies stays in the answers for up to 25 s; for faster detection, lower `heartbeat_ms` (`alive_ms` follows it), as `demo-dns.sh` does (100 ms). The answering node always counts itself. Each node answers from its own view, so for a moment after a failure, or in a partition, different nodes can give different answers.
 
 **The leader** is the leader of the answering node's first undecided slot, which is the node it forwards client submissions to. Leadership follows the decided log (the winner of slot `k − 8` leads slot `k`), so it only moves as slots are decided: in an idle cluster whose leader has died, `leader` stays SERVFAIL until something is submitted, hedging gets slots decided by another node, and that node leads eight slots later.
 
@@ -539,7 +540,7 @@ The `dns` object of a config file (`haplak_consensus::dns::DnsConfig` in the lib
 | `listen` | `--dns-listen HOST:PORT` (repeatable) | `port` on each of this node's `addrs` | Where this node serves DNS, over UDP and TCP. |
 | `ttl` | `--dns-ttl` | `5` | TTL (s) of answers that follow the cluster's state (the zone, its aliases, the leader), of the SOA, and of negative answers. |
 | `node_ttl` | `--dns-node-ttl` | `300` | TTL (s) of node names and NS records. |
-| `alive_ms` | `--dns-alive-ms` | 2.5 × `heartbeat_ms` (25000) | A node is functioning if heard from within this many ms. |
+| `alive_ms` | `--dns-alive-ms` | 2.5 × `heartbeat_ms` (2500) | A node is functioning if heard from within this many ms. |
 
 The names must be distinct, and none of them may look like a node name (an alias `node2` is refused). Names are matched without regard to case.
 
@@ -552,6 +553,22 @@ Any node can have every node's DNS serve TXT records for a while, without anythi
 - **Shared by peer message.** A node announces its whole set, with a generation number (its incarnation in the top 32 bits), in a `Txt` message to every peer, which replaces whatever it held from that node with a newer generation and answers `TxtAck`. The announcement is resent, backing off from `retry_ms` to 5 s, to each peer that has not acknowledged it, for as long as any of the records could still be held. `NodeStatus::txt_acked` tells the owner when every node serves the set.
 - **Nothing durable.** Records expire on their own (each carries the time it has left, so clocks need not agree). A peer that restarts says hello, is sent the set again, and drops what it held from a peer that says hello (that peer's new incarnation announces afresh).
 - **Answers.** TXT answers carry the zone's `ttl`. The names between a record and the apex exist (they answer NODATA, not NXDOMAIN), so resolvers that minimise query names still find the record. Records outside the zone are never served, and the leader's name, being a CNAME, has none.
+
+### An application's own records
+
+`NodeHandle::set_records` gives a node's DNS server MX, TXT and SRV records of the application's, served beside the generated ones:
+
+```rust
+node.set_records(&[
+    AppRecord::mx("", 300, 10, "mx.mail.example.com"),
+    AppRecord::txt("_dmarc.example.org", 300, "v=DMARC1; p=none"),
+])?;
+```
+
+- Each call replaces the whole set. Names are relative to the zone.
+- They aren't sent to peers, and aren't kept over a restart. Derive them from replicated state, and call it on every node, at its start and whenever that state changes: then every node serves the same.
+- A text may be up to 8192 bytes: it's cut into the 255-byte strings DNS allows. An answer too long for UDP is fetched over TCP, as any is.
+- The `leader` name is a CNAME, so records given to it are never served.
 
 ### How DNS works
 
@@ -605,7 +622,7 @@ Everything is back to normal by 13.5 s.
 ### Faults that need no schedule
 
 - **Kills take effect part-way through a batch of outputs.** A node carries out each batch of outputs either in order, flushing its writes before anything leaves it (all the core relies on), or as the runtime does (every write, one flush, then the rest), at random. A killed node carries out a random prefix of the batch, so it can die after sending a message but before the next disk write. Writes not yet flushed are lost, except for some first part of each file's buffer, which may end in a torn line, just as a process killed with lines still in its write buffers. `--clean-kills` turns this off.
-- **UDP datagrams are lost** with probability `--loss` (default 5%) and **duplicated** with probability `--dup` (default 2%), and latency varies between `--latency-min-ms` and `--latency-max-ms`, so messages are also reordered. **Clocks may be wrong:** `--clock-skew-ms 0,-20000,120000` sets how far each node's clock is from true time, by node id. TCP is reliable but pays roughly three one-way trips for its handshake, and is refused by dead nodes.
+- **UDP datagrams are lost** with probability `--loss` (default 5%) and **duplicated** with probability `--dup` (default 2%), and latency varies between `--latency-min-ms` and `--latency-max-ms`, so messages are also reordered. **Clocks may be wrong:** `--clock-skew-ms 0,-20000,120000` sets how far each node's clock is from true time, by node id, and `--clocks-set-ms 4000` sets them all right at that moment, as a time service would. TCP is reliable but pays roughly three one-way trips for its handshake, and is refused by dead nodes.
 
 Each simulated node also runs a toy application whose state is simply the full history of entries, checked against every decision. Nodes restarted after a long absence catch up by fetching every entry they missed.
 

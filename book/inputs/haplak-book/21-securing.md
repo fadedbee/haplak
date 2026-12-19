@@ -131,7 +131,7 @@ the policy keeps protecting you.
 
 Chapter 20's firewall lets in five things:
 
-```{.text include="ch21/firewall.nft" from="        tcp dport 22" to="        ip saddr @peers1_4"}
+```{.text include="ch21/firewall.ufw" from="allow 22/tcp" to="allow proto udp from 192.0.2.10 to any port 20410"}
 ```
 
 - **ssh (22),** from anywhere, so you can reach your hosts. If you can, limit it to your own
@@ -145,9 +145,10 @@ Chapter 20's firewall lets in five things:
   had read and checked them, and an encrypted handshake costs real work: the firewall stops
   a flood before it reaches the node.
 - **ICMP,** which networks need to work well (IPv6's neighbour discovery, and discovering how
-  large a packet a path takes).
+  large a packet a path takes). ufw lets in the kinds that matter by itself (its
+  `before.rules`), so it isn't among the rules above.
 
-Everything else arriving is dropped. Nothing else needs to be reached: each node's pages and
+Everything else arriving is dropped, by ufw's default. Nothing else needs to be reached: each node's pages and
 DNS are on loopback ports, which only haplak-mux reaches. The health check every node serves,
 `/up`, which `run.sh status` and `deploy.sh check` read (Chapter 22 has more),
 answers anyone with only its status code (200 or 503), and gives its figures only to the

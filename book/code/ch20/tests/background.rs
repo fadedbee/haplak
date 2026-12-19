@@ -1,98 +1,79 @@
-//! Background work: an idle basket emptied by its node, or after a grace by
-//! any node, and its products put back; and the daily low-stock report
-//! sent once a day, by one node of three.
+//! Background work: a basket left alone emptied, and its products put
+//! back; and the daily low-stock report, sent once by three nodes.
 
 mod common;
 
 use haplak::auth::{User, UserIndex};
 use haplak::db::{Database, Freshness};
-use haplak::testing::Cluster;
-use shop::background::{low_stock_report, sweep_idle};
-use shop::core::daily::at;
-use shop::core::idle::{GRACE_MS, IDLE_MS, owner};
-use shop::models::Product;
-use shop::settings::Settings;
+use haplak::testing::run_deadlines;
+use shop::baskets::IDLE;
+use shop::core::daily::next_at;
+use shop::models::{Basket, Product};
 use std::time::Duration;
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")
 }
 
-/// Node `i`'s database, brought up to date (sweeps read their own node's
-/// copy, which a test mustn't race).
-fn fresh(cluster: &Cluster, i: u16) -> &Database {
-    let db = &cluster.nodes[i as usize].context.db;
-    db.catch_up(Freshness::Latest).unwrap();
-    db
-}
-
 // ANCHOR: idle
 #[tokio::test(flavor = "multi_thread")]
-async fn an_idle_basket_is_emptied_once_by_its_node_or_after_a_grace() {
+async fn a_basket_left_alone_is_emptied() {
     let cluster =
         haplak::testing::cluster("ch10-idle", 3, app, shop::router).await;
-    let t = 1_800_000_000_000; // when the basket last changed
-    let db0 = &cluster.nodes[0].context.db;
-    let teapot = "brown-betty-4".to_string();
-    shop::baskets::add(db0, "b1".into(), teapot, t)
-        .await
-        .unwrap();
-    let mine = owner("b1", 3);
-    let other = (mine + 1) % 3;
+    let (n0, n1) = (&cluster.nodes[0], &cluster.nodes[1]);
+    let (db0, db1) = (&n0.context.db, &n1.context.db);
+    let teapot = 1; // the teapot's id
+    let before = db0.now();
+    shop::baskets::add(db0, "b1".into(), teapot).await.unwrap();
+    let after = db0.now();
 
-    let swept = |i, now| sweep_idle(fresh(&cluster, i), i, 3, now).unwrap();
-    assert_eq!(swept(mine, t + IDLE_MS - 1), 0); // not idle yet
-    assert_eq!(swept(other, t + IDLE_MS), 0); // its own node's turn
-    assert_eq!(swept(other, t + IDLE_MS + GRACE_MS), 1); // anyone's
-    assert_eq!(swept(mine, t + IDLE_MS + GRACE_MS), 0); // gone already
-
-    let stock = fresh(&cluster, 2).read(Freshness::Local, |tx| {
-        Ok(tx.get::<Product, _>("brown-betty-4")?.unwrap().stock)
-    });
-    assert_eq!(stock.unwrap(), 6); // back on the shelf
+    let held = |db: &Database| {
+        let read = db.read(Freshness::Latest, |tx| {
+            let teapot = tx.get::<Product, _>(&teapot)?.unwrap();
+            Ok((tx.all::<Basket>()?.len(), teapot.stock))
+        });
+        read.unwrap()
+    };
+    run_deadlines(db1, before + IDLE / 2).unwrap(); // <1>
+    assert_eq!(held(db1), (1, 5));
+    run_deadlines(db1, after + IDLE).unwrap();
+    assert_eq!(held(db1), (0, 6)); // back on the shelf
     cluster.stop().await;
 }
 // ANCHOR_END: idle
 
 // ANCHOR: daily
 #[tokio::test(flavor = "multi_thread")]
-async fn the_low_stock_report_is_sent_once_a_day_by_one_node() {
+async fn the_low_stock_report_is_sent_once_a_day() {
     let cluster =
         haplak::testing::cluster("ch10-daily", 3, app, shop::router).await;
     common::admin(&cluster, 0, "staff").await;
-    cluster.nodes[0]
-        .context
-        .db
-        .write(|tx| {
-            let found = tx.get_by(UserIndex::username, "staff")?;
-            let mut staff: User = found.unwrap();
-            staff.email = Some("staff@example.com".into());
-            tx.update(staff)
-        })
-        .unwrap();
+    let db = &cluster.nodes[0].context.db;
+    db.write(|tx| {
+        let found = tx.get_by(UserIndex::username, "staff")?;
+        let mut staff: User = found.unwrap();
+        staff.email = Some("staff@example.com".into());
+        tx.update(staff)
+    })
+    .unwrap();
 
-    let report = |i: u16, now| {
-        let c = &cluster.nodes[i as usize].context;
-        let settings = Settings::default();
-        let db = fresh(&cluster, i);
-        low_stock_report(db, &c.auth, &c.i18n, &settings, now).unwrap()
+    // All three nodes at once, then again later that morning.
+    let morning = next_at(7, db.now());
+    let all_three = |now| {
+        std::thread::scope(|s| {
+            for node in &cluster.nodes {
+                s.spawn(move || run_deadlines(&node.context.db, now));
+            }
+        });
     };
-    // All three nodes at once, each sure no node has sent it today.
-    let morning = at(20_000, 7, 30);
-    let sent: Vec<bool> = std::thread::scope(|s| {
-        let tries: Vec<_> = (0..3)
-            .map(|i| s.spawn(move || report(i, morning)))
-            .collect();
-        tries.into_iter().map(|t| t.join().unwrap()).collect()
-    });
-    assert_eq!(sent.iter().filter(|s| **s).count(), 1, "{sent:?}");
-    assert!(!report(0, at(20_000, 18, 0))); // later that day: done
-    assert!(report(2, at(20_001, 7, 0))); // the next day
+    all_three(morning); // <1>
+    all_three(morning + Duration::from_secs(60 * 60));
+    all_three(next_at(7, morning)); // the next day
 
     let mut mail = Vec::new();
     for _ in 0..100 {
         mail = cluster.mail.sent();
-        if mail.len() == 2 {
+        if mail.len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

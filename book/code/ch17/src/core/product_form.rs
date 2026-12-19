@@ -2,6 +2,7 @@
 //! follow, checked as the admin types and again when the form is sent.
 
 use crate::models::Product;
+use haplak::db::AgreedTime;
 use haplak::msg;
 use haplak::view::{Form, Message};
 
@@ -22,16 +23,18 @@ pub struct ProductFields {
 // ANCHOR_END: fields
 
 impl ProductFields {
-    /// The product these fields describe.
+    /// The product these fields describe, without its id, which the form
+    /// doesn't hold.
     pub fn product(self) -> Product {
         Product {
+            id: 0,
             code: self.code,
             name: self.name,
             price_pence: self.price,
             stock: self.stock,
             description: self.description,
             picture: None,
-            added_ms: 0,
+            added_at: Some(AgreedTime::on_commit()),
             discontinued: false,
         }
     }
@@ -49,8 +52,8 @@ impl ProductFields {
 }
 
 // ANCHOR: checks
-/// A code: 3 to 40 lower-case letters, digits and hyphens, as it will
-/// appear in the product's address.
+/// A code: 3 to 40 lower-case letters, digits and hyphens, to fit on the
+/// product's label.
 pub fn check_code(code: &str) -> Result<(), Message> {
     let allowed =
         |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -120,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn codes_fit_an_address() {
+    fn codes_fit_a_label() {
         assert!(check_code("brown-betty-4").is_ok());
         for bad in ["bb", "Brown-Betty", "brown betty", "tea/pot"] {
             assert!(check_code(bad).is_err(), "{bad:?}");

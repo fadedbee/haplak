@@ -2,8 +2,7 @@
 <h1 :if={@editing.is_some()}>{t("app-form-edit-heading")}</h1>
 <form phx-change="check" phx-submit="save">
   <.form_problem form={&@form}/>
-  <.input form={&@form} name="code" label={t("app-form-code")} required
-          readonly={@editing.is_some()}/>
+  <.input form={&@form} name="code" label={t("app-form-code")} required/>
   <.input form={&@form} name="name" label={t("app-form-name")} required/>
   <.input form={&@form} name="price" label={t("app-form-price")} required
           inputmode="decimal"/>

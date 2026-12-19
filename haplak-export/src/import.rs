@@ -131,6 +131,8 @@ pub(crate) fn import(db: &Database, path: &Path) -> Result<Imported, Error> {
     let _ = snap.schema();
     drop(snap);
 
+    // No deadline runs on half of a backup's rows.
+    let _held = db.hold_deadlines();
     let mut done = Imported {
         rows: 0,
         transactions: 0,

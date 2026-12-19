@@ -2,6 +2,7 @@
 <p :if={@notice.is_some()} class="notice" role="status">{@notice.as_deref().unwrap_or("")}</p>
 <p :if={@problem.is_some()} class="error" role="alert">{@problem.as_deref().unwrap_or("")}</p>
 <p :if={@shown.is_some()} class="notice" role="status" id="new-password">{@shown.as_deref().unwrap_or("")}</p>
+<p :if={@link.is_some()}><code id="password-link">{@link.as_deref().unwrap_or("")}</code></p>
 <section id="signups">
   <p :if={@open_signup}>{t("auth-signups-open")}</p>
   <p :if={!@open_signup}>{t("auth-signups-closed")}</p>
@@ -28,7 +29,8 @@
       <button :if={!u.admin} name="action" value="make-admin">{t("auth-make-admin")}</button>
       <button :if={u.admin} name="action" value="remove-admin">{t("auth-remove-admin")}</button>
       <button :if={u.two_factor} name="action" value="remove-2fa">{t("auth-remove-2fa")}</button>
-      <button type="button" phx-click="new-password" phx-value-user={u.id.to_string()}>{t("auth-new-password")}</button>
+      <button :if={@links} type="button" phx-click="password-link" phx-value-user={u.id.to_string()}>{t("auth-password-link")}</button>
+      <button :if={!@links} type="button" phx-click="new-password" phx-value-user={u.id.to_string()}>{t("auth-new-password")}</button>
     </form>
   </li>
 </ul>

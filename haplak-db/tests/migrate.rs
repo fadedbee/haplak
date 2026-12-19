@@ -51,8 +51,26 @@ mod v3 {
     }
 }
 
+/// Version 4 only gains a field, with no default, so it can't read an older row as it is.
+mod v4 {
+    use serde::{Deserialize, Serialize};
+    #[haplak_db::model(table_id = 1, version = 4, name = "Person")]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Person {
+        #[primary_key]
+        pub id: u32,
+        pub name: String,
+        pub shoe_size: u32,
+    }
+}
+
+/// Opens with code that reads its older rows as they are.
 fn open<M: haplak_db::Model>(dir: &std::path::Path, port: u16) -> Result<Database, Error> {
-    Database::open(single_node(dir, port), Models::new().define::<M>().unwrap(), DbConfig { path: dir.join("db.redb"), ..DbConfig::default() })
+    open_with(dir, port, Models::new().define::<M>().unwrap().reads_older::<M>())
+}
+
+fn open_with(dir: &std::path::Path, port: u16, models: Models) -> Result<Database, Error> {
+    Database::open(single_node(dir, port), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() })
 }
 
 /// Every row's model version, as stored.
@@ -107,10 +125,11 @@ fn migrate_from_changes_values_and_builds_a_unique_index() {
     db.write(|tx| (0..40).try_for_each(|i| tx.insert(v2::Person { id: i, name: format!("Person {i}"), city: "Leeds".into() }))).unwrap();
     db.shutdown().unwrap();
 
-    let db = open::<v3::Person>(&dir, port).unwrap();
-    let m = db
-        .migrate_from::<v2::Person, v3::Person>(|p| v3::Person { handle: p.name.to_lowercase().replace(' ', "-"), id: p.id, name: p.name, city: p.city })
-        .unwrap();
+    // It opens only with code that says what to do with version 2's rows.
+    let upgrade = |p: v2::Person| v3::Person { handle: p.name.to_lowercase().replace(' ', "-"), id: p.id, name: p.name, city: p.city };
+    let models = Models::new().define::<v3::Person>().unwrap().upgrade::<v2::Person, v3::Person>(upgrade).unwrap();
+    let db = open_with(&dir, port, models).unwrap();
+    let m = db.migrate_from::<v2::Person, v3::Person>(upgrade).unwrap();
     assert_eq!(m.rows, 40);
     let found = db.read(Freshness::Local, |tx| tx.get_by(v3::PersonIndex::handle, "person-7")).unwrap();
     assert_eq!(found.map(|p| p.id), Some(7));
@@ -132,7 +151,7 @@ fn a_rolling_upgrade_finishes_once_no_node_writes_the_older_version() {
     let config = |i: u16| DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
     let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }).unwrap();
     let v1 = || Models::new().define::<v1::Person>().unwrap();
-    let v2 = || Models::new().define::<v2::Person>().unwrap();
+    let v2 = || Models::new().define::<v2::Person>().unwrap().reads_older::<v2::Person>();
     let mut dbs: Vec<Option<Database>> = std::thread::scope(|s| {
         let h: Vec<_> = (0..3u16).map(|i| s.spawn(move || Database::open(node(i), v1(), config(i)).unwrap())).collect();
         h.into_iter().map(|h| Some(h.join().unwrap())).collect()
@@ -185,5 +204,118 @@ fn a_rolling_upgrade_finishes_once_no_node_writes_the_older_version() {
     up.shutdown().unwrap();
     old.shutdown().unwrap();
     dbs[1].take().unwrap().shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opens with `M` and nothing about older rows, which must be refused.
+fn refused<M: haplak_db::Model>(dir: &std::path::Path, port: u16) -> Error {
+    match open_with(dir, port, Models::new().define::<M>().unwrap()) {
+        Err(e) => e,
+        Ok(_) => panic!("opened, though nothing says how to read the older rows"),
+    }
+}
+
+#[test]
+fn rows_no_code_can_read_are_found_as_it_opens() {
+    let dir = temp_dir("no-upgrade");
+    let port = free_port();
+    let db = open::<v1::Person>(&dir, port).unwrap();
+    db.write(|tx| tx.insert(v1::Person { id: 1, name: "ann".into() })).unwrap();
+    db.shutdown().unwrap();
+
+    let e = refused::<v4::Person>(&dir, port);
+    assert_eq!(e, Error::NoUpgrade { model: "Person".into(), from: 1, to: 4 });
+    assert!(e.to_string().contains("Person has rows of version 1") && e.to_string().contains(".migrate::<Person>()"), "{e}");
+    // Nothing was recorded: the older code still reads and writes it.
+    let db = open::<v1::Person>(&dir, port).unwrap();
+    assert_eq!(db.snapshot().unwrap().schema().models[&1].version, 1);
+    db.write(|tx| tx.insert(v1::Person { id: 2, name: "bob".into() })).unwrap();
+    db.shutdown().unwrap();
+
+    // With a way to read them, it opens; without it again before they're all rewritten, not.
+    let upgrade = |p: v1::Person| v4::Person { id: p.id, name: p.name, shoe_size: 40 };
+    let models = || Models::new().define::<v4::Person>().unwrap().upgrade::<v1::Person, v4::Person>(upgrade).unwrap();
+    let db = open_with(&dir, port, models()).unwrap();
+    assert_eq!(db.snapshot().unwrap().schema().models[&1].rows_from, Some(1));
+    db.shutdown().unwrap();
+    assert_eq!(refused::<v4::Person>(&dir, port), Error::NoUpgrade { model: "Person".into(), from: 1, to: 4 });
+    let db = open_with(&dir, port, models()).unwrap();
+    assert_eq!(db.migrate_from::<v1::Person, v4::Person>(upgrade).unwrap().rows, 2);
+    assert_eq!(db.snapshot().unwrap().schema().models[&1].rows_from, None);
+    db.shutdown().unwrap();
+    // Now the function can go.
+    let db = open_with(&dir, port, Models::new().define::<v4::Person>().unwrap()).unwrap();
+    assert_eq!(db.read(Freshness::Local, |tx| tx.get::<v4::Person, _>(&2)).unwrap().unwrap().shoe_size, 40);
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_version_with_no_new_index_leaves_older_nodes_writing_too() {
+    let dir = temp_dir("rolling-plain");
+    let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
+    let config = |i: u16| DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
+    let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }).unwrap();
+    let v1 = || Models::new().define::<v1::Person>().unwrap();
+    let upgrade = |p: v1::Person| v4::Person { id: p.id, name: p.name, shoe_size: 40 };
+    let v4 = || Models::new().define::<v4::Person>().unwrap().upgrade::<v1::Person, v4::Person>(upgrade).unwrap();
+    let mut dbs: Vec<Option<Database>> = std::thread::scope(|s| {
+        let h: Vec<_> = (0..3u16).map(|i| s.spawn(move || Database::open(node(i), v1(), config(i)).unwrap())).collect();
+        h.into_iter().map(|h| Some(h.join().unwrap())).collect()
+    });
+    let old = dbs[2].take().unwrap();
+    old.write(|tx| tx.insert(v1::Person { id: 1, name: "ann".into() })).unwrap();
+    let n0 = dbs[0].take().unwrap().close().unwrap();
+    let up = Database::open(n0, v4(), config(0)).unwrap();
+    old.write(|tx| tx.insert(v1::Person { id: 2, name: "bob".into() })).unwrap();
+    up.migrate_from::<v1::Person, v4::Person>(upgrade).unwrap();
+    assert!(matches!(old.write(|tx| tx.insert(v1::Person { id: 3, name: "too late".into() })), Err(Error::Invalid(_))));
+    for db in [up, old, dbs[1].take().unwrap()] {
+        db.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_log_of_another_format_is_refused_before_anything_is_written_to_it() {
+    use haplak_db::store_redb::{RedbStore, LOG_FORMAT_KEY};
+    let dir = temp_dir("log-format");
+    let port = free_port();
+    open::<v1::Person>(&dir, port).unwrap().shutdown().unwrap();
+    // As code that writes an older log format, but the same database format, would have left it.
+    let older = u64::from(haplak_db::core::envelope::FORMAT) - 1;
+    {
+        let db = redb::Database::open(dir.join("db.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        RedbStore::new(&txn).set_meta(LOG_FORMAT_KEY, older);
+        txn.commit().unwrap();
+    }
+    let holds = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
+    assert_eq!((holds.formats.log, holds.models.len()), (older, 0));
+    let Err(e) = open::<v1::Person>(&dir, port) else { panic!("it would stop every older node") };
+    assert_eq!(e, Error::LogFormat(older));
+    assert!(e.to_string().contains("earlier version of haplak"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_says_what_it_holds_and_so_does_its_file() {
+    use haplak_db::core::upgrade::{judge, verdict, Verdict};
+    let dir = temp_dir("holds");
+    let port = free_port();
+    let db = open::<v1::Person>(&dir, port).unwrap();
+    db.write(|tx| (0..3).try_for_each(|i| tx.insert(v1::Person { id: i, name: "x".into() }))).unwrap();
+    let holds = db.holds().unwrap();
+    assert_eq!((holds.models[&1].rows, holds.models[&1].definition.version), (3, 1));
+    db.shutdown().unwrap();
+    // Only a running node says which version its program has.
+    let mut file = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
+    assert_eq!((holds.models[&1].known, file.models[&1].known), (Some(1), None));
+    file.models.get_mut(&1).unwrap().known = Some(1);
+    assert_eq!(file, holds);
+    let judged = |models: Models| verdict(&judge(&holds, models.code()));
+    assert_eq!(judged(Models::new().define::<v1::Person>().unwrap()), Verdict::Keep);
+    assert_eq!(judged(Models::new().define::<v2::Person>().unwrap().reads_older::<v2::Person>()), Verdict::Migrate);
+    assert_eq!(judged(Models::new().define::<v4::Person>().unwrap()), Verdict::Refuse);
     let _ = std::fs::remove_dir_all(dir);
 }

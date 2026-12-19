@@ -23,11 +23,11 @@ pub fn fewest_first(products: &mut [Product]) {
 // ANCHOR_END: low
 
 // ANCHOR: sold
-/// How many of product `code` the `orders` bought, over all their lines.
-pub fn sold(code: &str, orders: &[Order]) -> u32 {
+/// How many of product `id` the `orders` bought, over all their lines.
+pub fn sold(id: u64, orders: &[Order]) -> u32 {
     let lines = orders.iter().flat_map(|order| &order.lines);
     lines
-        .filter(|line| line.product.key() == code)
+        .filter(|line| *line.product.key() == id)
         .map(|line| line.quantity)
         .sum()
 }

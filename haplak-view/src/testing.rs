@@ -119,12 +119,16 @@ pub struct LiveClient {
     tree: ClientTree,
     title: Option<String>,
     url: String,
+    /// The URLs before it, as the browser's "back" would visit them.
+    history: Vec<String>,
     /// What pushes asked for, since the last call.
     pushed: Option<Outcome>,
     /// A pushed `live_redirect` not yet followed, with its flash token.
     to_follow: Option<(String, Option<String>)>,
     /// The next file's ref (counted for the whole page, as the client does).
     next_file: u64,
+    /// Events pushed for the page's hooks, not yet taken.
+    events: Vec<(String, Value)>,
 }
 
 impl LiveClient {
@@ -161,9 +165,11 @@ impl LiveClient {
             tree: ClientTree::new(json!({"s": [""]})),
             title: None,
             url: path.to_string(),
+            history: Vec::new(),
             pushed: None,
             to_follow: None,
             next_file: 0,
+            events: Vec::new(),
         };
         match c.join(json!({"url": format!("http://{addr}{path}")}), None).await? {
             Outcome::Stayed => Ok(c),
@@ -191,6 +197,19 @@ impl LiveClient {
     /// The path (and query) of the view now joined.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The URLs that "back" would visit, the last one first.
+    pub fn history(&self) -> impl Iterator<Item = &str> {
+        self.history.iter().rev().map(String::as_str)
+    }
+
+    /// Goes to another URL, which is added to the history unless `kind` is "replace".
+    fn went(&mut self, to: &str, kind: Option<&str>) {
+        let old = std::mem::replace(&mut self.url, to.to_string());
+        if kind != Some("replace") {
+            self.history.push(old);
+        }
     }
 
     fn take_ref(&mut self) -> String {
@@ -230,7 +249,7 @@ impl LiveClient {
             }
             "live_patch" => {
                 let to = m.payload["to"].as_str().unwrap_or("").to_string();
-                self.url = to.clone();
+                self.went(&to, m.payload["kind"].as_str());
                 self.pushed = Some(Outcome::Patched(to));
             }
             "redirect" => self.pushed = Some(Outcome::Redirected(m.payload["to"].as_str().unwrap_or("").into())),
@@ -238,11 +257,33 @@ impl LiveClient {
         }
     }
 
-    fn merge(&mut self, diff: Value) {
+    fn merge(&mut self, mut diff: Value) {
         if let Some(t) = diff.get("t").and_then(Value::as_str) {
             self.title = Some(t.to_string());
         }
+        self.keep_events(&mut diff);
         self.tree.merge(diff);
+    }
+
+    /// Takes the hooks' events (`e`) out of a render or diff.
+    fn keep_events(&mut self, diff: &mut Value) {
+        let Some(Value::Array(events)) = diff.as_object_mut().and_then(|d| d.remove("e")) else { return };
+        for e in events {
+            if let Some(name) = e[0].as_str() {
+                self.events.push((name.to_string(), e[1].clone()));
+            }
+        }
+    }
+
+    /// The events pushed for the page's hooks since this was last asked.
+    pub fn take_events(&mut self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// What a hook's `pushEvent(event, payload)` sends.
+    pub async fn hook(&mut self, event: &str, payload: Value) -> Result<Outcome, String> {
+        let resp = self.call("event", json!({"type": "hook", "event": event, "value": payload})).await?;
+        self.settle(resp).await
     }
 
     /// Sends `event` and waits for its reply, merging pushes meanwhile.
@@ -288,7 +329,8 @@ impl LiveClient {
             }
             let resp = &m.payload["response"];
             if m.payload["status"] == "ok" {
-                let rendered = resp["rendered"].clone();
+                let mut rendered = resp["rendered"].clone();
+                self.keep_events(&mut rendered);
                 self.title = rendered.get("t").and_then(Value::as_str).map(String::from);
                 self.tree = ClientTree::new(rendered);
                 return Ok(Outcome::Stayed);
@@ -318,7 +360,7 @@ impl LiveClient {
         let full = format!("http://{}{to}", self.addr);
         match self.join(json!({"redirect": full}), flash).await? {
             Outcome::Stayed => {
-                self.url = to.to_string();
+                self.went(to, None);
                 Ok(Outcome::Navigated(to.to_string()))
             }
             other => Ok(other),
@@ -338,7 +380,7 @@ impl LiveClient {
             return Ok(Outcome::Redirected(to.into()));
         }
         if let Some(to) = resp["live_patch"]["to"].as_str() {
-            self.url = to.to_string();
+            self.went(to, resp["live_patch"]["kind"].as_str());
             return Ok(Outcome::Patched(to.into()));
         }
         if let Some((to, flash)) = self.to_follow.take() {
@@ -382,7 +424,7 @@ impl LiveClient {
         if resp["link_redirect"] == true {
             return self.follow(to, None).await;
         }
-        self.url = to.to_string();
+        self.went(to, None);
         self.settle(resp).await.map(|o| if o == Outcome::Stayed { Outcome::Patched(to.into()) } else { o })
     }
 

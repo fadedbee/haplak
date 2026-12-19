@@ -98,11 +98,20 @@ The app says it has them, beside its models and messages:
 4. The shop's settings: `Settings`' fields become flags of the shop's binary, and fields of
    the config file's `"app"` object.
 
-and the router reads them once, as the node starts, into the shop's state, where the stock
-page and the daily report find them (`app.settings.low_stock`):
+and the router reads them, as the node starts, into the shop's state, where the stock page
+finds them (`app.settings.low_stock`):
 
 ```{.rust include="ch19/src/lib.rs" anchor="read_settings"}
 ```
+
+and for the daily report, which is scheduled for the hour they give:
+
+```{.rust include="ch19/src/background.rs" anchor="schedule"}
+```
+
+The report's row (Chapter 10) holds its next time, so a new hour has to move it. Each node now
+does that as it starts, unless the time has already passed: then a report is owed, and goes
+out first.
 
 `haplak::clap` is clap, re-exported, so the shop still depends on `haplak` alone. A test
 runs the shop's own binary, to check the order things are taken in:

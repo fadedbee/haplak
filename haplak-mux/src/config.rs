@@ -4,6 +4,7 @@
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, FromArgMatches};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +45,11 @@ pub struct MuxConfig {
     /// The host's ssh port, which the firewall lets in.
     #[arg(long, value_name = "PORT", default_value_t = 22)]
     pub ssh_port: u16,
+    /// Where to listen for each public port apps claim, unless systemd passes the sockets
+    /// (`{"25": "127.0.0.1:2525"}`): for development and tests, in the file only.
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub listen_ports: BTreeMap<u16, SocketAddr>,
 }
 
 /// The fallback backends: each optional.
@@ -112,12 +118,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("haplak-mux-config-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config.json");
-        std::fs::write(&file, r#"{"fallback": {"https": "127.0.0.1:8443", "http": "127.0.0.1:8080", "dns": null}, "sniff_timeout_ms": 100}"#).unwrap();
+        std::fs::write(&file, r#"{"fallback": {"https": "127.0.0.1:8443", "http": "127.0.0.1:8080", "dns": null}, "sniff_timeout_ms": 100, "listen_ports": {"25": "127.0.0.1:2525"}}"#).unwrap();
         let m = Cli::command().get_matches_from(["mux", "--fallback-http", "127.0.0.1:9090", "--dns-timeout-ms", "7"]);
         let c = MuxConfig::from_matches(&file, &m).unwrap();
         assert_eq!(c.fallback.https, Some("127.0.0.1:8443".parse().unwrap()), "the file's");
         assert_eq!(c.fallback.http, Some("127.0.0.1:9090".parse().unwrap()), "the flag's");
         assert_eq!((c.sniff_timeout_ms, c.dns_timeout_ms, c.listen_https.port()), (100, 7, 443));
+        assert_eq!(c.listen_ports.get(&25), Some(&"127.0.0.1:2525".parse().unwrap()), "kept beside the flags");
         let none = MuxConfig::from_matches(&dir.join("absent.json"), &Cli::command().get_matches_from(["mux"])).unwrap();
         assert_eq!(none, MuxConfig::default());
         let _ = std::fs::remove_dir_all(&dir);

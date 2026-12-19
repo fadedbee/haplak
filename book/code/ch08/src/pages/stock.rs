@@ -59,15 +59,15 @@ impl LiveView<App> for Stock {
         event: &str,
         params: &Params,
     ) {
-        let code = params.value("code").to_string();
+        let id: u64 = params.value("product").parse().unwrap_or(0);
         let db = ctx.state().db.clone();
         let changed = match event {
             "adjust" => {
                 let by: i32 = params.value("by").parse().unwrap_or(0);
-                adjust(&db, code, by).await
+                adjust(&db, id, by).await
             }
-            "discontinue" => discontinue(&db, code, true).await,
-            "bring-back" => discontinue(&db, code, false).await,
+            "discontinue" => discontinue(&db, id, true).await,
+            "bring-back" => discontinue(&db, id, false).await,
             _ => return,
         };
         match changed {
@@ -88,13 +88,9 @@ impl LiveView<App> for Stock {
 
 /// Changes a product's stock by `by`: never below none, and never above
 /// none while it's discontinued.
-async fn adjust(
-    db: &Arc<Database>,
-    code: String,
-    by: i32,
-) -> Result<(), Error> {
+async fn adjust(db: &Arc<Database>, id: u64, by: i32) -> Result<(), Error> {
     db.write_async(move |tx| {
-        let found = tx.get::<Product, _>(&code)?;
+        let found = tx.get::<Product, _>(&id)?;
         let Some(mut product) = found else {
             let missing = msg!("app-no-such-product");
             return Err(Error::Refused(missing));
@@ -120,11 +116,11 @@ async fn adjust(
 /// Discontinues a product, if none is left anywhere; or brings it back.
 async fn discontinue(
     db: &Arc<Database>,
-    code: String,
+    id: u64,
     discontinued: bool,
 ) -> Result<(), Error> {
     db.write_async(move |tx| {
-        let found = tx.get::<Product, _>(&code)?;
+        let found = tx.get::<Product, _>(&id)?;
         let Some(mut product) = found else {
             let missing = msg!("app-no-such-product");
             return Err(Error::Refused(missing));

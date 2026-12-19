@@ -1,3 +1,6 @@
-# The cluster's secrets: keep them out of the repository.
+# The cluster's secrets: keep them out of the repository. (The directories are
+# deploy.sh wipe's: the new secrets while it runs, and the old ones after.)
 /secret
 /node-secret
+/wipe/
+/before-wipe/

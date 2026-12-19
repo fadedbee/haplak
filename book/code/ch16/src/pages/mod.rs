@@ -10,7 +10,6 @@ mod picture;
 mod product;
 mod product_form;
 mod product_list;
-pub(crate) use product_list::still_sold;
 mod search;
 mod stock;
 

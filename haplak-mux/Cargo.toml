@@ -1,6 +1,6 @@
 [package]
 name = "haplak-mux"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "Many clustered Haplak apps on one host: owns ports 443, 80 and 53, and forwards each connection or query to the right app node by TLS SNI, HTTP Host or DNS name, decrypting nothing"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
-haplak-config = { path = "../haplak-config", version = "0.1.0" }
+haplak-config = { path = "../haplak-config", version = "0.2.0" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 socket2 = "0.6.5"

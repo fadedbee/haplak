@@ -117,19 +117,22 @@ impl Template for FormProblem<'_> {
     }
 }
 
-/// `<.flash_group flash={@flash}/>`: the `info` and `error` flash, each
-/// cleared when clicked (by the built-in `lv:clear-flash` event).
+/// `<.flash_group flash={@flash}/>`: the `info` and `error` flash, then any of another kind
+/// (whose class it is), each cleared when clicked (by the built-in `lv:clear-flash` event).
 pub struct FlashGroup<'a> {
     pub flash: &'a Flash,
 }
 
 impl Template for FlashGroup<'_> {
     fn render(&self, lang: &Lang) -> Rendered {
-        const S: &[&str] = &["", "", ""];
+        const S: &[&str] = &["", "", "", ""];
+        const OTHER: &[&str] = &["<p class=\"", "\" role=\"status\" phx-click=\"lv:clear-flash\" phx-value-key=\"", "\">", "</p>", ""];
         const INFO: &[&str] = &["<p class=\"info\" role=\"status\" phx-click=\"lv:clear-flash\" phx-value-key=\"info\">", "</p>"];
         const ERROR: &[&str] = &["<p class=\"error\" role=\"alert\" phx-click=\"lv:clear-flash\" phx-value-key=\"error\">", "</p>"];
         let one = |statics, m: Option<&Message>| m.map_or_else(nothing, |m| Dynamic::Nested(Rendered::new(statics, vec![Dynamic::Text(escape(&lang.t(m)))])));
-        Rendered::new(S, vec![one(INFO, self.flash.info()), one(ERROR, self.flash.error())])
+        let text = |t: &str| Dynamic::Text(escape(t));
+        let others = self.flash.others().rev().fold(nothing(), |after, (kind, m)| Dynamic::Nested(Rendered::new(OTHER, vec![text(kind), text(kind), text(&lang.t(m)), after])));
+        Rendered::new(S, vec![one(INFO, self.flash.info()), one(ERROR, self.flash.error()), others])
     }
 }
 
@@ -168,6 +171,10 @@ mod tests {
     fn the_flash_group_shows_each_kind() {
         let mut flash = Flash::new();
         assert_eq!(FlashGroup { flash: &flash }.render(&Lang::default()).to_html(), "");
+        flash.put("notice", Message::new("Another kind"));
+        let other = r#"<p class="notice" role="status" phx-click="lv:clear-flash" phx-value-key="notice">Another kind</p>"#;
+        assert_eq!(FlashGroup { flash: &flash }.render(&Lang::default()).to_html(), other);
+        flash.clear("notice");
         flash.put("info", Message::new("Saved & done"));
         let html = FlashGroup { flash: &flash }.render(&Lang::default()).to_html();
         assert_eq!(html, r#"<p class="info" role="status" phx-click="lv:clear-flash" phx-value-key="info">Saved &amp; done</p>"#);

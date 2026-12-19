@@ -52,17 +52,17 @@ async fn every_product_is_on_exactly_one_page() {
             {
                 let description = String::new();
                 let (code, name) = (code.to_string(), name.to_string());
-                let cup = Product {
+                tx.insert_serial(|id| Product {
+                    id,
                     code,
                     name,
                     price_pence: 1950,
                     stock: 1,
                     description,
                     picture: None,
-                    added_ms: 0,
+                    added_at: None,
                     discontinued: false,
-                };
-                tx.insert(cup)?;
+                })?;
             }
             Ok(())
         })
@@ -116,7 +116,7 @@ async fn search_finds_words_and_follows_changes() {
         ("stock", "20"),
         ("description", "For drying cups."),
     ];
-    let edit = "/admin/products/linen-tea-towel/edit";
+    let edit = "/admin/products/8/edit";
     let mut form = LiveClient::connect(addr, edit, Some(&staff)).await;
     form.as_mut()
         .unwrap()

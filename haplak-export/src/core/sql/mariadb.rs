@@ -28,6 +28,7 @@ pub fn column_type(kind: &Kind, keyed: bool) -> String {
         Kind::Bytes if keyed => "VARBINARY(3072)".into(),
         Kind::Bytes => "LONGBLOB".into(),
         Kind::Time => "DATETIME(6)".into(),
+        Kind::Date => "DATE".into(),
         Kind::Commitment => "CHAR(64)".into(),
     }
 }
@@ -52,6 +53,7 @@ pub fn literal(cell: &Cell, _kind: &Kind, keyed: bool) -> Result<String, String>
         Cell::Text(s) | Cell::Json(s) => string(s, keyed)?,
         Cell::Bytes(b) => format!("X'{}'", hex(b)),
         Cell::Time(t) => format!("'{}'", time_text(*t)),
+        Cell::Date(d) => format!("'{d}'"),
     })
 }
 

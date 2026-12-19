@@ -6,15 +6,15 @@ use crate::models::{Product, Word};
 use haplak::db::{Error, Tx};
 use std::collections::BTreeSet;
 
-/// A product's index keys: each of its words, with its code.
-fn keys(product: &Product) -> BTreeSet<(String, String)> {
+/// A product's index keys: each of its words, with its id.
+fn keys(product: &Product) -> BTreeSet<(String, u64)> {
     // A discontinued product isn't found: it has no words.
     if product.discontinued {
         return BTreeSet::new();
     }
     let text = format!("{} {}", product.name, product.description);
     let words = words(&text).into_iter();
-    words.map(|word| (word, product.code.clone())).collect()
+    words.map(|word| (word, product.id)).collect()
 }
 
 // ANCHOR: index
@@ -46,21 +46,21 @@ pub fn reindex(
 // ANCHOR: find
 /// The products with a word starting with each word of `query`, by name.
 pub fn find(tx: &mut Tx, query: &str) -> Result<Vec<Product>, Error> {
-    let mut codes: Option<BTreeSet<String>> = None;
+    let mut ids: Option<BTreeSet<u64>> = None;
     for word in words(query) {
         let (from, to) = prefix_range(&word);
-        let range = (from, String::new())..(to, String::new()); // <1>
+        let range = (from, 0)..(to, 0); // <1>
         let rows = tx.range::<Word>(range)?;
-        let found: BTreeSet<String> =
+        let found: BTreeSet<u64> =
             rows.into_iter().map(|w| w.key.1).collect();
-        codes = Some(match codes {
+        ids = Some(match ids {
             None => found,
             Some(before) => &before & &found, // <2>
         });
     }
     let mut products = Vec::new();
-    for code in codes.unwrap_or_default() {
-        if let Some(product) = tx.get::<Product, _>(&code)? {
+    for id in ids.unwrap_or_default() {
+        if let Some(product) = tx.get::<Product, _>(&id)? {
             products.push(product);
         }
     }

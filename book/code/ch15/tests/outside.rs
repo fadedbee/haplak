@@ -35,9 +35,10 @@ async fn the_api_pages_through_the_catalogue() {
     assert_eq!(second["products"].as_array().unwrap().len(), 4);
     assert!(second["next"].is_null());
 
-    let (_, teapot) = get("/api/products/brown-betty-4".into()).await;
+    let (_, teapot) = get("/api/products/1".into()).await;
     assert_eq!(teapot.unwrap()["price_pence"], 2400);
-    assert_eq!(get("/api/products/coffee-maker".into()).await.0, 404);
+    assert_eq!(get("/api/products/99".into()).await.0, 404);
+    assert_eq!(get("/api/products/coffee-maker".into()).await.0, 400);
     cluster.stop().await;
 }
 // ANCHOR_END: api
@@ -51,7 +52,7 @@ async fn the_sitemap_and_feed_name_every_product_and_the_newest() {
         .await
         .unwrap()
         .body;
-    let teapot = format!("<loc>http://{addr}/products/brown-betty-4</loc>");
+    let teapot = format!("<loc>http://{addr}/products/1</loc>");
     assert!(map.contains(&teapot), "{map}");
 
     // A new product: first in the feed.

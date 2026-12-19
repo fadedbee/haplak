@@ -1,21 +1,22 @@
 //! [`Auth`]: what the pages and routes share, and what they do: logging in, registering,
 //! renaming, changing a password, and ending every session of a user. Managing users and
 //! sign-ups, and invitations, are in [`crate::admin`]; email addresses and password resets
-//! in [`crate::email`]; codes from an authenticator app in `two_factor` (with the `totp`
+//! in [`crate::email`]; recovery addresses and admins' one-time links in [`crate::recovery`]
+//! and [`crate::links`]; codes from an authenticator app in `two_factor` (with the `totp`
 //! feature).
 
 use crate::core::budget::Budget;
 use crate::core::checks::{check_password, parse_email, parse_username};
 use crate::core::lockout::Lockout;
-use crate::core::models::{AuthSettings, InviteUsed, SETTINGS_ID, TwoFactor, User, UserIndex};
+use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, PasswordLinkIndex, Recovery, SETTINGS_ID, TwoFactor, User, UserIndex};
 use crate::core::paths;
 use crate::hash::{hash_password, verify_password};
-use haplak_db::{Committed, Database, Error, Freshness, Id, Model, Tx};
+use haplak_db::{ClusterTime, Committed, Database, Error, Freshness, Id, Model, Ref, Tx};
 use haplak_view::core::token::Signer;
 use haplak_view::{I18n, Message, Network, Rate, Refusal, Session, SessionCookie, msg};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// The session keys: the logged-in user's id, the slot of a write they have seen (a token
 /// for `Freshness::AtLeast`, so every node knows them at once), and the session generation
@@ -23,16 +24,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const USER_KEY: &str = "user";
 pub const AT_KEY: &str = "at";
 pub const GEN_KEY: &str = "gen";
+/// When the session's user registered (ms): with the id, it says which registration the
+/// session belongs to. Ids are never reused within a database, but one that was started
+/// afresh, or restored from an older backup, gives them out again, and a session from before
+/// must not log its holder in as whoever has the id now.
+pub const REGISTERED_KEY: &str = "reg";
 /// A login waiting for its second factor: the user's id, and when their password was
 /// checked (ms). Not a login: no page counts it as one.
 pub const PENDING_KEY: &str = "pending";
 pub const PENDING_AT_KEY: &str = "pending_at";
 
 /// How long a login may wait for its code.
-pub const PENDING_MS: u64 = 5 * 60_000;
+pub const PENDING: Duration = Duration::from_secs(5 * 60);
 
-fn generation(session: &Session) -> u64 {
-    session.get(GEN_KEY).and_then(|g| g.parse().ok()).unwrap_or(0)
+/// Whether `session`, which carries `user`'s id, is theirs and hasn't been ended (see
+/// [`User::accepts`]). One that doesn't say when its user registered is refused.
+fn accepts(user: &User, session: &Session) -> bool {
+    let number = |key| session.get(key).and_then(|v| v.parse::<u64>().ok());
+    number(REGISTERED_KEY).is_some_and(|registered| user.accepts(ClusterTime::from_unix_ms(registered), number(GEN_KEY).unwrap_or(0)))
 }
 
 /// What people register with, and log in with. Whatever the mode, a user logs in with any
@@ -60,6 +69,12 @@ impl LoginWith {
     }
 }
 
+/// See [`AuthConfig::refuses_recovery`].
+pub type RefusesRecovery = fn(&mut Tx<'_>, &str) -> Result<bool, Error>;
+
+/// See [`AuthConfig::on_new_user`].
+pub type OnNewUser = fn(&mut Tx<'_>, &User) -> Result<(), Error>;
+
 /// How people get in, and the limits on them.
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
@@ -79,6 +94,23 @@ pub struct AuthConfig {
     /// Whether admins must log in with a code from an authenticator app (default `false`):
     /// until they set it up, admin pages send them to set it up. Needs the `totp` feature.
     pub admins_need_2fa: bool,
+    /// Whether reset links go to a recovery address, which each user may give and confirm,
+    /// instead of the address they log in with (default `false`). For an app whose login
+    /// address is a mailbox the user can't open without their password (a mail server): a
+    /// reset never goes there, and the login address isn't theirs to change. Needs email.
+    pub recovery_addresses: bool,
+    /// Refuses some recovery addresses (the app's own, say): `true` refuses. In the
+    /// transaction that sets one.
+    pub refuses_recovery: Option<RefusesRecovery>,
+    /// Whether an admin gives a new user, or one who lost their password, a link to choose
+    /// one themselves (default `false`: the admin chooses, or sees, a password, and tells
+    /// them). It works once, for a week, and the user is told it was made. There are no
+    /// invitation links then, as people are added by name.
+    pub password_links: bool,
+    /// What else the app writes as a user is added, in the same transaction, however they
+    /// are (registering, joining, added by an admin, or the first user): a profile, say. Its
+    /// refusal (`haplak_db::refused`) refuses the user.
+    pub on_new_user: Option<OnNewUser>,
     /// Everyone who registers themselves or through an invitation, across the whole cluster
     /// (default 25 at once, then 100 a day).
     pub signup_budget: Budget,
@@ -112,6 +144,10 @@ impl Default for AuthConfig {
             users_register: false,
             invitations: false,
             admins_need_2fa: false,
+            recovery_addresses: false,
+            refuses_recovery: None,
+            password_links: false,
+            on_new_user: None,
             signup_budget: Budget::new(25, 100),
             base_url: None,
             app_name: "Haplak".into(),
@@ -223,33 +259,42 @@ impl Registration {
 
 /// The settings as recorded, or as `AuthConfig` says until an admin changes them.
 pub(crate) fn settings_in(tx: &mut Tx, open_signup: bool) -> Result<AuthSettings, Error> {
-    Ok(tx.get(&SETTINGS_ID)?.unwrap_or(AuthSettings { id: SETTINGS_ID, open_signup, signups_until_ms: 0 }))
+    Ok(tx.get(&SETTINGS_ID)?.unwrap_or(AuthSettings { id: SETTINGS_ID, open_signup, signups_until: ClusterTime::from_unix_ms(0) }))
 }
 
 /// Charges a sign-up to the cluster's budget, in the registering transaction; if `own`
 /// (registering oneself), sign-ups must be open.
-pub(crate) fn charge_signup(tx: &mut Tx, config: &AuthConfig, own: bool, now: u64) -> Result<(), Error> {
+pub(crate) fn charge_signup(tx: &mut Tx, config: &AuthConfig, own: bool, now: ClusterTime) -> Result<(), Error> {
     let mut s = settings_in(tx, config.open_signup)?;
     if own && !s.open_signup {
         return Err(haplak_db::refused("auth-registration-closed"));
     }
-    s.signups_until_ms = config.signup_budget.charge(s.signups_until_ms, now).map_err(|_| haplak_db::refused("auth-signups-busy"))?;
+    s.signups_until = config.signup_budget.charge(s.signups_until, now).map_err(|_| haplak_db::refused("auth-signups-busy"))?;
     tx.put(s)
 }
 
-/// Inserts a new user, numbered by the database: `user`, with the next id.
-pub(crate) fn insert_user(tx: &mut Tx, user: &User) -> Result<User, Error> {
-    tx.insert_serial(|id| User { id, ..user.clone() })
+/// Inserts a new user, numbered by the database: `user`, with the next id, and what else the
+/// app adds for them.
+pub(crate) fn insert_user(tx: &mut Tx, config: &AuthConfig, user: &User) -> Result<User, Error> {
+    let user = tx.insert_serial(|id| User { id, ..user.clone() })?;
+    if let Some(add) = config.on_new_user {
+        add(tx, &user)?;
+    }
+    Ok(user)
 }
 
 /// Removes user `id` and everything haplak-auth keeps about them, in `tx`: their two-factor
-/// login, their account (with its address; every session ends), and the emails about them
-/// not yet sent. Rows of the app's own that refer to them are the app's to deal with first
+/// login, their recovery address, the links made for them, their account (with its address;
+/// every session ends), and the emails about them not yet sent. Rows of the app's own that refer to them are the app's to deal with first
 /// (a `Ref<User>` refuses the removal; an `Option<Ref<User>>` is cleared). The user, if
 /// there was one.
 pub fn remove_user(tx: &mut Tx, id: u64) -> Result<Option<User>, Error> {
-    if tx.get::<User, _>(&id)?.is_none() {
-        return Ok(None);
+    let Some(user) = tx.get::<User, _>(&id)? else { return Ok(None) };
+    if tx.get::<Recovery, _>(&id)?.is_some() {
+        tx.delete::<Recovery, _>(&id)?;
+    }
+    for link in tx.all_by(PasswordLinkIndex::account, &Ref::of(&user))? {
+        tx.delete::<PasswordLink, _>(&link.id)?;
     }
     if tx.get::<TwoFactor, _>(&id)?.is_some() {
         tx.delete::<TwoFactor, _>(&id)?;
@@ -259,14 +304,10 @@ pub fn remove_user(tx: &mut Tx, id: u64) -> Result<Option<User>, Error> {
     Ok(Some(user))
 }
 
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
 impl Auth {
     /// `secret` must be the one the app gives `Live::new` (the CSRF tokens' key).
     pub fn new(db: Arc<Database>, sessions: SessionCookie, secret: &[u8], config: AuthConfig) -> Auth {
-        let lockout = Mutex::new(Lockout::new(config.lockout_failures, config.lockout_ms));
+        let lockout = Mutex::new(Lockout::new(config.lockout_failures, Duration::from_millis(config.lockout_ms)));
         Auth { db, sessions, secret: secret.to_vec(), signer: Signer::new(secret), config, lockout, mail: None }
     }
 
@@ -290,6 +331,9 @@ impl Auth {
     pub async fn start(&self) -> Result<Option<String>, Error> {
         if self.config.login_with != LoginWith::Username && !self.mail_enabled() {
             return Err(Error::Invalid("AuthConfig::login_with needs email: call Auth::with_mail".into()));
+        }
+        if self.config.recovery_addresses && !self.mail_enabled() {
+            return Err(Error::Invalid("AuthConfig::recovery_addresses needs email: call Auth::with_mail".into()));
         }
         if self.config.admins_need_2fa && !cfg!(feature = "totp") {
             return Err(Error::Invalid("AuthConfig::admins_need_2fa needs haplak-auth's totp feature (haplak's auth-totp)".into()));
@@ -338,7 +382,7 @@ impl Auth {
     pub async fn attempt_login(&self, client: Option<IpAddr>, identifier: &str, password: &str) -> Result<Login, Error> {
         let net = client.map(Network::of);
         if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, now_ms()).is_some()
+            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
         {
             return Ok(Login::LockedOut);
         }
@@ -367,6 +411,24 @@ impl Auth {
         self.failed(net)
     }
 
+    /// Whether failed logins from `client`'s network have locked it out, for an app that checks
+    /// passwords of its own (a protocol's, say): it should refuse without looking, and tell
+    /// [`Auth::note_login`] how each attempt went.
+    pub fn locked_out(&self, client: IpAddr) -> bool {
+        self.lockout.lock().unwrap().locked(Network::of(client), self.db.now()).is_some()
+    }
+
+    /// Counts an attempt to log in that the app itself checked, with those on the login page.
+    /// Whether the network is now locked out.
+    pub fn note_login(&self, client: IpAddr, succeeded: bool) -> bool {
+        let (net, mut lockout) = (Network::of(client), self.lockout.lock().unwrap());
+        if succeeded {
+            lockout.succeeded(net);
+            return false;
+        }
+        lockout.failed(net, self.db.now()).is_some()
+    }
+
     /// Whether user `id` logs in with a code (a confirmed two-factor login), as the cluster
     /// has it now.
     pub async fn has_two_factor(&self, id: u64) -> Result<bool, Error> {
@@ -386,7 +448,7 @@ impl Auth {
 
     pub(crate) fn failed(&self, net: Option<Network>) -> Result<Login, Error> {
         if let Some(n) = net
-            && self.lockout.lock().unwrap().failed(n, now_ms()).is_some()
+            && self.lockout.lock().unwrap().failed(n, self.db.now()).is_some()
         {
             return Ok(Login::LockedOut);
         }
@@ -397,6 +459,18 @@ impl Auth {
     /// hashed (slow, and salted at random, so done before the write, whose closure may run
     /// more than once). No id yet.
     pub(crate) async fn new_user(&self, r: &Registration) -> Result<User, Refused> {
+        let mut user = self.named_user(r)?;
+        check_password(&r.password).map_err(Refused::Invalid)?;
+        if r.password != r.confirm {
+            return Err(Refused::Invalid(msg!("auth-passwords-differ")));
+        }
+        user.password_hash = hash(&r.password).await?;
+        Ok(user)
+    }
+
+    /// A new user from the identifiers typed, as the login mode asks, checked; with no
+    /// password yet, and no id.
+    pub(crate) fn named_user(&self, r: &Registration) -> Result<User, Refused> {
         let (ask_name, ask_email) = self.config.login_with.asks();
         let typed_name = r.username.trim();
         let typed_email = r.email.trim();
@@ -405,13 +479,9 @@ impl Auth {
         if username.is_none() && email.is_none() {
             return Err(Refused::Invalid(msg!("auth-identifier-needed")));
         }
-        check_password(&r.password).map_err(Refused::Invalid)?;
-        if r.password != r.confirm {
-            return Err(Refused::Invalid(msg!("auth-passwords-differ")));
-        }
         // The display name as typed; in username mode, the username as typed.
         let display = if self.config.login_with == LoginWith::Username { typed_name.to_string() } else { r.display_name.trim().to_string() };
-        let mut user = User::new(username.as_deref(), &display, hash(&r.password).await?, now_ms());
+        let mut user = User::new(username.as_deref(), &display, String::new(), self.db.now());
         user.email = email;
         Ok(user)
     }
@@ -425,12 +495,12 @@ impl Auth {
         }
         let user = self.new_user(r).await?;
         let confirmation = self.confirmation_parts(&user, mail);
-        let (config, now) = (self.config.clone(), now_ms());
+        let (config, now) = (self.config.clone(), self.db.now());
         let written = self
             .db
             .write_async(move |tx| {
                 charge_signup(tx, &config, true, now)?;
-                let user = insert_user(tx, &user)?;
+                let user = insert_user(tx, &config, &user)?;
                 if let Some(c) = &confirmation {
                     c.queue(tx, &user)?;
                 }
@@ -476,7 +546,7 @@ impl Auth {
     pub async fn change_password(&self, client: Option<IpAddr>, id: u64, current: &str, password: &str, confirm: &str) -> Result<Committed<User>, Refused> {
         let net = client.map(Network::of);
         if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, now_ms()).is_some()
+            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
         {
             return Err(Refused::LockedOut);
         }
@@ -516,7 +586,7 @@ impl Auth {
     pub async fn check_password(&self, client: Option<IpAddr>, id: u64, password: &str) -> Result<(), Refused> {
         let net = client.map(Network::of);
         if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, now_ms()).is_some()
+            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
         {
             return Err(Refused::LockedOut);
         }
@@ -555,28 +625,44 @@ impl Auth {
         let mut kept = session.clone();
         kept.remove(PENDING_KEY);
         kept.remove(PENDING_AT_KEY);
-        self.sessions.put_keeping(&kept, &[(USER_KEY, &user.id.to_string()), (GEN_KEY, &user.session_generation.to_string()), (AT_KEY, &at.to_string())])
+        self.sessions.put_keeping(
+            &kept,
+            &[
+                (USER_KEY, &user.id.to_string()),
+                (REGISTERED_KEY, &user.registered_at.unix_ms().to_string()),
+                (GEN_KEY, &user.session_generation.to_string()),
+                (AT_KEY, &at.to_string()),
+            ],
+        )
     }
 
     /// The `Set-Cookie` header for a login waiting for `user`'s code: not logged in (any
     /// login the session had is over).
     pub fn pending_cookie(&self, session: &Session, user: &User) -> [(axum::http::HeaderName, String); 1] {
         let mut kept = session.clone();
-        for k in [USER_KEY, GEN_KEY, AT_KEY] {
+        for k in [USER_KEY, REGISTERED_KEY, GEN_KEY, AT_KEY] {
             kept.remove(k);
         }
-        self.sessions.put_keeping(&kept, &[(PENDING_KEY, &user.id.to_string()), (PENDING_AT_KEY, &now_ms().to_string()), (GEN_KEY, &user.session_generation.to_string())])
+        self.sessions.put_keeping(
+            &kept,
+            &[
+                (PENDING_KEY, &user.id.to_string()),
+                (PENDING_AT_KEY, &self.db.now().unix_ms().to_string()),
+                (REGISTERED_KEY, &user.registered_at.unix_ms().to_string()),
+                (GEN_KEY, &user.session_generation.to_string()),
+            ],
+        )
     }
 
     /// The user a login waiting for a code is for, if it hasn't expired (or been ended).
     pub fn pending(&self, session: &Session) -> Option<u64> {
         let id = session.get(PENDING_KEY)?.parse().ok()?;
-        let at: u64 = session.get(PENDING_AT_KEY)?.parse().ok()?;
-        if now_ms().saturating_sub(at) > PENDING_MS {
+        let at = ClusterTime::from_unix_ms(session.get(PENDING_AT_KEY)?.parse().ok()?);
+        if self.db.now().since(at) > PENDING {
             return None;
         }
         match self.local(id) {
-            Some(u) if !u.accepts(generation(session)) => None,
+            Some(u) if !accepts(&u, session) => None,
             _ => Some(id),
         }
     }
@@ -592,7 +678,7 @@ impl Auth {
     pub fn signed_in(&self, session: &Session) -> Option<Id<User>> {
         let id = Self::session_user(session)?;
         match self.local(id) {
-            Some(u) if !u.accepts(generation(session)) => None,
+            Some(u) if !accepts(&u, session) => None,
             _ => Some(Id::new(id)),
         }
     }
@@ -600,7 +686,7 @@ impl Auth {
     /// The session's user, as this node's copy has them (`None` if it has no copy yet, or the
     /// session has been ended): quick and synchronous, for layouts deciding what to show.
     pub fn current(&self, session: &Session) -> Option<User> {
-        self.local(Self::session_user(session)?).filter(|u| u.accepts(generation(session)))
+        self.local(Self::session_user(session)?).filter(|u| accepts(u, session))
     }
 
     fn local(&self, id: u64) -> Option<User> {
@@ -618,7 +704,7 @@ impl Auth {
     pub async fn user(&self, session: &Session) -> Option<User> {
         let id = Self::session_user(session)?;
         let at = session.get(AT_KEY).and_then(|a| a.parse().ok()).unwrap_or(0);
-        self.find(id, Freshness::AtLeast(at)).await.ok().flatten().filter(|u| u.accepts(generation(session)))
+        self.find(id, Freshness::AtLeast(at)).await.ok().flatten().filter(|u| accepts(u, session))
     }
 
     pub(crate) fn csrf_valid(&self, token: &str) -> bool {

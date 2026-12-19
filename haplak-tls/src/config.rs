@@ -21,6 +21,9 @@ pub const LETS_ENCRYPT_STAGING: &str = "https://acme-staging-v02.api.letsencrypt
 pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 pub const DEFAULT_DNS_WAIT_MS: u64 = 30_000;
 pub const DEFAULT_RETRY_MS: u64 = 600_000;
+pub const DEFAULT_NAMES_DELAY_MS: u64 = 600_000;
+/// The most names a certificate may carry (Let's Encrypt's limit).
+pub const MAX_NAMES: usize = 100;
 
 /// Certificates from an ACME server for this node.  Every field but
 /// `agree_tos` has a default.
@@ -78,6 +81,10 @@ pub struct TlsConfig {
     /// each further failure, up to a day.
     #[cfg_attr(feature = "cli", arg(long = "tls-retry-ms", id = "tls_retry_ms", value_name = "MS", default_value_t = DEFAULT_RETRY_MS, requires = "tls"))]
     pub retry_ms: u64,
+    /// How long after the app changes the certificate's names to order one with them, so
+    /// that several changes make one order.
+    #[cfg_attr(feature = "cli", arg(long = "tls-names-delay-ms", id = "tls_names_delay_ms", value_name = "MS", default_value_t = DEFAULT_NAMES_DELAY_MS, requires = "tls"))]
+    pub names_delay_ms: u64,
 }
 
 impl Default for TlsConfig {
@@ -94,6 +101,7 @@ impl Default for TlsConfig {
             ca_file: None,
             dns_wait_ms: DEFAULT_DNS_WAIT_MS,
             retry_ms: DEFAULT_RETRY_MS,
+            names_delay_ms: DEFAULT_NAMES_DELAY_MS,
         }
     }
 }

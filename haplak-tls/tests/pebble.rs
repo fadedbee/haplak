@@ -153,6 +153,23 @@ fn every_node_gets_its_own_certificate_from_pebble() {
     let tls2 = haplak_tls::start(pebble.tls_config(&["www.cluster.example.com", "api.cluster.example.com"]), &n2.cfg, n2.node.as_ref().unwrap()).unwrap();
     assert!(tls2.has_certificate(), "the old certificate is served meanwhile");
     eventually(60, "node 2 serves api too", || handshake(&tls2, "api.cluster.example.com", &roots).is_ok());
+
+    // The app changes the names while running: several changes make one order, and a node
+    // that restarts keeps them.
+    let handle = tls2.handle();
+    handle.set_extra_names(&["one.cluster.example.com".into()]).unwrap();
+    handle.set_extra_names(&["one.cluster.example.com".into(), "TWO.cluster.example.com".into()]).unwrap();
+    assert!(handle.set_extra_names(&["bad name".into()]).is_err());
+    assert!(handle.set_extra_names(&(0..100).map(|i| format!("n{i}.cluster.example.com")).collect::<Vec<_>>()).unwrap_err().contains("at most 100"));
+    let count = |tls: &Tls| haplak_tls::store::Store::open(tls.state_dir()).unwrap().load().unwrap().unwrap().info.names.len();
+    let before = std::fs::read(dir.join("n2/tls/fullchain.pem")).unwrap();
+    eventually(60, "node 2 has a new certificate", || std::fs::read(dir.join("n2/tls/fullchain.pem")).unwrap() != before && count(&tls2) != 3);
+    assert_eq!(count(&tls2), 5, "www, api, node2, one and two, in one order");
+    assert!(handle.names().contains(&"two.cluster.example.com".to_string()));
+    handshake(&tls2, "two.cluster.example.com", &roots).expect("served without a restart");
+    tls2.shutdown();
+    let tls2 = haplak_tls::start(pebble.tls_config(&["www.cluster.example.com", "api.cluster.example.com"]), &n2.cfg, n2.node.as_ref().unwrap()).unwrap();
+    assert_eq!(tls2.names().len(), 5, "kept over the restart");
     n2.tls = Some(tls2);
 
     for n in nodes {

@@ -4,7 +4,7 @@
 use crate::core::checkout::order_lines;
 use crate::models::{Basket, Order, OrderLine};
 use haplak::auth::User;
-use haplak::db::{Database, Error, Freshness, Ref, Tx};
+use haplak::db::{AgreedTime, Database, Error, Freshness, Ref, Tx};
 use haplak::mail::Mail;
 use haplak::msg;
 use haplak::view::{Lang, Money, TextTemplate};
@@ -19,9 +19,8 @@ pub struct Placing {
     pub lines: Vec<OrderLine>,
     pub total_pence: u64,
     pub payment: String,
-    pub placed_ms: u64,
-    /// The confirmation: its id and time chosen, but not its text, which
-    /// names the order's number.
+    /// The confirmation: its id chosen, but not its text, which names the
+    /// order's number.
     pub confirmation: Mail,
     /// The confirmation's text, but for the number, in the customer's
     /// language.
@@ -49,12 +48,12 @@ pub async fn place(
                 customer: placing.customer,
                 lines: now,
                 total_pence: placing.total_pence,
-                placed_ms: placing.placed_ms,
+                placed_at: AgreedTime::on_commit(), // <4>
                 payment: placing.payment.clone(),
             })?;
-            tx.delete::<Basket, _>(&placing.basket)?; // <4>
-            let text = placing.text.render(order.id, &placing.lang); // <5>
-            placing.confirmation.text(&text).queue(tx)?; // <6>
+            tx.delete::<Basket, _>(&placing.basket)?; // <5>
+            let text = placing.text.render(order.id, &placing.lang); // <6>
+            placing.confirmation.text(&text).queue(tx)?; // <7>
             Ok(order)
         })
         .await?;

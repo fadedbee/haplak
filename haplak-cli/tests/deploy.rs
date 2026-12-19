@@ -48,7 +48,7 @@ fn deploy_init_writes_the_files_once() {
     let out = init(&dir, &[]);
     assert!(out.status.success(), "{}", text(&out));
     let deploy = dir.join("deploy/production");
-    for f in ["deploy.json", "n0/config.json", "n2/config.json", "deploy.sh", "README.md", ".gitignore", "secret", "node-secret"] {
+    for f in ["deploy.json", "n0/config.json", "n2/config.json", "deploy.sh", "host.sh", "README.md", ".gitignore", "secret", "node-secret"] {
         assert!(deploy.join(f).exists(), "no deploy/production/{f}");
     }
     let mode = |f: &str| std::fs::metadata(deploy.join(f)).unwrap().permissions().mode() & 0o777;
@@ -101,10 +101,60 @@ fn deploy_sh_dry_run_shows_each_hosts_commands() {
     assert!(out.status.success(), "{shown}");
     assert!(shown.contains("+ haplak package \n") || shown.contains("+ haplak package\n"), "{shown}");
     assert!(shown.contains("+ haplak package --mux"), "behind haplak-mux: {shown}");
-    assert!(shown.contains("deploy.sh: node 1, on 198.51.100.20 (aarch64-unknown-linux-musl)"), "{shown}");
-    assert!(shown.contains("+ scp -q target/haplak/shop-for-aarch64-unknown-linux-musl.deb deploy/production/n1/config.json deploy/production/secret"), "{shown}");
-    assert!(shown.contains("+ ssh -t 198.51.100.20 sudo sh .shop-deploy/install-shop-n1.sh"), "{shown}");
+    assert!(shown.contains("deploy.sh: checking node 1, on 198.51.100.20 (aarch64-unknown-linux-musl)"), "{shown}");
+    assert!(shown.contains("+ scp -q deploy/production/host.sh deploy/production/n1/config.json deploy/production/secret"), "{shown}");
+    assert!(shown.contains("+ scp -q target/haplak/shop-for-aarch64-unknown-linux-musl.deb 198.51.100.20:.shop-deploy/app.deb"), "{shown}");
+    for command in ["check", "install 198.51.100.20"] {
+        assert!(shown.contains(&format!("+ ssh -t 198.51.100.20 sudo sh .shop-deploy/host.sh {command}\n")), "{shown}");
+    }
     assert!(!shown.contains("node 0") && !shown.contains("node 2"), "node 1 only: {shown}");
+
+    // A wipe's shows its order: node 0 moves, then node 1 is the switch, then node 2.
+    let out = Command::new("bash").arg(dir.join("deploy/production/deploy.sh")).args(["wipe", "--dry-run"]).output().unwrap();
+    let shown = text(&out);
+    assert!(out.status.success(), "{shown}");
+    let steps: Vec<&str> = shown.lines().filter_map(|l| l.split_once("host.sh ").map(|(_, c)| c)).filter(|c| !c.starts_with("check") && !c.starts_with("deploy/")).collect();
+    assert_eq!(steps, ["contents", "swap 192.0.2.10", "swap 198.51.100.20", "release 192.0.2.10", "release 198.51.100.20", "swap 203.0.113.30", "release", "wait"], "{shown}");
+    assert!(!dir.join("deploy/production/wipe").exists(), "it changes nothing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deploy_sh_takes_nodes_by_name_or_number() {
+    let dir = app("names");
+    let mut args = vec!["deploy", "init", "--dir", dir.to_str().unwrap(), "--zone", "shop.example", "--acme", "none"];
+    args.extend(["--host", "192.0.2.10,ev", "--host", "198.51.100.20,1st", "--host", "203.0.113.30"]);
+    let out = haplak(&args);
+    assert!(out.status.success(), "{}", text(&out));
+    let run = |args: &[&str]| {
+        let out = Command::new("bash").arg(dir.join("deploy/production/deploy.sh")).arg("--dry-run").args(args).output().unwrap();
+        (out.status.success(), text(&out))
+    };
+    let deployed = |args: &[&str]| {
+        let (ok, shown) = run(args);
+        assert!(ok, "{args:?}: {shown}");
+        shown.lines().filter_map(|l| l.strip_prefix("deploy.sh: upgrading node ")).map(|l| l.split(" on ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(deployed(&[]), ["0 (ev),", "1 (1st),", "2,"]);
+    assert_eq!(deployed(&["ev"]), ["0 (ev),"]);
+    assert_eq!(deployed(&["EV"]), ["0 (ev),"]);
+    assert_eq!(deployed(&["1st"]), ["1 (1st),"], "a name, though it starts with a digit");
+    assert_eq!(deployed(&["2", "0"]), ["2,", "0 (ev),"], "in the order given");
+    for (arg, why) in [("ny", "no node ny"), ("3", "no node 3"), ("1a", "no node 1a"), ("08", "no node 08"), ("", "unknown argument"), ("--force", "unknown argument"), ("check", "comes first")] {
+        let (ok, shown) = run(&[arg]);
+        assert!(!ok && shown.contains(why) && !shown.contains("packaging"), "{arg:?}: {shown}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bad_name_is_refused_before_anything_is_written() {
+    let dir = app("bad-name");
+    for (host, why) in [("203.0.113.30,www", "already means"), ("203.0.113.30,new_york", "letters, digits"), ("203.0.113.30,EV", "two nodes are named ev")] {
+        let out = haplak(&["deploy", "init", "--dir", dir.to_str().unwrap(), "--zone", "shop.example", "--acme", "none", "--host", "192.0.2.10,ev", "--host", "198.51.100.20", "--host", host]);
+        assert!(!out.status.success() && text(&out).contains(why), "{host}: {}", text(&out));
+        assert!(!dir.join("deploy").exists(), "nothing written");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

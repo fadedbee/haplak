@@ -13,7 +13,7 @@
 //! watching, as long as the watch is made first.
 
 use crate::core::apply::Change;
-use crate::core::envelope::{KeyRange, TableId};
+use crate::core::envelope::{EntryRange, KeyRange, TableId};
 use crate::model::{decode, Model};
 use crate::Error;
 use std::marker::PhantomData;
@@ -29,8 +29,8 @@ pub const WATCH_CAPACITY: usize = 1024;
 pub(crate) enum Filter {
     /// Rows whose primary key is in the range.
     Rows(KeyRange),
-    /// Rows whose key in this secondary index is in the range, before or after the change.
-    Index(String, KeyRange),
+    /// Rows whose entry in this secondary index is in the range, before or after the change.
+    Index(String, EntryRange),
 }
 
 impl Filter {
@@ -39,7 +39,7 @@ impl Filter {
             Filter::Rows(range) => range.contains(&change.key),
             Filter::Index(index, range) => {
                 let rows = change.old.iter().chain(change.new.iter());
-                rows.flat_map(|r| &r.indexes).any(|ik| ik.index == *index && range.contains(&ik.key))
+                rows.flat_map(|r| &r.indexes).any(|ik| ik.index == *index && range.contains(&ik.key, &change.key))
             }
         }
     }

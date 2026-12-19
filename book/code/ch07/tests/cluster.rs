@@ -12,7 +12,7 @@ fn app() -> haplak::App {
 }
 
 /// The teapot's stock, as a page shows it.
-const FOUR_CUPS: &str = "/products/brown-betty-4";
+const FOUR_CUPS: &str = "/products/1";
 
 // ANCHOR: watch
 #[tokio::test(flavor = "multi_thread")]
@@ -41,6 +41,9 @@ async fn a_change_on_one_node_reaches_a_page_on_another() {
 // ANCHOR_END: watch
 
 // ANCHOR: fresh
+/// The cast-iron kettle's id: it's fourth in the first catalogue.
+const KETTLE: u64 = 4;
+
 /// Writes on node 0, then reads the same row on node 2 at once: 50 times
 /// for each freshness, counting the reads that missed the write, and
 /// timing them.
@@ -55,8 +58,7 @@ async fn how_fresh_each_kind_of_read_is() {
         for _ in 0..50 {
             let committed = n0
                 .write(|tx| {
-                    let mut kettle: Product =
-                        tx.get("cast-iron-kettle")?.unwrap();
+                    let mut kettle: Product = tx.get(&KETTLE)?.unwrap();
                     kettle.stock += 1;
                     let stock = kettle.stock;
                     tx.update(kettle)?;
@@ -71,8 +73,7 @@ async fn how_fresh_each_kind_of_read_is() {
             let started = Instant::now();
             let seen = n2
                 .read(freshness, |tx| {
-                    let kettle =
-                        tx.get::<Product, _>("cast-iron-kettle")?;
+                    let kettle = tx.get::<Product, _>(&KETTLE)?;
                     Ok(kettle.unwrap().stock)
                 })
                 .unwrap();

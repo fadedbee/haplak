@@ -66,7 +66,7 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
         if def.fields_hash.is_none() {
             return Err(Error::Refused(format!("{}: its definition was recorded before fingerprints existed: open the database once with this code, then export", codec.name)));
         }
-        let table = columns::table(codec.id, &codec.fields, def, opts.backup).map_err(Error::Refused)?;
+        let table = columns::table(codec.id, &codec.fields, &codec.indexes, def, opts.backup).map_err(Error::Refused)?;
         out.push(Selected { table, codec: codec.clone() });
     }
     // A reference to a serial table holds a key PostgreSQL keeps as BIGINT (an identity
@@ -427,7 +427,8 @@ impl<'m> ChangeRun<'m> {
             if !ok {
                 continue;
             }
-            let Ok(env) = Envelope::decode(cmd) else { continue };
+            // With agreed times filled in, as the applier did.
+            let Some(env) = Envelope::decode(cmd).ok().and_then(|e| e.stamped(ev.time).ok()) else { continue };
             if !env.define.is_empty() {
                 for effect in stop::on_define(&mut self.held, &self.exported, &env.define, ev.slot) {
                     match effect {
@@ -477,8 +478,10 @@ impl<'m> ChangeRun<'m> {
                 out.push_str(&sql::drop_index(d, t, name));
             }
             for (name, unique) in create {
-                let column = s.codec.fields.fields.iter().find(|f| f.index.as_deref() == Some(name)).map_or(name.clone(), |f| f.name.clone());
-                out.push_str(&sql::create_index(d, t, name, &column, *unique));
+                // One over what a function makes, or a column left out, isn't in the table's.
+                if let Some(i) = t.indexes.iter().find(|i| i.name == *name) {
+                    out.push_str(&sql::create_index(d, t, name, &i.columns, *unique));
+                }
             }
             let mut t2 = t.clone();
             t2.version = version;

@@ -128,26 +128,6 @@ pub fn total(lines: &[OrderLine]) -> u64 {
 }
 // ANCHOR_END: lines
 
-// ANCHOR: today
-/// The month and year of a moment, in ms since 1970 (UTC), for checking a
-/// card's expiry: the civil calendar from a count of days.
-pub fn month_and_year(ms: u64) -> (u32, u32) {
-    let days = (ms / 86_400_000) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1460
-        + day_of_era / 36_524
-        - day_of_era / 146_096)
-        / 365;
-    let day_of_year = day_of_era
-        - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let m = (5 * day_of_year + 2) / 153;
-    let month = if m < 10 { m + 3 } else { m - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (month as u32, year as u32)
-}
-// ANCHOR_END: today
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,17 +146,5 @@ mod tests {
         assert!(parse_expiry("13/29").is_err());
         assert!(check_email("ann@example.com").is_ok());
         assert!(check_email("ann at example").is_err());
-    }
-}
-
-#[cfg(test)]
-mod calendar {
-    use super::*;
-
-    #[test]
-    fn months_and_years_from_moments() {
-        assert_eq!(month_and_year(0), (1, 1970));
-        assert_eq!(month_and_year(1_796_574_878_219), (12, 2026));
-        assert_eq!(month_and_year(951_782_400_000), (2, 2000)); // 29 Feb
     }
 }

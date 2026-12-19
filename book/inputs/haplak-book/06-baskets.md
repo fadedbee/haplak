@@ -26,23 +26,26 @@ shop is one more line in `models()`, and it gets the next table id, 2.
 ### Naming Another Table's Row
 
 A basket is the first row that names a row of another table: each line names a product.
-It names it by the product's code, but not as a plain `String`. It's a `Ref<Product>`, a
+It names it by the product's id, but not as a plain `u64`. It's a `Ref<Product>`, a
 *checked reference*\index{checked reference}\index{reference} to a row of the products
 table: what SQL calls a *foreign key*,\index{foreign key} enforced by every node. It's
-stored exactly as the code (`"brown-betty-4"` in the basket's JSON), so it costs nothing
+stored exactly as the id (`1` in the basket's JSON), so it costs nothing
 on disk, and two things follow from its type.
 
-The compiler won't let it be used for any other table. With a plain `String`, this would
-compile, and quietly find nothing, since it looks up a product's code among the baskets:
+The compiler won't let it be used for any other table. That matters most with surrogate
+keys, which all look alike. From Chapter 9 the shop has orders, numbered 1, 2, 3 as its
+products are. With a plain `u64`, this would compile, and for product 7 it would quietly
+find order 7, which has nothing to do with it:
 
 ```rust
-let wrong = tx.get::<Basket, _>(&line.product)?;
+let wrong = tx.get::<Order, _>(&line.product)?;
 ```
 
-With a `Ref<Product>`, it's refused (the paths shortened):
+With a `Ref<Product>`, it's refused:
 
 ```text
-error[E0277]: the trait bound `String: Borrow<Ref<Product>>` is not satisfied
+error[E0308]: mismatched types
+   expected `&u64`, found `&Ref<Product>`
 ```
 
 And every node checks that it names a product that exists. A transaction that would leave
@@ -55,18 +58,18 @@ The database indexes every reference, under its path (`lines.product`), so check
 one lookup, not a scan of the baskets.
 
 There's one way to make a `Ref`: `Ref::of(&product)`, from a row you've read. There's no
-`Ref::new(code)`, so a code that came from outside, from a form or an address, becomes a
+`Ref::new(id)`, so an id that came from outside, from a form or an address, becomes a
 reference only after the database has confirmed it, by reading the product it names. Until
 then it's a plain key, or an `Id<Product>`: a reference nothing has checked, which
-`Id::new(code)` makes. Following an `Id` gives an `Option`, since nothing promises its row
+`Id::new(id)` makes. Following an `Id` gives an `Option`, since nothing promises its row
 is there.
 
 ::: {.sidebar .rustaceans title="What a Ref is"}
 `Ref<M>` holds an `Id<M>`, which holds `M`'s primary key and a `PhantomData<fn() -> M>`. So
 it's as cheap as the key, and `Send`, `Sync` and `Copy` whenever the key is, whatever `M`
 is. Its traits are written by hand for that reason: a derive would require `M: Clone` and
-so on. There's no `From<String>` either, since `"ann".into()` could then become a reference
-to any table. `tx.follow` is one method for both kinds of reference, through a sealed
+so on. There's no `From<u64>` either, since `7.into()` could then become a reference to any
+table. `tx.follow` is one method for both kinds of reference, through a sealed
 trait whose associated type is `M` for a `Ref` and `Option<M>` for an `Id`. The ways out
 are plain to see in review: `r.key()` gives the bare key (for an address, say), and
 `r.id()` gives an unchecked `Id`, to compare with a key from outside.
@@ -82,6 +85,11 @@ Who owns a basket? The shop has no accounts until Chapter 7, so a basket belongs
 cookie. The cookie is signed with the cluster's secret, so every node accepts it and
 nobody can forge another's, and every node sees the same basket, since every node holds
 the whole database.
+
+The basket's id is a surrogate key (Chapter 3), but not a serial one. Baskets come and go by
+the minute, so a counter would make every new one queue, and an id used as a secret mustn't
+be the next number after somebody else's. It's 16 random bytes instead, made when the visitor
+first puts something in a basket.
 
 ## Putting a Product in the Basket
 
@@ -102,7 +110,7 @@ Putting one back is the same move, the other way:
 ```{.rust include="ch06/src/baskets.rs" anchor="remove"}
 ```
 
-1. The code comes from the basket page, so `Id::new` makes it an unchecked reference: it's
+1. The id comes from the basket page, so `Id::new` makes it an unchecked reference: it's
    compared with the lines' references, and `take_out` gives back the line's own `Ref`.
 2. The product the line names, back on the shelf. It's a `Ref`, so the product is certain
    to be there.
@@ -160,13 +168,13 @@ written:
 The shop goes further: it never deletes a product at all. Orders will name products too
 (Chapter 9), and an order is a record a customer, an accountant or a tax office may ask
 about years later. A product the shop stops selling is *discontinued*, which Chapter 8
-adds: still there, so every reference to it still works, but no longer sold. Its code is
-never reused for something else, so an old order's link still means what it did.
+adds: still there, so every reference to it still works, but no longer sold. Its id is
+never given to another product, so an old order's link still means what it did.
 
 Not every key should be a checked reference. The rule the shop follows: if it names a row
 in this database, store a `Ref`; if it names something outside the database, it's a plain
 key, and the code must expect it to be gone. The session's basket id is one (it's in the
-browser's cookie, where no node can check it), and so is a code from an address, until
+browser's cookie, where no node can check it), and so is an id from an address, until
 it's been read.
 
 ## Two Customers, One Book
@@ -181,14 +189,14 @@ nodes send their transactions to the log. Here is the log of a three-node shop a
 
 ```console
 $ jq -c '{slot, key: .cmds[0].key}' .haplak/dev/n0/log/0.jsonl | tail -2
-{"slot":3,"key":"0-d79a3ce761a2695ddad5b03d.1"}
-{"slot":4,"key":"1-eb9a856d42a15b4c8cdf3f2a.1"}
+{"slot":8,"key":"0-11c668b5862c162192fc7845.1"}
+{"slot":9,"key":"1-903903b9b7738b478fbfea3a.1"}
 ```
 
-Node 0's transaction came first, in slot 3. Every node checked its reads (the book's row in
+Node 0's transaction came first, in slot 8. Every node checked its reads (the book's row in
 the products table was as node 0 had seen it), applied its writes, and the book left the shelf for Ann's
-basket. Node 1's transaction, in slot 4, had read the book's row *as it was before slot
-3*. That row has changed since, so every node rejected it: a *conflict*.\index{conflict}
+basket. Node 1's transaction, in slot 9, had read the book's row *as it was before slot
+8*. That row has changed since, so every node rejected it: a *conflict*.\index{conflict}
 
 Node 1 learnt that its transaction conflicted, and did what `write` always does: it ran
 the closure again, on a fresh snapshot. This time the shelf was empty, so the closure
@@ -196,7 +204,7 @@ refused, and nothing more was sent. Bob's browser was sent back to the book's pa
 
 ```console
 n0: http://127.0.0.1:8080/basket
-n1: http://127.0.0.1:8081/products/baking-at-home?problem=sold-out
+n1: http://127.0.0.1:8081/products/6?problem=sold-out
 ```
 
 where the page says "Sorry: someone else has just taken the last one", and the button is
@@ -255,10 +263,15 @@ numbers are such a row, and checkouts do take turns on it: at a shop's rate, tha
 
 **A scan in a transaction.** When a transaction scans a table (or an index), it can't name
 every row it relied on, including rows that weren't there, so it records the version of the
-table it saw. Any write to that table, by anyone, then makes it conflict. `seed`'s
-`is_empty` is such a scan, which is exactly what made Chapter 4's three nodes write the
-catalogue only once. But a transaction that scanned the products table on every basket
-change would conflict with every other basket change in the shop.
+table it saw. Any write to that range, by anyone, then makes it conflict. A transaction that
+scanned the products table on every basket change would conflict with every other basket
+change in the shop.
+
+Counting is gentler. `count` and `is_empty` read a number, not the rows, and what's checked is
+that the number is still the same. So a transaction that counted the products conflicts with
+one that adds a product, but not with one that takes a teapot off the shelf. `seed`'s
+`is_empty` is such a count, which is exactly what made Chapter 4's three nodes write the
+catalogue only once.
 
 Reads made with `read`, rather than inside `write`, never conflict with anything: nothing
 checks them. The catalogue and basket pages read that way, so they never slow down a

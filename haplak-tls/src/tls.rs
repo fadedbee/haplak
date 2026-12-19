@@ -48,15 +48,24 @@ impl CertResolver {
     }
 }
 
-/// A server config (HTTP/1.1 over TLS 1.2 or 1.3) using `resolver`.
+/// A server config for HTTP/1.1 over TLS 1.2 or 1.3, using `resolver`.
 pub fn server_config(resolver: Arc<CertResolver>) -> Arc<ServerConfig> {
-    let mut c = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut c = plain_config(resolver);
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(c)
+}
+
+/// As [`server_config`], for any protocol: no protocol names (ALPN) are negotiated.
+pub fn stream_config(resolver: Arc<CertResolver>) -> Arc<ServerConfig> {
+    Arc::new(plain_config(resolver))
+}
+
+fn plain_config(resolver: Arc<CertResolver>) -> ServerConfig {
+    ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("the ring provider supports the default versions")
         .with_no_client_auth()
-        .with_cert_resolver(resolver);
-    c.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(c)
+        .with_cert_resolver(resolver)
 }
 
 /// Accepts TLS connections with the current certificate.
@@ -79,7 +88,8 @@ impl Acceptor {
     }
 }
 
-/// Completes the server side of a TLS handshake on `tcp`, within `timeout`.
+/// Completes the server side of a TLS handshake on `tcp`, within `timeout`.  The stream may
+/// have spoken plain text first (STARTTLS), if none of the client's handshake has been read.
 pub fn accept(config: &Arc<ServerConfig>, mut tcp: TcpStream, timeout: Duration) -> io::Result<TlsStream> {
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;

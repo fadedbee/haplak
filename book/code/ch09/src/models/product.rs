@@ -8,12 +8,15 @@ use serde::{Deserialize, Serialize};
 #[haplak::model(table_id = 1, version = 1)] // <1>
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] // <2>
 pub struct Product {
-    /// Its code, on its label and in its address: `brown-betty-4`.
-    #[primary_key] // <3>
+    /// Its id, 1, 2, 3: given by the database as it's added.
+    #[primary_key(serial)] // <3>
+    pub id: u64,
+    /// Its code, on its label: `brown-betty-4`. No two share one.
+    #[index(unique)] // <4>
     pub code: String,
     pub name: String,
     /// Its price, in pence.
-    #[index] // <4>
+    #[index] // <5>
     pub price_pence: u64,
     /// How many the shop has.
     pub stock: u32,

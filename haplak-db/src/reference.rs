@@ -9,6 +9,8 @@
 //!
 //! - removing a row a `Ref` names is refused ([`crate::Error::Referenced`]);
 //! - a top-level `Option<Ref<M>>` is set to `None` instead (in the same transaction);
+//! - a top-level reference marked `#[reference(on_delete = "cascade")]` has its own row removed
+//!   with the row it names (a comment's replies, say), and so on from there;
 //! - every node refuses a transaction that would leave a `Ref` naming a row that doesn't
 //!   exist ([`crate::Error::ForeignKeyViolation`]).
 //!

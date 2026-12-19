@@ -17,8 +17,9 @@ pub fn seed(db: &Database) -> Result<usize, haplak::db::Error> {
         let products = first_products(); // <2>
         let count = products.len();
         for product in products {
+            let product =
+                tx.insert_serial(|id| Product { id, ..product })?; // <3>
             crate::search::index(tx, &product)?;
-            tx.insert(product)?; // <3>
         }
         Ok(count)
     })?; // <4>

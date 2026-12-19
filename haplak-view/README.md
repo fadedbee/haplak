@@ -135,7 +135,8 @@ rendering on the server.
   same `live_session`, over the same socket, with flash carried in a signed
   token.
 - **Patches.** `ctx.push_patch(to)` changes the URL of the current view, which
-  sees the change in `handle_params`.
+  sees the change in `handle_params`. `ctx.replace_patch(to)` does it without adding to
+  the browser's history.
 - **Full page loads.** `ctx.redirect(to)` does a full page load.
 - **Links.** `<.navigate to>` and `<.patch to>` are the links for the first
   two (HEEx's `<.link navigate>` and `<.link patch>`). Navigating into another
@@ -328,6 +329,29 @@ until the view goes, as Phoenix's `:timer.send_interval` does.
 `ctx.open_connections()` counts the WebSockets open to the server. `Mailbox::gone()` resolves when the tab leaves, so a task feeding it
 can stop.
 
+### 6a. Hooks
+
+For what a template can't do (a rich text editor, a map, a chart), an app registers
+JavaScript hooks on `window.HaplakHooks`, from a script of its own served from the same site
+(the page's CSP allows no inline scripts). Phoenix LiveView runs a hook for each element
+with `phx-hook="Name"` (and an `id`); put `phx-update="ignore"` on an element whose insides the
+hook owns.
+
+```js
+window.HaplakHooks = window.HaplakHooks || {};
+window.HaplakHooks.Editor = {
+  mounted() {
+    this.handleEvent("saved", ({ at }) => { this.el.dataset.saved = at; });
+    this.el.addEventListener("input", () => this.pushEvent("edited", { html: this.el.innerHTML }));
+  },
+};
+```
+
+`pushEvent(event, payload)` arrives in `handle_event`, with the payload's fields as params.
+`ctx.push_event(event, payload)` sends an event the other way, with the next render (or alone,
+if nothing changed), to every hook's `handleEvent`. Load the app's script with `defer`, before
+or after the head's own tags: haplak-view's start script and the app's add to the same object.
+
 ### 7. Refusals
 
 `mount` (or an `on_mount` check) can return `Refusal::Redirect(to)` (to log
@@ -408,6 +432,7 @@ protocol over real sockets, as the JavaScript client does. It:
 - loads a page over HTTP and joins it;
 - clicks, changes and submits;
 - follows live navigation, and waits for pushed diffs;
+- sends what hooks send (`hook`), and keeps the events pushed to them (`take_events`);
 - uploads files (`upload`, or step by step: `choose`, `preflight`,
   `join_upload`, `send_chunk`, `progress`), as the client does;
 - merges every diff exactly as the browser does.
@@ -440,7 +465,7 @@ upstream release.
 ## What is not done
 
 - **Stateful components** (LiveComponents, `"c"` in diffs).
-- **Streams, `push_event`, and replies to hook events.** Slots and
+- **Streams, and replies to hook events** (`pushEvent`'s callback). Slots and
   shared templates (`"p"`) are missing too.
 - **Optional component fields.** Every field of a component must be given.
 - **Revoking live sessions.** A logged-out session's open sockets stay

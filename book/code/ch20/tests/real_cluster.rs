@@ -32,25 +32,26 @@ async fn place_an_order() {
 // ANCHOR_END: order
 
 // ANCHOR: discontinue
-/// Takes the last of product `$CHECK_CODE` off the shelf and discontinues
-/// it, on the stock page of the node at `$CHECK_ADDR`, as the admin whose
-/// session cookie is `$CHECK_SESSION`; prints what it discontinued.
+/// Takes the last of product `$CHECK_PRODUCT` (its id) off the shelf and
+/// discontinues it, on the stock page of the node at `$CHECK_ADDR`, as
+/// the admin whose session cookie is `$CHECK_SESSION`; prints what it
+/// discontinued.
 #[tokio::test]
 #[ignore = "run by check.sh, against its cluster"]
 async fn discontinue_a_product() {
     let var = |name| std::env::var(name).expect(name);
     let addr = var("CHECK_ADDR").parse().unwrap();
-    let (session, code) = (var("CHECK_SESSION"), var("CHECK_CODE"));
+    let (session, product) = (var("CHECK_SESSION"), var("CHECK_PRODUCT"));
     let page = LiveClient::connect(addr, "/admin/stock", Some(&session));
     let mut page = page.await.unwrap();
     let wait = Duration::from_secs(5);
-    let this = [("code", code.as_str()), ("by", "-1")];
+    let this = [("product", product.as_str()), ("by", "-1")];
     page.click("adjust", &this).await.unwrap();
     let none = page.wait_until(wait, |html| html.contains("Out of stock"));
     none.await.unwrap();
     page.click("discontinue", &this).await.unwrap();
     let done = page.wait_until(wait, |html| html.contains("Discontinued"));
     done.await.unwrap();
-    println!("discontinued {code}");
+    println!("discontinued {product}");
 }
 // ANCHOR_END: discontinue

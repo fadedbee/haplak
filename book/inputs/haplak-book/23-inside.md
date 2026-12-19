@@ -176,28 +176,32 @@ and is applied on every node in the order the log gives; here's what that means.
 **Running.** `db.write(|tx| ...)` runs the closure on the node the request came to, against a
 snapshot of its database. Every read is recorded, with the *version* of what it read (the
 position in the log of the change that last wrote the row, or "absent"); a scan records its
-range. Every write is recorded too. Nothing is changed yet. The closure's result is an
+range, and a count the number it found. Every write is recorded too. Nothing is changed yet. The closure's result is an
 *envelope*: the reads, with their versions, and the writes. That envelope, not the closure,
 goes into the log. (The closure may be run again, which is why it must be a pure function of
-what it reads, Chapter 6.)
+what it reads, Chapter 6.) The time it commits isn't known yet, so where a row holds an
+`AgreedTime` (Chapter 10), the envelope marks the place.
 
 **Applying.** Every node applies each decided envelope, in log order, with the same rules:
 
-1. **Check the writes** against the recorded schema: a write to a model or index the schema
+1. **Fill in the agreed times.** The log gives each of its positions a time, never earlier
+   than the one before, and it goes in every place the envelope marked.
+2. **Check the writes** against the recorded schema: a write to a model or index the schema
    doesn't have makes the transaction invalid, and so does a write of an older model version
    once a migration has finished (Chapter 14).
-2. **Validate the reads:** each row read must still have the version it had, and nothing in a
-   scanned range may have been written since. If anything has, another transaction got there
+3. **Validate the reads:** each row read must still have the version it had, and nothing in a
+   scanned range may have been written since, and each count must still be what it was. If not, another transaction got there
    first: it's a *conflict*, the writes are dropped, and the submitting node runs the closure
    again on fresh data (up to `max_retries` times). That's how Chapter 6's last teapot was
    sold once.
-3. **Check unique indexes** against the state the writes would leave.
-4. **Apply the writes,** each row taking this transaction's position in the log as its new
+4. **Check unique indexes** against the state the writes would leave.
+5. **Apply the writes,** each row taking this transaction's position in the log as its new
    version.
 
 Every node applies the same envelopes in the same order with the same rules, against the same
 state, so every node reaches the same outcome, commit or conflict, and holds the same tables.
-Nothing here reads a clock or the node's own id: that's what makes it deterministic.
+Nothing here reads a clock (the times are in the log) or the node's own id: that's what makes
+it deterministic.
 
 **Digests.** After each slot, the database rolls a digest forward over every transaction's
 outcome, and every 16 slots publishes it through the consensus layer's messages (Chapter 22).

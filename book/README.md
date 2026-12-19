@@ -45,7 +45,7 @@ commented example:
 |---|---|
 | `title`, `author`, `date`, `lang` | The book's metadata. The cover also shows the title and author |
 | `version_from` | A `Cargo.toml` (relative to `book/`) whose version the book follows: the title page shows "Version x.y.z" in place of `date` |
-| `draft` | `true` to add the build's date to that line ("Version 0.1.0, a draft of 12 December 2026") |
+| `draft` | `true` to add the build's date to that line ("Version 0.2.0, a draft of 12 December 2026") |
 | `toc` | `true` for a table of contents, in every format |
 | `index` | `true` for a back-of-book index, in PDFs |
 | `print` | `true` to build the print-on-demand files |

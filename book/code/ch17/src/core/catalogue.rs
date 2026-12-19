@@ -1,19 +1,22 @@
 //! The shop's first catalogue: what it sells on the day it opens.
 
 use crate::models::Product;
+use haplak::db::AgreedTime;
 
 // ANCHOR: first
-/// The products the shop opens with.
+/// The products the shop opens with. The database gives each its id as
+/// it's added: until then, 0.
 pub fn first_products() -> Vec<Product> {
     let product =
         |code: &str, name: &str, pence, stock, text: &str| Product {
+            id: 0,
             code: code.into(),
             name: name.into(),
             price_pence: pence,
             stock,
             description: text.into(),
             picture: None,
-            added_ms: 0,
+            added_at: Some(AgreedTime::on_commit()),
             discontinued: false,
         };
     vec![

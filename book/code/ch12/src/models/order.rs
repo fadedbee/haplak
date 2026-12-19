@@ -2,7 +2,7 @@
 
 use super::Product;
 use haplak::auth::User;
-use haplak::db::Ref;
+use haplak::db::{AgreedTime, Ref};
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: order
@@ -18,10 +18,8 @@ pub struct Order {
     pub customer: Ref<User>,
     pub lines: Vec<OrderLine>,
     pub total_pence: u64,
-    /// When it was placed, in ms since 1970, by the clock of the node
-    /// that took it.
-    #[sql(timestamp_ms)]
-    pub placed_ms: u64,
+    /// When the cluster agreed to it: filled in by the database.
+    pub placed_at: AgreedTime,
     /// The card payment's reference, from the card check: a key in the
     /// card processor's system, which no node can see, so a plain `String`
     /// that nothing checks.

@@ -40,7 +40,7 @@ async fn choosing_french_turns_the_shop_and_its_users_pages_french() {
     assert!(home.contains("Bienvenue chez Kettle &amp; Crumb"), "{home}");
     assert!(home.contains("lang=\"fr\""));
     assert!(!home.contains("value=\"ar\""), "only the shop's languages");
-    let teapot = get("/products/brown-betty-4").await;
+    let teapot = get("/products/1").await;
     assert!(teapot.contains("24,00"), "{teapot}"); // a French price
     assert!(teapot.contains("6 en stock"), "{teapot}");
     let login = get("/login").await;
@@ -66,7 +66,7 @@ async fn an_american_gets_a_cart_and_the_rest_in_british_english() {
         }
     };
 
-    let teapot = get("/products/brown-betty-4").await;
+    let teapot = get("/products/1").await;
     assert!(teapot.contains("lang=\"en-US\""));
     assert!(teapot.contains("Add one to the cart"), "{teapot}");
     assert!(teapot.contains("£24.00"), "{teapot}"); // still pounds
@@ -96,7 +96,7 @@ async fn a_french_admin_types_a_french_price() {
     let mut form =
         LiveClient::connect(addr, new, Some(&staff)).await.unwrap();
     let saved = form.submit("save", &cosy).await.unwrap();
-    let cosy = "/products/teapot-cosy";
+    let cosy = "/products/9";
     assert_eq!(saved, Outcome::Redirected(cosy.into()));
     let page = http(addr, "GET", cosy, None, &[]).await;
     assert!(page.unwrap().body.contains("£12.50"));
@@ -111,9 +111,9 @@ async fn the_confirmation_is_in_the_language_the_customer_shopped_in() {
     let addr = cluster.addr(0);
     let ann = common::customer(&cluster, 0, "ann").await;
     let ann = french(addr, Some(&ann)).await;
-    let code = [("code", "linen-tea-towel")];
+    let towel = [("product", "8")];
     let ann = common::cookie(
-        &common::post(addr, "/basket/add", Some(&ann), &code).await,
+        &common::post(addr, "/basket/add", Some(&ann), &towel).await,
     );
     let checkout = [
         ("email", "ann@example.com"),

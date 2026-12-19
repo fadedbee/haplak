@@ -3,7 +3,7 @@
 <ul class="products">
   <li :for={order <- &@orders} :key={order.id}>
     <.navigate to={&paths::order(order.id)}>
-      {t("app-order-number", id = order.id.to_string(), at = placed(order))}
+      {t("app-order-number", id = order.id.to_string(), at = order.placed_at)}
     </.navigate>
     <span class="price">{pounds(order.total_pence)}</span>
   </li>

@@ -9,7 +9,8 @@
 //!
 //! - [`LoginLive`] (`/login`) and [`RegisterLive`] (`/register`), for anyone;
 //! - [`AccountLive`] (`/account`), for a logged-in user: changing the username and the
-//!   password, logging out everywhere, and (with email on) the email address.
+//!   password, logging out everywhere, and (with email on) the email address, or the recovery
+//!   address; and the links admins have made for them.
 
 use crate::auth::{HasAuth, Login, LoginWith};
 use crate::core::checks::{check_password, parse_email, parse_username};
@@ -41,6 +42,7 @@ pub(crate) fn problem_message(code: &str) -> Option<Message> {
         "email" => msg!("auth-email-invalid"),
         "in-use" => msg!("auth-email-in-use"),
         "changed" => msg!("auth-email-changed"),
+        "elsewhere" => msg!("auth-recovery-elsewhere"),
         "identifier" => msg!("auth-identifier-needed"),
         "username" => msg!("auth-username-invalid", min = crate::core::checks::USERNAME_MIN, max = crate::core::checks::USERNAME_MAX),
         "code-locked" => msg!("auth-code-locked"),
@@ -113,8 +115,9 @@ impl<S: HasAuth> LiveView<S> for LoginLive {
     }
 }
 
-/// A new user's fields, as the mode asks for them, field by field; true if every one holds.
-pub(crate) fn check_registration(form: &mut Form, mode: LoginWith) -> bool {
+/// A new user's fields, as the mode asks for them (and a password, if `password`), field by
+/// field; true if every one holds.
+pub(crate) fn check_registration(form: &mut Form, mode: LoginWith, password: bool) -> bool {
     let (ask_name, ask_email) = mode.asks();
     let (name, email) = (form.value("username").trim().to_string(), form.value("email").trim().to_string());
     if ask_name && (!name.is_empty() || !ask_email)
@@ -130,11 +133,13 @@ pub(crate) fn check_registration(form: &mut Form, mode: LoginWith) -> bool {
     if ask_name && ask_email && name.is_empty() && email.is_empty() {
         form.set_error("username", msg!("auth-identifier-needed"));
     }
-    if let Err(m) = check_password(form.value("password")) {
-        form.set_error("password", m);
-    }
-    if form.value("password") != form.value("confirm") {
-        form.set_error("confirm", msg!("auth-passwords-differ"));
+    if password {
+        if let Err(m) = check_password(form.value("password")) {
+            form.set_error("password", m);
+        }
+        if form.value("password") != form.value("confirm") {
+            form.set_error("confirm", msg!("auth-passwords-differ"));
+        }
     }
     !form.has_errors()
 }
@@ -143,7 +148,7 @@ pub(crate) fn check_registration(form: &mut Form, mode: LoginWith) -> bool {
 /// address is taken; true if the form may be posted.
 pub(crate) async fn check_new_user<S: HasAuth>(form: &mut Form, ctx: &LiveContext<S>) -> bool {
     let auth = ctx.state().auth();
-    if !check_registration(form, auth.config.login_with) {
+    if !check_registration(form, auth.config.login_with, true) {
         return false;
     }
     for (field, taken) in [("username", msg!("auth-username-taken")), ("email", msg!("auth-email-in-use"))] {
@@ -192,6 +197,12 @@ impl<S: HasAuth> LiveView<S> for RegisterLive {
     }
 }
 
+/// A link an admin made for them, as the account page lists it.
+pub struct LinkRow {
+    key: usize,
+    text: String,
+}
+
 #[derive(Template)]
 #[template("account.heex")]
 pub struct AccountLive {
@@ -212,10 +223,26 @@ pub struct AccountLive {
     /// Their address, opened, and whether it is confirmed.
     email: Option<String>,
     email_confirmed: bool,
+    /// Resets go to a recovery address, not the login address; theirs, and whether it is
+    /// confirmed.
+    recovery_on: bool,
+    recovery: Option<String>,
+    recovery_confirmed: bool,
+    /// The links admins have made for them to choose a password, newest first.
+    links: Vec<LinkRow>,
     /// Two-factor login is built in (the `totp` feature), and whether they have it.
     totp: bool,
     two_factor: bool,
     id: u64,
+}
+
+/// What to tell a user about a link an admin made for them: who made it, when, and whether
+/// it was used.
+pub fn link_text<S>(ctx: &LiveContext<S>, link: &crate::links::LinkMade) -> String {
+    let when = link.made_at.map(|t| ctx.lang().time(t.into())).unwrap_or_default();
+    let by = link.by.clone().unwrap_or_else(|| ctx.t(&msg!("auth-link-by-nobody")));
+    let m = if link.used { msg!("auth-link-made-used", by = by.as_str(), when = when.as_str()) } else { msg!("auth-link-made-unused", by = by.as_str(), when = when.as_str()) };
+    ctx.t(&m)
 }
 
 impl AccountLive {
@@ -246,13 +273,22 @@ impl<S: HasAuth> LiveView<S> for AccountLive {
             "username" => Some(msg!("auth-done-username")),
             "email-sent" => Some(msg!("auth-done-email-sent")),
             "email-removed" => Some(msg!("auth-done-email-removed")),
+            "recovery-removed" => Some(msg!("auth-done-recovery-removed")),
             _ => None,
         };
         let auth = ctx.state().auth();
         let mode = auth.config.login_with;
+        let recovery_on = auth.config.recovery_addresses;
+        let recovery = if recovery_on { auth.recovery(user.id).await.ok().flatten() } else { None };
+        let made = if auth.config.password_links { auth.links_made(user.id).await.unwrap_or_default() } else { Vec::new() };
+        let links = made.iter().enumerate().map(|(key, l)| LinkRow { key, text: link_text(ctx, l) }).collect();
         Ok(AccountLive {
+            recovery_on,
+            recovery_confirmed: recovery.as_ref().is_some_and(|r| r.confirmed),
+            recovery: recovery.map(|r| r.address),
+            links,
             notice: notice.map(|m| ctx.t(&m)),
-            mail: auth.mail_enabled(),
+            mail: auth.mail_enabled() && !recovery_on,
             may_rename: mode != LoginWith::Email,
             may_remove_email: mode != LoginWith::Email && user.username.is_some(),
             name: user.name().to_string(),

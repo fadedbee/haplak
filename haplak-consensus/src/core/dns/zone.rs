@@ -9,22 +9,25 @@
 //! | `leader.cluster.example.com` | CNAME to the leader's `nodeN` name, with its A/AAAA; SERVFAIL if the leader is not functioning |
 //! | `cluster.example.com` NS | every node's `nodeN` name, with glue |
 //! | `cluster.example.com` SOA | the zone's SOA, naming the answering node as primary |
+//! | any name the application gives MX, TXT or SRV records (see [`super::records`]) | those records |
 //! | any name with short-lived TXT records (see [`crate::core::txt`]) | those records, e.g. `_acme-challenge.www` |
 //!
-//! Any other name in the zone is NXDOMAIN, unless a TXT record lies below
+//! Any other name in the zone is NXDOMAIN, unless such a record lies below
 //! it (it is then an empty non-terminal, which exists).  A known name asked
 //! for a type it does not have gets an empty answer (both with the SOA, for
 //! negative caching), and a name outside the zone is REFUSED.
 //!
 //! Pure: the caller supplies a [`View`] of which nodes are functioning,
-//! which leads and which TXT records are live, taken afresh for each query.
+//! which leads and which records are live, taken afresh for each query.
 
+use super::records::RecordSet;
 use super::wire::{
     peek_header, Edns, Header, Message, Name, RData, Record, Soa, BADVERS, CLASS_ANY, CLASS_IN, FORMERR, NOTIMP, NXDOMAIN,
     REFUSED, SERVFAIL, TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_AXFR, TYPE_CNAME, TYPE_IXFR, TYPE_NS, TYPE_SOA, TYPE_TXT, UDP_LIMIT,
 };
 use crate::core::types::NodeId;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// The UDP payload size offered to EDNS clients (the DNS flag day 2020 value).
 pub const EDNS_UDP: usize = 1232;
@@ -42,6 +45,8 @@ pub struct View {
     /// Live TXT records: owner and value (those outside the zone are never
     /// served).
     pub txt: Vec<(Name, String)>,
+    /// The application's own records.
+    pub records: Arc<RecordSet>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,7 +311,9 @@ impl Zone {
         let owner = &question.name;
         let functioning = |id: NodeId| id == self.me || view.functioning.get(id as usize).copied().unwrap_or(false);
         let txt: Vec<&str> = view.txt.iter().filter(|(n, _)| n.eq_ignore_case(owner)).map(|(_, v)| v.as_str()).collect();
-        let below = || view.txt.iter().any(|(n, _)| n.strip_suffix(owner).is_some_and(|rel| !rel.is_empty()));
+        let below = || view.txt.iter().any(|(n, _)| n.strip_suffix(owner).is_some_and(|rel| !rel.is_empty())) || view.records.any_below(owner);
+        // A CNAME owner has no other records, so the leader's name has none.
+        let app: Vec<Record> = view.records.of(owner).collect();
         let target = self.classify(rel);
         match target {
             Target::Apex => {
@@ -340,7 +347,7 @@ impl Zone {
                     r.answers.extend(self.addresses(&target, &[view.leader], qtype, self.node_ttl));
                 }
             }
-            Target::Missing if txt.is_empty() && !below() => {
+            Target::Missing if txt.is_empty() && app.is_empty() && !below() => {
                 r.header.aa = true;
                 r.set_rcode(NXDOMAIN);
                 r.authority.push(self.soa());
@@ -348,7 +355,9 @@ impl Zone {
             }
             Target::Missing => {}
         }
-        // A CNAME owner has no other records.
+        if target != Target::Leader {
+            r.answers.extend(app.into_iter().filter(|a| qtype == TYPE_ANY || a.data.rtype() == qtype));
+        }
         if matches!(qtype, TYPE_TXT | TYPE_ANY) && target != Target::Leader {
             r.answers.extend(txt.iter().map(|v| Record::new(owner.clone(), self.ttl, RData::Txt(vec![v.as_bytes().to_vec()]))));
         }
@@ -403,7 +412,7 @@ mod tests {
 
     /// Node 1 is down; node 2 leads.
     fn view() -> View {
-        View { functioning: vec![true, false, true], leader: 2, txt: Vec::new() }
+        View { functioning: vec![true, false, true], leader: 2, txt: Vec::new(), records: Arc::default() }
     }
 
     fn ask(z: &Zone, v: &View, name: &str, qtype: u16) -> Message {
@@ -419,6 +428,8 @@ mod tests {
                 RData::Ns(n) => format!("{} NS {n}", r.name),
                 RData::Soa(s) => format!("{} SOA {} {}", r.name, s.mname, s.rname),
                 RData::Txt(t) => format!("{} TXT {}", r.name, t.iter().map(|s| String::from_utf8_lossy(s)).collect::<Vec<_>>().join(" ")),
+                RData::Mx { preference, exchange } => format!("{} MX {preference} {exchange}", r.name),
+                RData::Srv { priority, weight, port, target } => format!("{} SRV {priority} {weight} {port} {target}", r.name),
                 RData::Other { rtype, .. } => format!("{} TYPE{rtype}", r.name),
             })
             .collect()
@@ -433,7 +444,7 @@ mod tests {
         let r = ask(&z, &view(), "WWW.Cluster.Example.Com", TYPE_AAAA);
         assert_eq!(data(&r.answers), ["WWW.Cluster.Example.Com AAAA 2001:db8::10", "WWW.Cluster.Example.Com AAAA 2001:db8::12"]);
         // The answering node is always listed, even by a view that has not heard of anyone.
-        let lonely = View { functioning: vec![false; 3], leader: 0, txt: Vec::new() };
+        let lonely = View { functioning: vec![false; 3], leader: 0, txt: Vec::new(), records: Arc::default() };
         assert_eq!(data(&ask(&zone(1), &lonely, "cluster.example.com", TYPE_A).answers), ["cluster.example.com A 192.0.2.11"]);
     }
 
@@ -473,6 +484,53 @@ mod tests {
         // Over the wire, too.
         let bytes = z.respond(&Message::query(9, Name::parse("_acme-challenge.www.cluster.example.com").unwrap(), TYPE_TXT).encode(), &View { txt: vec![rec("_acme-challenge.www.cluster.example.com", "w")], ..view() }, Transport::Udp).unwrap();
         assert_eq!(data(&Message::parse(&bytes).unwrap().answers), ["_acme-challenge.www.cluster.example.com TXT w"]);
+    }
+
+    #[test]
+    fn the_application_s_records_are_served_beside_the_generated_ones() {
+        use crate::core::dns::records::AppRecord;
+        use crate::core::dns::wire::{TYPE_MX, TYPE_SRV};
+        let z = zone(0);
+        let key = "p".repeat(600);
+        let records = RecordSet::new(
+            z.apex(),
+            &[
+                AppRecord::mx("", 300, 10, "www.cluster.example.com"),
+                AppRecord::txt("", 300, "v=spf1 -all"),
+                AppRecord::txt("node1", 300, "v=spf1 a -all"),
+                AppRecord::txt("leader", 300, "never served"),
+                AppRecord::txt("k1._domainkey.example.org", 300, &key),
+                AppRecord::txt("k2._domainkey.example.org", 300, &key),
+                AppRecord::txt("k2._domainkey.example.org", 300, &"q".repeat(600)),
+                AppRecord::srv("_imaps._tcp", 300, 993, "cluster.example.com"),
+            ],
+        )
+        .unwrap();
+        let v = View { records: Arc::new(records), ..view() };
+        assert_eq!(data(&ask(&z, &v, "cluster.example.com", TYPE_MX).answers), ["cluster.example.com MX 10 www.cluster.example.com"]);
+        assert_eq!(data(&ask(&z, &v, "Cluster.example.com", TYPE_TXT).answers), ["Cluster.example.com TXT v=spf1 -all"]);
+        assert_eq!(ask(&z, &v, "cluster.example.com", TYPE_A).answers.len(), 2, "addresses as before");
+        assert_eq!(data(&ask(&z, &v, "node1.cluster.example.com", TYPE_TXT).answers), ["node1.cluster.example.com TXT v=spf1 a -all"]);
+        assert_eq!(data(&ask(&z, &v, "_imaps._tcp.cluster.example.com", TYPE_SRV).answers), ["_imaps._tcp.cluster.example.com SRV 0 1 993 cluster.example.com"]);
+        assert_eq!(data(&ask(&z, &v, "leader.cluster.example.com", TYPE_TXT).answers).len(), 1, "only its CNAME");
+        // Names above a record exist; others don't.
+        for ent in ["_tcp", "_domainkey.example.org", "org"] {
+            let r = ask(&z, &v, &format!("{ent}.cluster.example.com"), TYPE_TXT);
+            assert_eq!((r.rcode(), r.answers.len(), r.authority.len()), (NOERROR, 0, 1), "{ent}");
+        }
+        assert_eq!(ask(&z, &v, "k3._domainkey.example.org.cluster.example.com", TYPE_TXT).rcode(), NXDOMAIN);
+        // A DKIM key is more than 512 bytes: cut short over UDP, whole with EDNS and over TCP.
+        let mut q = Message::query(3, Name::parse("k1._domainkey.example.org.cluster.example.com").unwrap(), TYPE_TXT);
+        let get = |q: &Message, t| Message::parse(&z.respond(&q.encode(), &v, t).unwrap()).unwrap();
+        assert!(get(&q, Transport::Udp).header.tc);
+        let whole = |m: &Message| matches!(&m.answers[0].data, RData::Txt(t) if t.concat() == key.as_bytes() && t.len() == 3);
+        assert!(whole(&get(&q, Transport::Tcp)));
+        q.edns = Some(Edns { udp_size: 1232, ext_rcode: 0, version: 0, dnssec_ok: false });
+        assert!(whole(&get(&q, Transport::Udp)));
+        // Two of them don't fit even with EDNS.
+        q.questions[0].name = Name::parse("k2._domainkey.example.org.cluster.example.com").unwrap();
+        assert!(get(&q, Transport::Udp).header.tc);
+        assert_eq!(get(&q, Transport::Tcp).answers.len(), 2);
     }
 
     #[test]
@@ -518,7 +576,7 @@ mod tests {
         // The leader's target has no MX: the CNAME, then an empty answer for the target.
         let r = ask(&z, &view(), "leader.cluster.example.com", 15);
         assert_eq!((r.rcode(), r.answers.len(), r.authority.len()), (NOERROR, 1, 1));
-        let dead = View { functioning: vec![true, false, true], leader: 1, txt: Vec::new() };
+        let dead = View { functioning: vec![true, false, true], leader: 1, txt: Vec::new(), records: Arc::default() };
         let r = ask(&z, &dead, "leader.cluster.example.com", TYPE_A);
         assert_eq!((r.rcode(), r.answers.len()), (SERVFAIL, 0));
     }
@@ -568,7 +626,7 @@ mod tests {
         // Many addresses overflow 512 bytes: truncated over UDP, whole over TCP or with EDNS.
         let addrs: Vec<Vec<IpAddr>> = (0..3).map(|i| (0..10).map(|k| format!("2001:db8::{i}:{k}").parse().unwrap()).collect()).collect();
         let big = Zone::new(ZoneParams { zone: "c.example", aliases: &[], node_name: "n{id}", leader_name: "l", hostmaster: "h", addrs, names: Vec::new(), me: 0, ttl: 5, node_ttl: 300 }).unwrap();
-        let all = View { functioning: vec![true; 3], leader: 0, txt: Vec::new() };
+        let all = View { functioning: vec![true; 3], leader: 0, txt: Vec::new(), records: Arc::default() };
         let q = Message::query(1, Name::parse("c.example").unwrap(), TYPE_AAAA);
         let udp = Message::parse(&big.respond(&q.encode(), &all, Transport::Udp).unwrap()).unwrap();
         assert!(udp.header.tc && udp.answers.is_empty());

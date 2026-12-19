@@ -46,7 +46,8 @@ its fields become columns, its primary key the table's primary key, and its inde
 | `f32`, `f64` | `FLOAT`, `DOUBLE` | `REAL`, `DOUBLE PRECISION` |
 | `String` | `LONGTEXT` | `TEXT` |
 | `Vec<u8>` | `LONGBLOB` | `BYTEA` |
-| times, and `#[sql(timestamp_ms)]` integers | `DATETIME(6)`, UTC | `TIMESTAMPTZ` |
+| times (`AgreedTime`, `ClusterTime`) | `DATETIME(6)`, UTC | `TIMESTAMPTZ` |
+| a `Date` | `DATE` | `DATE` |
 | `Option<T>` | `T`'s, nullable | `T`'s, nullable |
 | a reference (`Ref<M>`, `Id<M>`) | `M`'s key's | the same |
 | structs, enums, lists, maps | `JSON` | `JSONB` |

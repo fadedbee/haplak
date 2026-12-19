@@ -37,6 +37,8 @@ pub use core::log::Log;
 pub use core::blob::{Commitment, Item};
 pub use blobs::{Content, ItemState, Blobs, BlobCounts, BlobReader};
 pub use core::txt::TxtRecord;
+#[cfg(feature = "dns")]
+pub use core::dns::records::{AppData, AppRecord};
 pub use core::digest::Verdict;
 pub use runtime::{spawn, DigestHandle, Feed, Incoming, LogEvent, NodeHandle, NodeStatus, PeerStatus, SnapshotProgress, SnapshotStatus, Status, SubmitResult, TxtHandle};
 pub use snapshots::SnapshotSource;

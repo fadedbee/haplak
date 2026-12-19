@@ -3,7 +3,7 @@
 //!
 //! Pure: the traits and types only.
 
-use super::envelope::{IndexKey, KeyRange, TableId, Value};
+use super::envelope::{EntryRange, IndexKey, KeyRange, TableId, Value};
 use super::key::Key;
 use super::schema::{ModelDef, Schema};
 use serde::{Deserialize, Serialize};
@@ -63,10 +63,11 @@ pub trait Snapshot {
         rows
     }
 
-    /// The first `limit` of [`Snapshot::index_scan`]'s entries. A store that can stop reading
-    /// early overrides it.
-    fn index_scan_first(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
-        let mut entries = self.index_scan(model, index, range);
+    /// The first `limit` of an index's entries in `range`, in [`Snapshot::index_scan`]'s
+    /// order. A store that can stop reading early overrides it.
+    fn index_scan_first(&self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key)> {
+        let mut entries = self.index_scan(model, index, range.keys());
+        entries.retain(|(sk, pk)| range.contains(sk, pk));
         entries.truncate(limit);
         entries
     }
@@ -80,13 +81,24 @@ pub trait Snapshot {
         rows
     }
 
-    /// The last `limit` of [`Snapshot::index_scan`]'s entries, the last first. A store that
-    /// can read backwards overrides it.
-    fn index_scan_last(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
-        let mut entries = self.index_scan(model, index, range);
+    /// The last `limit` of an index's entries in `range`, the last first. A store that can
+    /// read backwards overrides it.
+    fn index_scan_last(&self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key)> {
+        let mut entries = self.index_scan(model, index, range.keys());
+        entries.retain(|(sk, pk)| range.contains(sk, pk));
         entries.reverse();
         entries.truncate(limit);
         entries
+    }
+
+    /// How many rows a model has. A store that keeps the number overrides it.
+    fn row_count(&self, model: TableId) -> u64 {
+        self.scan(model, &KeyRange::all()).len() as u64
+    }
+
+    /// How many rows have `key` in `index`. A store that keeps the number overrides it.
+    fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64 {
+        self.index_scan(model, index, &KeyRange::only(key)).len() as u64
     }
 
     /// The schema recorded so far.
@@ -99,6 +111,12 @@ pub trait Store {
 
     /// The primary keys whose rows have `key` in `index`.
     fn index_owners(&self, model: TableId, index: &str, key: &Key) -> Vec<Key>;
+
+    /// How many rows a model has.
+    fn row_count(&self, model: TableId) -> u64;
+
+    /// How many rows have `key` in `index`.
+    fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64;
 
     /// A model's rows in `range`, in key order (for schema transactions, which check or
     /// change a whole table).
@@ -145,8 +163,4 @@ pub trait Store {
 
     /// Records it (0: forgets the item).
     fn set_item_refs(&mut self, c: &str, n: u64);
-
-    /// A write declared no items (format 1), so rows may hold items nobody listed: the
-    /// references are incomplete, and nothing may be deleted for lack of one.
-    fn set_items_incomplete(&mut self);
 }

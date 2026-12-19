@@ -32,7 +32,7 @@ fn simulate(seed: u64, stats: &mut Stats) {
     for _ in 0..3 {
         let mut replica = MemStore::with_schema(&schema());
         for (i, (e, _, outcome)) in log.iter().enumerate() {
-            assert_eq!(&apply(&mut replica, i as u64, e), outcome, "seed {seed}: outcome of {i}");
+            assert_eq!(&apply(&mut replica, i as u64, slot_time(i), e), outcome, "seed {seed}: outcome of {i}");
         }
         assert_eq!(replica, store, "seed {seed}: replicas differ");
     }
@@ -57,6 +57,7 @@ fn simulate(seed: u64, stats: &mut Stats) {
     }
 
     store.check_indexes().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    event_times(&store).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
     let emails = store.index_scan(USER, "email", &KeyRange::all());
     let mut seen = std::collections::BTreeSet::new();
     assert!(emails.iter().all(|(e, _)| seen.insert(e.clone())), "seed {seed}: an email has two users");
@@ -91,8 +92,8 @@ fn blind_writes_do_not_conflict() {
     let a = run(&[Op::Blind(1, 10)], &base).unwrap().unwrap();
     let b = run(&[Op::Blind(1, 20)], &base).unwrap().unwrap();
     let mut s = MemStore::with_schema(&schema());
-    assert_eq!(apply(&mut s, 0, &a), Outcome::Committed);
-    assert_eq!(apply(&mut s, 1, &b), Outcome::Committed);
+    assert_eq!(apply(&mut s, 0, 0, &a), Outcome::Committed);
+    assert_eq!(apply(&mut s, 1, 0, &b), Outcome::Committed);
     let mut t = RawTx::new(&s);
     assert_eq!(read_item(&mut t, 1), Some(Item { n: 20, tag: 1 }));
 }
@@ -103,14 +104,14 @@ fn blind_writes_do_not_conflict() {
 fn no_lost_updates() {
     let mut s = MemStore::with_schema(&schema());
     let first = run(&[Op::Incr(1)], &s).unwrap().unwrap();
-    apply(&mut s, 0, &first);
+    apply(&mut s, 0, 0, &first);
     let snap = s.clone();
     let a = run(&[Op::Incr(1)], &snap).unwrap().unwrap();
     let b = run(&[Op::Incr(1)], &snap).unwrap().unwrap();
-    assert_eq!(apply(&mut s, 1, &a), Outcome::Committed);
-    assert!(matches!(apply(&mut s, 2, &b), Outcome::Conflict { .. }));
+    assert_eq!(apply(&mut s, 1, 0, &a), Outcome::Committed);
+    assert!(matches!(apply(&mut s, 2, 0, &b), Outcome::Conflict { .. }));
     let retry = run(&[Op::Incr(1)], &s.clone()).unwrap().unwrap();
-    assert_eq!(apply(&mut s, 3, &retry), Outcome::Committed);
+    assert_eq!(apply(&mut s, 3, 0, &retry), Outcome::Committed);
     let mut t = RawTx::new(&s);
     assert_eq!(read_item(&mut t, 1).map(|i| i.n), Some(3));
 }

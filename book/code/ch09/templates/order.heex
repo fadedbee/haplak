@@ -1,7 +1,7 @@
 <h1>{t("app-order-heading")}</h1>
-<p>{t("app-order-number", id = @order.id.to_string(), at = placed(&@order))}</p>
+<p>{t("app-order-number", id = @order.id.to_string(), at = @order.placed_at)}</p>
 <ul class="products">
-  <li :for={line <- &@order.lines} :key={line.product.clone()}>
+  <li :for={line <- &@order.lines} :key={line.product}>
     {t("app-basket-line", quantity = line.quantity, name = &line.name,
        price = pounds(line.price_pence))}
   </li>

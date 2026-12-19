@@ -24,7 +24,7 @@ const PAGES: &[(&str, Gets, Gets, Gets)] = &[
     ("/", Page, Page, Page),
     ("/about", Page, Page, Page),
     ("/products", Page, Page, Page),
-    ("/products/brown-betty-4", Page, Page, Page),
+    ("/products/1", Page, Page, Page),
     ("/search?q=tea", Page, Page, Page),
     ("/basket", Page, Page, Page),
     ("/login", Page, Page, Page),
@@ -37,14 +37,11 @@ const PAGES: &[(&str, Gets, Gets, Gets)] = &[
     ("/account/forget", LogIn, Page, Page),
     ("/admin/stock", LogIn, Refused, Page),
     ("/admin/status", LogIn, Refused, Page),
+    ("/admin/data", LogIn, Refused, Page),
+    ("/admin/data/Order", LogIn, Refused, Page),
     ("/admin/products/new", LogIn, Refused, Page),
-    ("/admin/products/brown-betty-4/edit", LogIn, Refused, Page),
-    (
-        "/admin/products/brown-betty-4/picture",
-        LogIn,
-        Refused,
-        Page,
-    ),
+    ("/admin/products/1/edit", LogIn, Refused, Page),
+    ("/admin/products/1/picture", LogIn, Refused, Page),
     ("/admin/export", LogIn, Refused, Page),
 ];
 // ANCHOR_END: table

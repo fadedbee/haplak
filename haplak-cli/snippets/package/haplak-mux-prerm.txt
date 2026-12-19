@@ -3,5 +3,7 @@
 set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl disable --now --quiet haplak-mux.service haplak-mux.socket || true
+    # The ports apps claimed, written by `haplak-mux ports --apply`.
+    systemctl disable --now --quiet haplak-mux-ports.socket 2>/dev/null || true
 fi
 exit 0

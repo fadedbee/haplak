@@ -6,10 +6,10 @@ haplak::routes! {
     home = "/",
     about = "/about",
     products = "/products",
-    product = "/products/{code}",
+    product = "/products/{id}",
     // ANCHOR: admin
     new_product = "/admin/products/new",
-    edit_product = "/admin/products/{code}/edit",
+    edit_product = "/admin/products/{id}/edit",
     // ANCHOR_END: admin
 }
 // ANCHOR_END: routes

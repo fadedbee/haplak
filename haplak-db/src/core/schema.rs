@@ -27,6 +27,10 @@ pub struct IndexDef {
     /// model version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Reference>,
+    /// What its keys are made from, if not simply the field it is named after (`customer,
+    /// placed_at`, `by(email)`): a new version can't change it (see [`super::apply`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
 }
 
 /// What a checked reference names, and what removing that row does to it.
@@ -47,6 +51,9 @@ pub enum OnDelete {
     /// The transaction that deletes it sets each reference to it to none (SQL's `ON DELETE SET NULL`; the applier only
     /// checks that it did: it can't edit a row's value).
     SetNull,
+    /// The transaction that deletes it deletes the rows that refer to it too, and theirs (SQL's
+    /// `ON DELETE CASCADE`; the applier only checks that none is left).
+    Cascade,
 }
 
 /// How a model's values are serialised.
@@ -75,6 +82,11 @@ pub struct ModelDef {
     /// recorded before fingerprints existed (filled in when code that has one opens it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields_hash: Option<String>,
+    /// The oldest version some rows may still be of, until a migration has rewritten them all
+    /// (recorded by the log, as `building` is; definitions from code leave it out). `None`:
+    /// every row is of this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_from: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,8 +101,8 @@ impl Schema {
 
     /// Adds a JSON model with these `(index name, unique)` secondary indexes.
     pub fn model(mut self, id: TableId, name: &str, version: u32, indexes: &[(&str, bool)]) -> Schema {
-        let indexes = indexes.iter().map(|&(n, unique)| (n.to_string(), IndexDef { unique, building: false, references: None })).collect();
-        self.models.insert(id, ModelDef { name: name.into(), version, encoding: Encoding::Json, indexes, fields_hash: None });
+        let indexes = indexes.iter().map(|&(n, unique)| (n.to_string(), IndexDef { unique, building: false, references: None, over: None })).collect();
+        self.models.insert(id, ModelDef { name: name.into(), version, encoding: Encoding::Json, indexes, fields_hash: None, rows_from: None });
         self
     }
 
@@ -125,7 +137,7 @@ impl ModelDef {
     /// only when both have one: a definition recorded before fingerprints existed matches its
     /// version with any.
     pub fn same_as(&self, other: &ModelDef) -> bool {
-        let shape = |d: &ModelDef| (d.name.clone(), d.version, d.encoding, d.indexes.iter().map(|(n, i)| (n.clone(), i.unique, i.references)).collect::<Vec<_>>());
+        let shape = |d: &ModelDef| (d.name.clone(), d.version, d.encoding, d.indexes.iter().map(|(n, i)| (n.clone(), i.unique, i.references, i.over.clone())).collect::<Vec<_>>());
         let fields = match (&self.fields_hash, &other.fields_hash) {
             (Some(a), Some(b)) => a == b,
             _ => true,
@@ -139,8 +151,20 @@ impl ModelDef {
         self.fields_hash.is_none() && other.fields_hash.is_some()
     }
 
-    /// Whether a migration is in progress: some index is still building.
+    /// Whether a migration is in progress: some rows may still be of an older version (and
+    /// some index may still be building).
     pub fn migrating(&self) -> bool {
-        self.indexes.values().any(|i| i.building)
+        self.rows_from.is_some()
+    }
+
+    /// Why `next`, a later version, can't follow this one, whatever the rows hold.
+    pub fn cannot_become(&self, next: &ModelDef) -> Option<String> {
+        next.indexes.iter().find_map(|(name, index)| match self.indexes.get(name) {
+            Some(o) if o.unique != index.unique => Some(format!("index {name:?} cannot change whether it is unique")),
+            // The rows' entries were made the old way, and older code, writing during the
+            // migration, would go on making them so.
+            Some(o) if o.over != index.over => Some(format!("index {name:?} cannot change what it is over: give it another name")),
+            _ => None,
+        })
     }
 }

@@ -28,7 +28,7 @@ mod common;
 use haplak_db::core::memstore::MemStore;
 use haplak_db::core::store::Snapshot;
 use haplak_db::{apply, apply_command, skip, Envelope, Outcome};
-use common::{contents, run as run_program, schema, Op, USER};
+use common::{contents, event_times, run as run_program, schema, Op, EPOCH_MS, USER};
 use haplak_consensus::core::dedupe::Dup;
 use haplak_consensus::core::node::Submitted;
 use haplak_consensus::core::rng::Rng;
@@ -46,7 +46,7 @@ const MAX_CONFLICTS: u32 = 50;
 
 fn op(rng: &mut Rng) -> Op {
     let k = |r: &mut Rng| r.below(6) as u32;
-    match rng.below(8) {
+    match rng.below(9) {
         0 => Op::Incr(k(rng)),
         1 => Op::Copy(k(rng), k(rng)),
         2 => Op::CountTag(rng.below(3) as u8, k(rng)),
@@ -54,7 +54,8 @@ fn op(rng: &mut Rng) -> Op {
         4 => Op::Delete(k(rng)),
         5 => Op::Insert(k(rng), rng.below(3) as u8),
         6 => Op::Blind(k(rng), rng.below(100) as i64),
-        _ => Op::SetEmail(rng.below(4) as u32, rng.below(4) as u8),
+        7 => Op::SetEmail(rng.below(4) as u32, rng.below(4) as u8),
+        _ => Op::Happen(k(rng)),
     }
 }
 
@@ -99,6 +100,8 @@ struct Stats {
     lost_store_slots: u64,
     /// Snapshots installed (a node was further behind than the compacted log reaches).
     installs: u64,
+    /// Rows with agreed times, over every node, at the end.
+    events: u64,
 }
 
 struct Db {
@@ -147,6 +150,8 @@ impl Db {
     /// Node `i` applies one decided slot to its store, checking it agrees with every other.
     fn apply_slot(&mut self, h: &mut Harness<Event>, i: usize, slot: Slot, index: u64, entry: &Entry, dups: &[bool]) {
         assert_eq!(slot, self.next_slot[i], "n{i}: slots reach the store in order");
+        // The slot's agreed time, from this node's own log (simulated time starts near 1970).
+        let time = EPOCH_MS + h.nodes[i].core.as_ref().expect("it is applying").log().time_of(slot).expect("held");
         let store = &mut self.stores[i];
         let mut found = Vec::new();
         for (k, cmd) in entry.cmds.iter().enumerate() {
@@ -155,7 +160,7 @@ impl Db {
                 skip(store, idx);
                 continue;
             }
-            let outcome = apply_command(store, idx, &cmd.text).expect("format 1");
+            let outcome = apply_command(store, idx, time, &cmd.text).expect("our format");
             if let Some(key) = &cmd.key {
                 found.push((key.clone(), outcome));
             }
@@ -412,14 +417,16 @@ impl App for Db {
         // A fresh replay of the decided log, checking each committed attempt serialisable.
         let mut fresh = MemStore::with_schema(&schema());
         let mut index = 0;
+        let mut time = 0;
         for (slot, (entry, flags)) in h.decided.clone() {
+            time = time.max(entry.at);
             for (k, cmd) in entry.cmds.iter().enumerate() {
                 if flags.get(k).copied().unwrap_or(false) {
                     skip(&mut fresh, index);
                 } else {
                     let envelope = Envelope::decode(&cmd.text).expect("our envelopes");
                     let alone = cmd.key.as_ref().and_then(|k| self.programs.get(k)).map(|p| run_program(p, &fresh));
-                    let outcome = apply(&mut fresh, index, &envelope);
+                    let outcome = apply(&mut fresh, index, EPOCH_MS + time, &envelope);
                     if outcome == Outcome::Committed
                         && let Some(alone) = alone
                         && alone.ok().flatten().map(|e| e.writes) != Some(envelope.writes.clone())
@@ -436,6 +443,10 @@ impl App for Db {
             }
             if let Err(e) = self.stores[i].check_indexes() {
                 h.problem(format!("n{i}: {e}"));
+            }
+            match event_times(&self.stores[i]) {
+                Ok(times) => self.stats.events += times.len() as u64,
+                Err(e) => h.problem(format!("n{i}: {e}")),
             }
             let emails = self.stores[i].index_scan(USER, "email", &haplak_db::KeyRange::all());
             let mut seen = BTreeSet::new();
@@ -475,6 +486,7 @@ fn check(cfg: SimConfig, totals: &mut Stats) {
         (&mut totals.replayed_slots, s.replayed_slots),
         (&mut totals.lost_store_slots, s.lost_store_slots),
         (&mut totals.installs, s.installs),
+        (&mut totals.events, s.events),
     ] {
         *t += n;
     }
@@ -503,6 +515,6 @@ fn the_database_survives_random_faults() {
         check(base(seed, Schedule::Random), &mut totals);
     }
     assert!(totals.lost_store_slots > 0 && totals.replayed_slots > 0, "{totals:?}");
-    assert!(totals.installs > 0, "{totals:?}");
+    assert!(totals.installs > 0 && totals.events > 0, "{totals:?}");
     eprintln!("totals: {totals:?}");
 }

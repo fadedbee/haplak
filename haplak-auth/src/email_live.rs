@@ -16,6 +16,8 @@ use haplak_view::{Form, LiveContext, LiveView, Params, Refusal, Rendered, Templa
 #[derive(Template)]
 #[template("forgot.heex")]
 pub struct ForgotLive {
+    /// Resets go to a recovery address.
+    recovery: bool,
     csrf: String,
     sent: bool,
     form: Form,
@@ -28,7 +30,7 @@ impl<S: HasAuth> LiveView<S> for ForgotLive {
         if !ctx.state().auth().mail_enabled() {
             return Err(Refusal::not_found(msg!("auth-forbidden")));
         }
-        Ok(ForgotLive { csrf: ctx.csrf_token().to_string(), sent: params.value("done") == "sent", form: form_with_problem(params) })
+        Ok(ForgotLive { recovery: ctx.state().auth().config.recovery_addresses, csrf: ctx.csrf_token().to_string(), sent: params.value("done") == "sent", form: form_with_problem(params) })
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
@@ -43,6 +45,10 @@ pub struct ResetLive {
     token: String,
     /// Why the link can't be used, if it can't.
     link_problem: Option<String>,
+    /// A reset link can be asked for, if this one doesn't work.
+    mail: bool,
+    /// Whose password it is.
+    who: String,
     form: Form,
     trigger: bool,
 }
@@ -52,8 +58,13 @@ impl<S: HasAuth> LiveView<S> for ResetLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-title-reset")));
         let token = params.value("token").to_string();
-        let link_problem = ctx.state().auth().check_reset(&token).await.err().map(|m| ctx.t(&m));
-        Ok(ResetLive { csrf: ctx.csrf_token().to_string(), token, link_problem, form: form_with_problem(params), trigger: false })
+        let auth = ctx.state().auth();
+        let mail = auth.mail_enabled();
+        let (who, link_problem) = match auth.check_reset(&token).await {
+            Ok(u) => (u.email.clone().or(u.username.clone()).unwrap_or_default(), None),
+            Err(m) => (String::new(), Some(ctx.t(&m))),
+        };
+        Ok(ResetLive { mail, who, csrf: ctx.csrf_token().to_string(), token, link_problem, form: form_with_problem(params), trigger: false })
     }
 
     async fn handle_event(&mut self, _ctx: &mut LiveContext<S>, event: &str, params: &Params) {

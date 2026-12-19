@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 /// How a deployed node meets the internet.
@@ -35,6 +36,40 @@ impl Form {
 
 /// How many ports from its `port_base` each package uses.
 pub const BLOCK: u16 = 10;
+
+/// How many a package that claims public ports of its own (a mail server's 25, 587 and
+/// others) uses: the four of [`BLOCK`]'s it uses, then one for each claimed port.
+pub const PORT_BLOCK: u16 = 20;
+
+/// The first port of a block that serves a claimed port: after the peer port, HTTP, HTTPS
+/// and DNS.
+pub const FIRST_CLAIMED: u16 = 4;
+
+/// The ports haplak-mux routes by name, which no package may claim whole.
+pub const ROUTED_BY_NAME: [u16; 3] = [53, 80, 443];
+
+/// The size of a package's block: [`PORT_BLOCK`] if it claims ports, else [`BLOCK`].
+pub fn block_size(claims_ports: bool) -> u16 {
+    if claims_ports { PORT_BLOCK } else { BLOCK }
+}
+
+/// Why a package can't claim `ports`, if it can't: one given twice, port 0, one haplak-mux
+/// routes by name, or more than its block has room for.
+pub fn claimable(ports: &[u16]) -> Result<(), String> {
+    for (i, p) in ports.iter().enumerate() {
+        if *p == 0 || ROUTED_BY_NAME.contains(p) {
+            return Err(format!("port {p} can't be claimed: 53, 80 and 443 are shared by name, and 0 is no port"));
+        }
+        if ports[..i].contains(p) {
+            return Err(format!("port {p} is given twice"));
+        }
+    }
+    let room = PORT_BLOCK - FIRST_CLAIMED;
+    if ports.len() > room as usize {
+        return Err(format!("{} ports are claimed, and a block has room for {room}", ports.len()));
+    }
+    Ok(())
+}
 
 /// The range [`suggest_port_base`] chooses from: the lowest and highest bases.
 pub const PORT_BASES: (u16, u16) = (20000, 59990);
@@ -110,6 +145,12 @@ pub struct RouteConfig {
     /// Its cluster's nodes' addresses (its own included), which the firewall lets reach
     /// `port_base`.
     pub peers: Vec<IpAddr>,
+    /// Public TCP ports it claims whole (a mail server's 25, 587 and others), each with where
+    /// it serves that port: in mux form a loopback port in its block, which haplak-mux
+    /// forwards to with a PROXY header; in direct form the port itself. Only one package on
+    /// a host may claim a port, and the firewall opens them to anyone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<u16, SocketAddr>,
 }
 
 impl RouteConfig {
@@ -150,7 +191,15 @@ impl RouteConfig {
             (Form::Mux, _) => return Err("behind haplak-mux, node.dns.listen must be one loopback address".into()),
             (Form::Direct, _) => None,
         };
-        let route = RouteConfig { package, form, zone, names, port_base, http, https, dns, peers: ips };
+        let mut ports = BTreeMap::new();
+        if let Some(claimed) = at(&["ports"]).as_object() {
+            for (port, a) in claimed {
+                let public: u16 = port.parse().map_err(|_| format!("ports: {port:?} isn't a port"))?;
+                let a = a.as_str().ok_or_else(|| format!("ports.{port}: not an address"))?;
+                ports.insert(public, a.parse().map_err(|e| format!("ports.{port}: {a:?}: {e}"))?);
+            }
+        }
+        let route = RouteConfig { package, form, zone, names, port_base, http, https, dns, peers: ips, ports };
         route.check()?;
         Ok(route)
     }
@@ -165,15 +214,27 @@ impl RouteConfig {
         if let Some(n) = self.names.iter().find(|n| !valid_name(n)) {
             return Err(format!("{p}: name {n:?} isn't a domain"));
         }
-        if self.port_base.checked_add(BLOCK - 1).is_none() || self.port_base < 1024 {
-            return Err(format!("{p}: port_base {} leaves no room for its block of {BLOCK} ports above 1023", self.port_base));
+        let size = block_size(!self.ports.is_empty());
+        if self.port_base.checked_add(size - 1).is_none() || self.port_base < 1024 {
+            return Err(format!("{p}: port_base {} leaves no room for its block of {size} ports above 1023", self.port_base));
         }
-        if self.form == Form::Mux {
-            let block = self.port_base..self.port_base + BLOCK;
-            for (what, a) in [("http", Some(self.http)), ("https", self.https), ("dns", self.dns)] {
-                let Some(a) = a else { continue };
-                if !a.ip().is_loopback() || !block.contains(&a.port()) {
-                    return Err(format!("{p}: its {what} address {a} must be a loopback address with a port in its block, {} to {}", block.start, block.end - 1));
+        let claimed: Vec<u16> = self.ports.keys().copied().collect();
+        claimable(&claimed).map_err(|e| format!("{p}: {e}"))?;
+        match self.form {
+            Form::Mux => {
+                let block = self.port_base..self.port_base + size;
+                let claims = self.ports.iter().map(|(port, a)| (format!("port {port}"), Some(*a)));
+                let named = [("http", Some(self.http)), ("https", self.https), ("dns", self.dns)].map(|(w, a)| (w.to_string(), a));
+                for (what, a) in named.into_iter().chain(claims) {
+                    let Some(a) = a else { continue };
+                    if !a.ip().is_loopback() || !block.contains(&a.port()) {
+                        return Err(format!("{p}: its {what} address {a} must be a loopback address with a port in its block, {} to {}", block.start, block.end - 1));
+                    }
+                }
+            }
+            Form::Direct => {
+                if let Some((port, a)) = self.ports.iter().find(|(port, a)| a.port() != **port) {
+                    return Err(format!("{p}: in direct form it serves port {port} itself, not at {a}"));
                 }
             }
         }
@@ -186,9 +247,9 @@ impl RouteConfig {
         name == self.zone || name.strip_suffix(&self.zone).is_some_and(|s| s.ends_with('.')) || self.names.iter().any(|n| n == name)
     }
 
-    /// Its block of ports.
+    /// Its block of ports: [`PORT_BLOCK`] of them if it claims ports, else [`BLOCK`].
     pub fn block(&self) -> std::ops::Range<u16> {
-        self.port_base..self.port_base.saturating_add(BLOCK)
+        self.port_base..self.port_base.saturating_add(block_size(!self.ports.is_empty()))
     }
 }
 
@@ -251,6 +312,15 @@ mod tests {
     }
 
     #[test]
+    fn named_nodes_have_the_same_route() {
+        let mut named = mux_config();
+        named["node"]["peers"][0]["name"] = json!("ev");
+        named["node"]["peers"][1]["name"] = json!("ny");
+        assert_eq!(RouteConfig::of_config(&named), RouteConfig::of_config(&mux_config()));
+        assert!(RouteConfig::of_config(&named).unwrap().claims("ev.shop.example.com"), "in its zone, like any name");
+    }
+
+    #[test]
     fn a_route_needs_what_the_mux_uses() {
         let err = |f: &dyn Fn(&mut Value)| {
             let mut c = mux_config();
@@ -273,6 +343,46 @@ mod tests {
         c["node"]["dns"]["listen"] = json!([]);
         let r = RouteConfig::of_config(&c).unwrap();
         assert_eq!((r.form, r.dns), (Form::Direct, None));
+    }
+
+    #[test]
+    fn a_route_claiming_ports() {
+        let mut c = mux_config();
+        c["ports"] = json!({"25": "127.0.0.1:21474", "587": "127.0.0.1:21475", "993": "127.0.0.1:21489"});
+        let r = RouteConfig::of_config(&c).unwrap();
+        assert_eq!(r.ports.get(&25), Some(&"127.0.0.1:21474".parse().unwrap()));
+        assert_eq!(r.block(), 21470..21490, "a block of twenty");
+        let again: RouteConfig = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(again, r);
+        assert!(!serde_json::to_string(&RouteConfig::of_config(&mux_config()).unwrap()).unwrap().contains("ports"), "none, none written");
+        let err = |ports: Value| {
+            let mut c = mux_config();
+            c["ports"] = ports;
+            RouteConfig::of_config(&c).unwrap_err()
+        };
+        assert!(err(json!({"25": "127.0.0.1:21490"})).contains("block"), "past the twenty");
+        assert!(err(json!({"25": "0.0.0.0:21474"})).contains("loopback"));
+        assert!(err(json!({"443": "127.0.0.1:21474"})).contains("shared by name"));
+        assert!(err(json!({"smtp": "127.0.0.1:21474"})).contains("isn't a port"));
+        // In direct form, the port itself.
+        let mut d = c.clone();
+        d["proxy_protocol"] = Value::Null;
+        d["http"] = json!("[::]:80");
+        d["https"] = json!("[::]:443");
+        d["node"]["dns"]["listen"] = json!([]);
+        d["ports"] = json!({"25": "[::]:25"});
+        assert_eq!(RouteConfig::of_config(&d).unwrap().ports.len(), 1);
+        d["ports"] = json!({"25": "[::]:2525"});
+        assert!(RouteConfig::of_config(&d).unwrap_err().contains("itself"));
+    }
+
+    #[test]
+    fn what_can_be_claimed() {
+        assert_eq!(claimable(&[25, 110, 143, 465, 587, 993, 995]), Ok(()));
+        assert!(claimable(&[25, 25]).unwrap_err().contains("twice"));
+        assert!(claimable(&[53]).is_err() && claimable(&[0]).is_err());
+        let many: Vec<u16> = (1000..1017).collect();
+        assert!(claimable(&many).unwrap_err().contains("room for 16"));
     }
 
     #[test]

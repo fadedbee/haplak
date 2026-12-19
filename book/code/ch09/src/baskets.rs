@@ -14,10 +14,10 @@ use std::sync::Arc;
 pub async fn add(
     db: &Arc<Database>,
     basket: String,
-    code: String,
+    product: u64,
 ) -> Result<(), Error> {
     db.write_async(move |tx| {
-        let found = tx.get::<Product, _>(&code)?;
+        let found = tx.get::<Product, _>(&product)?;
         let Some(mut product) = found else {
             return Err(Error::Refused(msg!("app-no-such-product")));
         };
@@ -32,7 +32,7 @@ pub async fn add(
             id: basket.clone(),
             lines: Vec::new(),
         });
-        put_in(&mut held.lines, &Ref::of(&product)); // <2>
+        put_in(&mut held.lines, Ref::of(&product)); // <2>
         tx.update(product)?; // <3>
         tx.upsert(held)?;
         Ok(())
@@ -47,14 +47,14 @@ pub async fn add(
 pub async fn remove(
     db: &Arc<Database>,
     basket: String,
-    code: String,
+    product: u64,
 ) -> Result<(), Error> {
-    let code = Id::<Product>::new(code); // <1>
+    let product = Id::<Product>::new(product); // <1>
     db.write_async(move |tx| {
         let Some(mut held) = tx.get::<Basket, _>(&basket)? else {
             return Ok(());
         };
-        let Some(product) = take_out(&mut held.lines, &code) else {
+        let Some(product) = take_out(&mut held.lines, product) else {
             return Ok(());
         };
         let mut product = tx.follow(&product)?; // <2>

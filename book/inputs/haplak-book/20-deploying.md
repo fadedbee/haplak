@@ -83,6 +83,7 @@ wrote ./deploy/production/n0/config.json
 wrote ./deploy/production/n1/config.json
 wrote ./deploy/production/n2/config.json
 wrote ./deploy/production/deploy.sh
+wrote ./deploy/production/host.sh
 wrote ./deploy/production/README.md
 wrote ./deploy/production/.gitignore
 wrote ./deploy/production/secret (mode 0600)
@@ -178,7 +179,7 @@ not the mux's. Only the mux can send it: the node's ports are on loopback, and r
 connection without one.
 
 The mux forwards only to nodes on its own host. If the shop's node there is down, the
-cluster's DNS stops sending browsers to that host within half a minute (below), and until
+cluster's DNS stops sending browsers to that host within seconds (below), and until
 then they're refused there and try another address. Two apps can't claim the same name: the
 second install fails, naming the package that holds it (`haplak-mux check`), and
 `haplak-mux status` lists what each host routes, and whether each node answers.
@@ -240,12 +241,16 @@ build's output.
 ## Delegating a Domain to Your Cluster
 
 The nodes serve the domain's DNS themselves. Each answers for `kettle-and-crumb.example`
-(and `www.`) with the addresses of the nodes it has heard from in the last 25 seconds, so
+(and `www.`) with the addresses of the nodes it has heard from in the last 2.5 seconds, so
 browsers are sent only to nodes that are up; `node0.` to `node2.` name each node, up or not;
 and `leader.` names the node currently leading the cluster, for operators.
 
-For that, the domain above yours must send DNS queries for your domain to your nodes. Where
-you registered the domain, add the records `deploy/production/README.md` lists:
+You can give a node a name of your own choosing as well, such as where it is: with
+`--host 192.0.2.10,ny`, node 0 is also `ny.kettle-and-crumb.example`, the status page and
+its log call it `ny`, and `deploy.sh ny` deploys it. The shop does without.
+
+For any of these names to work, the domain above yours must send DNS queries for your domain
+to your nodes. Where you registered the domain, add the records `deploy/production/README.md` lists:
 
 ```{.text include="ch20/deploy/production/README.md" from="    kettle-and-crumb.example.  NS    node0" to="    node2."}
 ```
@@ -256,7 +261,7 @@ in a domain `node0` serves. Registrars call these "custom name servers" or "glue
 and some want the names registered as "hosts" first.
 
 Answers carry a five-second lifetime, so a node that stops is out of the answers within
-half a minute. Resolvers and browsers may keep an answer longer, so a customer whose browser
+about eight seconds. Resolvers and browsers may keep an answer longer, so a customer whose browser
 was talking to that node may see a failed page or two before it's sent to another; an open
 live page keeps trying to reconnect, and does once the browser's lookup gives it a node that's
 up.
@@ -329,21 +334,29 @@ Here it shares production's three hosts, and haplak-mux on each sends
 shop, its unit gets half production's share of the CPU and the disk, and at most a gigabyte
 of memory (`--staging-memory-max`): a staging build that leaks slows down, then is killed
 and restarted, and the shop doesn't notice. It could as well run on cheaper hosts of its own,
-and nothing on production's would change. `deploy/staging/deploy.sh` deploys it.
+and nothing on production's would change. `deploy/staging/deploy.sh` deploys it, and
+`deploy/staging/deploy.sh wipe` (below) empties it.
 
 ## The Firewall, from the Routes
 
 Each host needs few ports open, and haplak-mux writes a firewall for exactly those, from the
-routes of the apps installed there. On the shop's hosts, with its staging cluster beside it:
+routes of the apps installed there, as rules for ufw (the firewall Debian and Ubuntu usually
+use). On the shop's hosts, with its staging cluster beside it:
 
-```{.text include="ch20/firewall.nft"}
+```{.text include="ch20/firewall.ufw"}
 ```
 
-Anyone may reach ssh, DNS, HTTP and HTTPS; only each app's own nodes may reach its peer port.
-Everything else is dropped. It's one table for the whole host, since a table per app would
-drop the other apps' traffic. `deploy.sh --firewall` turns it on, and has it loaded at every
-boot; from then on, every app installed or removed brings it up to date. Chapter 21 says why
-each rule is there.
+Anyone may reach ssh, DNS, HTTP and HTTPS; only each app's own nodes may reach its peer port;
+ufw's default drops everything else arriving. `deploy.sh --firewall` installs ufw if a host
+lacks it, applies the rules, and turns ufw on, which keeps them for every boot; from then on,
+every app installed or removed brings them up to date. The host's own rules are left alone:
+ssh, DNS, HTTP and HTTPS are added only if they're missing, and never deleted, so updating or
+removing an app can't lock you out, and the only rules replaced are those marked as an app's
+(`haplak:shop`). Chapter 21 says why each rule is there.
+
+A packet must pass every firewall on a host. If yours runs another (firewalld, nftables rules
+of your own, a provider's), it must let the same ports in, or the nodes can't reach each
+other: each then waits for a quorum, and says so in its log.
 
 ::: warning
 The firewall lets ssh in on port 22. If your hosts' ssh listens elsewhere, put its port in
@@ -353,48 +366,42 @@ The firewall lets ssh in on port 22. If your hosts' ssh listens elsewhere, put i
 
 ## Deploying, One Node at a Time
 
-`deploy/production/deploy.sh` packages the shop (and haplak-mux) once, then for each node
-copies the packages, the node's config and the secrets to its host, and installs them as
-root. Run it with `--dry-run` first, to see everything it would run on your machines, as
-root included:
+`deploy/production/deploy.sh` packages the shop (and haplak-mux) once, and copies the
+packages, each node's config and the secrets to every host. Then it goes round twice: first
+to ask each node what the new program would do with its data, and then, if nothing is wrong,
+to install it, one node at a time. What it runs on a host, as root, is `host.sh`, beside it.
+Run it with `--dry-run` first, to see every command without reaching any host:
 
 ```console
 $ deploy/production/deploy.sh --dry-run 0
 deploy.sh: packaging shop
 + haplak package
 + haplak package --mux
-deploy.sh: node 0, on 192.0.2.10 (x86_64-unknown-linux-musl)
+deploy.sh: checking node 0, on 192.0.2.10 (x86_64-unknown-linux-musl)
 + ssh 192.0.2.10 rm -rf .shop-deploy && mkdir -m 0700 .shop-deploy
++ scp -q deploy/production/host.sh deploy/production/n0/config.json
+deploy/production/secret deploy/production/node-secret 192.0.2.10:.shop-deploy/
 + scp -q target/haplak/shop-for-x86_64-unknown-linux-musl.deb
-deploy/production/n0/config.json deploy/production/secret
-deploy/production/node-secret target/haplak/install-shop-n0.sh
-target/haplak/haplak-mux-for-x86_64-unknown-linux-musl.deb
-192.0.2.10:.shop-deploy/
-+ ssh -t 192.0.2.10 sudo sh .shop-deploy/install-shop-n0.sh
-    | #!/bin/sh
-    | # Installs shop on this host, as root. Written by deploy.sh.
-    | ...
-    | apt-get install -y -q ./haplak-mux-for-x86_64-unknown-linux-musl.deb
-    | # Its config and secrets, readable by it and by root only.
-    | install -d -m 0755 /etc/haplak
-    | install -d -m 0750 /etc/haplak/shop
-    | install -m 0640 config.json secret node-secret /etc/haplak/shop/
-    | apt-get install -y -q --reinstall ./shop-for-x86_64-unknown-linux-musl.deb
+192.0.2.10:.shop-deploy/app.deb
++ scp -q target/haplak/haplak-mux-for-x86_64-unknown-linux-musl.deb
+192.0.2.10:.shop-deploy/mux.deb
++ ssh -t 192.0.2.10 sudo sh .shop-deploy/host.sh check
+deploy.sh: upgrading node 0, on 192.0.2.10
++ ssh -t 192.0.2.10 sudo sh .shop-deploy/host.sh install 192.0.2.10
 deploy.sh: done; deploy/production/deploy.sh check shows each node's state
 ```
 
-On a host's first deployment, the script installs haplak-mux before the shop; after that,
-only a newer haplak-mux replaces it. The loop that does this, one node at a time:
+On a host's first deployment, `host.sh install` installs haplak-mux before the shop; after
+that, only a newer haplak-mux replaces it. This is the part that puts the shop there:
 
-```{.bash include="ch20/deploy/production/deploy.sh" from='for i in "${nodes' to="done"}
+```{.bash include="ch20/deploy/production/host.sh" from="    install_config" to="    tidy"}
 ```
 
 The first deployment starts each node in turn, and the cluster serves once two are up. Every
-later one is a *rolling* upgrade: a node that was serving must serve again (with a quorum,
-caught up, as its `/up` says) before the next is touched, so two nodes are always up and the
-shop never stops. Other apps on the same hosts are untouched, and haplak-mux keeps running,
-only reading the routes again. If a node doesn't come back, the script stops, leaving the
-others alone, and tells you where to look.
+later one is a *rolling* upgrade: each node must serve again (with a quorum, caught up, as
+its `/up` says) before the next is touched, so two nodes are always up and the shop never
+stops. Other apps on the same hosts are untouched, and haplak-mux keeps running, only reading
+the routes again.
 
 ```console
 $ deploy/production/deploy.sh --firewall
@@ -403,11 +410,95 @@ $ deploy/production/deploy.sh check
 
 `check` shows each node's state, as `shop status` does on your laptop.
 
+If a node doesn't serve within a minute of its upgrade, the script shows the end of its log,
+puts its old program, config and secrets back, and stops, leaving the others alone. The shop
+serves throughout, and you can mend the new version in your own time.
+
+## What Happens to the Data
+
+A deployment never deletes data. But a new version may need to migrate it (Chapter 14), or
+may not be able to use it at all. It's better to know that beforehand than from a node that
+won't start, which is what the first round is for. On each host, the new shop asks the
+running one which models and formats it has, and compares them with its own:
+
+```console
+$ shop check-upgrade --config /etc/haplak/shop/config.json
+n0: its data is kept, and will be migrated (after which the older program can't
+be used)
+    Product: version 1 to 2, rewriting 12 rows once every node runs the new code
+```
+
+What `deploy.sh` does next depends on the answers:
+
+| The new program... | `deploy.sh` |
+|---|---|
+| keeps the data as it is | goes on |
+| will migrate it | asks you first (`--yes` doesn't), and backs it up |
+| can't use it | stops, saying why, with nothing changed |
+| can't tell, since a node can't say what it holds | stops (`--unchecked` goes on) |
+
+It also stops if a node is down or can't be reached, since upgrading another would leave two
+down (`--allow-down` goes on). To hear the answers and change nothing, use `--check-only`.
+
+A program *can't use* the data if a model was changed without a new version, if a new version
+doesn't say how to read the older rows, if the data is from a newer release than the program,
+or if Haplak's own format has changed, which it may until Haplak 1.0.
+
+**The backup** is made on the first node to be upgraded, just before it is, since an export
+needs a stopped node. It stays on that host, in `/var/lib/haplak/shop/backups/`, and only the
+newest is kept. Appendix D says what's in one, and what it can restore.
+
+::: warning
+A backup has everything in it, customers' personal data included, and deleting a customer's
+account doesn't reach it (Chapter 13). Delete it once you're sure of the new version. Until
+then, `deploy.sh check` reminds you that it's there.
+:::
+
+## Starting Again with No Data
+
+Sometimes the data can go: a staging cluster has served its purpose, or the shop isn't open
+yet and the new program can't use what's there.
+
+```console
+$ deploy/staging/deploy.sh wipe
+```
+
+It asks you to type the cluster's domain, so that you can't wipe the wrong one by habit, and
+no flag skips that. It needs to log in as root, or to use sudo without a password, as it
+changes several hosts at once.
+
+Wiped nodes can't be mixed with the rest: one that rejoined its cluster would be sent all the
+old data again by the others. So the wipe builds a *second* cluster on the same hosts, with
+new secrets, and moves the nodes to it. Each cluster needs a majority to serve, and the same
+three hosts can't give both one, so there's a moment when neither serves:
+
+1. Node 0 stops, and its data is set aside. Nodes 1 and 2 serve the old data.
+2. *The switch:* node 1 moves too, and the two start as the new cluster. They're a majority.
+3. Node 2 moves.
+
+Tried with five nodes, in containers on one machine, the switch left the site without any
+node to answer for less than a tenth of a second, and without a majority, so unable to take
+an order, for about a second. Between real hosts, expect a few seconds.
+
+Nothing is deleted yet. Each host keeps its old data, with the old program and secrets, in
+`/var/lib/haplak/staging-shop-before-wipe/`, and the certificates are copied to the new
+cluster (Let's Encrypt issues only so many a week). If the new cluster doesn't serve within
+half a minute or so, or anything fails before that, the old one is put back as it was. If the
+wipe itself is interrupted, run it again: it puts everything back, or goes on if the new
+cluster already serves. Once you're sure:
+
+```console
+$ deploy/staging/deploy.sh wipe --delete-old
+```
+
+The new secrets mean that old logins, invitations and links stop working. The first user,
+`admin`, is made again, with a new password in one node's log (Chapter 8).
+
 ::: {.note title="Draft"}
-The deployment above hasn't yet been run on real hosts for this draft: `deploy.sh`'s dry run
-is tested, the packages have been installed in a container, and each piece (the configs,
-haplak-mux in front of two apps, HTTPS with certificates ordered through it) is tested on
-its own. This section will show a real first deployment's output.
+`deploy.sh` has been run for this draft against containers running Debian and systemd, over
+ssh: first deployments, upgrades, a migration, a broken version put back, and wipes
+(interrupted ones too), with haplak-mux in front. Certificates, the firewall and real hosts
+far apart weren't part of that. This section will show a real first deployment's output.
 :::
 
 ## Direct Form: One App, No Mux
@@ -450,8 +541,10 @@ the same for every node, with nothing secret in it. On each host, haplak-mux own
 shop's staging cluster (or any other app) can share the machines, each in a block of ports of
 its own. The nodes serve the domain's DNS, delegated to them with NS and glue records, so
 customers are sent only to nodes that are up; each orders and renews its own certificate from
-Let's Encrypt through that DNS. `deploy.sh` deploys one node at a time, each serving again
-before the next, so the shop keeps serving through every deployment after the first.
+Let's Encrypt through that DNS. `deploy.sh` first asks every node what the new program would
+do with its data, and stops if it couldn't use it. Then it deploys one node at a time, each
+serving again before the next, so the shop keeps serving through every deployment after the
+first, and puts back a program that doesn't serve.
 
 In the next chapter, you'll look at what keeps the cluster secure: the nodes' signed and
 encrypted traffic, the headers every page carries, and what the firewall is for.

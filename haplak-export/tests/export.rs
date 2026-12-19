@@ -154,7 +154,7 @@ fn an_index_only_version_carries_on_and_a_new_shape_stops_changes() {
     let (_, snap) = export_to_string(|w| haplak_export::snapshot(&db, &ExportOptions::new(Format::Json), w));
     // Version 2: an index on `name`, the same fields.
     let node = db.close().unwrap();
-    let models2 = haplak_db::Models::new().define::<v2::Account>().unwrap().define::<Event>().unwrap();
+    let models2 = haplak_db::Models::new().define::<v2::Account>().unwrap().reads_older::<v2::Account>().define::<Event>().unwrap();
     let db = Database::open(node, models2, db_config(&dir)).unwrap();
     db.migrate::<v2::Account>().unwrap();
     let (text, _) = export_to_string(|w| haplak_export::changes(&db, snap.next, &ExportOptions::new(Format::Json), w));
@@ -163,7 +163,7 @@ fn an_index_only_version_carries_on_and_a_new_shape_stops_changes() {
     assert!(sql.contains(r#"CREATE INDEX IF NOT EXISTS "account__name""#), "{sql}");
     // Version 3: a new field. Changes across it are refused, naming the model and slot.
     let node = db.close().unwrap();
-    let models3 = haplak_db::Models::new().define::<v3::Account>().unwrap().define::<Event>().unwrap();
+    let models3 = haplak_db::Models::new().define::<v3::Account>().unwrap().reads_older::<v3::Account>().define::<Event>().unwrap();
     let db = Database::open(node, models3, db_config(&dir)).unwrap();
     match haplak_export::changes(&db, snap.next, &ExportOptions::new(Format::Json), &mut Vec::new()) {
         Err(haplak_export::Error::SchemaChanged(s)) => assert_eq!((s.model.as_str(), s.from, s.to), ("Account", Some(2), 3)),

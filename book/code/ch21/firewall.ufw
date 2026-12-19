@@ -1,0 +1,19 @@
+# Written by haplak-mux (or a direct-form app's package): do not edit. Each line is
+# one ufw rule; each app's peer-port rules are marked haplak:<package>, and replaced
+# whenever an app is installed or removed.
+allow 22/tcp
+allow 53
+allow 80/tcp
+allow 443/tcp
+allow proto tcp from 192.0.2.10 to any port 20410 comment haplak:shop
+allow proto udp from 192.0.2.10 to any port 20410 comment haplak:shop
+allow proto tcp from 198.51.100.20 to any port 20410 comment haplak:shop
+allow proto udp from 198.51.100.20 to any port 20410 comment haplak:shop
+allow proto tcp from 203.0.113.30 to any port 20410 comment haplak:shop
+allow proto udp from 203.0.113.30 to any port 20410 comment haplak:shop
+allow proto tcp from 192.0.2.10 to any port 43330 comment haplak:staging-shop
+allow proto udp from 192.0.2.10 to any port 43330 comment haplak:staging-shop
+allow proto tcp from 198.51.100.20 to any port 43330 comment haplak:staging-shop
+allow proto udp from 198.51.100.20 to any port 43330 comment haplak:staging-shop
+allow proto tcp from 203.0.113.30 to any port 43330 comment haplak:staging-shop
+allow proto udp from 203.0.113.30 to any port 43330 comment haplak:staging-shop

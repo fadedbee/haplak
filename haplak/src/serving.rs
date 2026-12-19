@@ -31,7 +31,7 @@ pub fn secured(router: Router, security: Arc<Security>, https: bool) -> Router {
     }))
 }
 
-pub use proxy::ProxyListener;
+pub use proxy::{HEADER_TIMEOUT, ProxyListener, read_header};
 
 mod proxy {
     use haplak_config::core::proxy::{self, Decoded};

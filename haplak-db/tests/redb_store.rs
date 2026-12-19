@@ -43,7 +43,7 @@ fn redb_matches_the_in_memory_store() {
             {
                 let mut store = RedbStore::new(&txn);
                 for (e, _, outcome) in log.iter().skip(i).take(n) {
-                    assert_eq!(&apply(&mut store, i as u64, e), outcome, "seed {seed}: command {i}");
+                    assert_eq!(&apply(&mut store, i as u64, slot_time(i), e), outcome, "seed {seed}: command {i}");
                     i += 1;
                 }
                 assert_eq!(store.error(), None);
@@ -71,7 +71,7 @@ fn transactions_run_on_redb_snapshots() {
     {
         let mut store = RedbStore::new(&txn);
         for (i, (e, _, _)) in log.iter().enumerate() {
-            apply(&mut store, i as u64, e);
+            apply(&mut store, i as u64, slot_time(i), e);
         }
     }
     txn.commit().unwrap();

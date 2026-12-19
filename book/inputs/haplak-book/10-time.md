@@ -1,46 +1,80 @@
 # Time and Background Work
 
 Until now, everything Kettle & Crumb does happens because someone asked: a page loaded, a
-button pressed, a form posted. A shop also has work nobody asks for. A basket left for an
-hour is holding stock that other customers can't buy, so it should be emptied. Every
-morning the staff want to know what's running low. In this chapter the shop does both, on
-every node, without doing either twice. Along the way you'll see why a cluster has no "the"
-clock, how nodes share work without a coordinator, and why the safest background task is
-one that can run twice and do no harm.
+button pressed, a form posted. A shop also has work nobody asks for. A basket left alone
+all afternoon is holding stock that other customers can't buy, so it should be emptied.
+Every morning the staff want to know what's running low. In this chapter the shop does both,
+once each, whichever nodes are up. Along the way you'll see why a cluster has no "the"
+clock, how it agrees on the time all the same, and how a row can say when something should
+be done to it.
 
-## Whose Clock? Time as Data in a Transaction
+## Whose Clock?
 
-Each node has its own clock, and no two agree exactly: they drift, and they're corrected
-by different time servers at different moments. A transaction's closure may run on any
-node, more than once, and every node must reach the same decision about it from the log
-alone. So a closure must never read the clock: two nodes checking "is this basket an hour
-old?" against their own clocks could disagree.
+Each node has its own clock, and no two agree exactly. Now and then one is badly wrong: a
+machine starts with last year's date, or its time service has stopped. If the shop asked its
+own node's clock, one wrong clock could empty every basket in the shop.
 
-Instead, the shop reads the clock in one place, outside every transaction:
+So it asks the database, which knows how far the other nodes' clocks are from its own, and
+takes the one in the middle: with three nodes, one wrong clock is outvoted. That's
+`db.now()`, and you've seen it already, checking a card's expiry in Chapter 9. It gives a
+`ClusterTime`,\index{cluster time} which you can add a `Duration` to, and compare with
+another.
 
-```{.rust include="ch10/src/clock.rs" anchor="now"}
-```
+An order's `placed_at` goes one step further. It's an `AgreedTime`:\index{agreed time} the
+moment the whole cluster agreed to the order. No order agreed later can have an earlier one,
+whichever nodes took them, so sorting by it gives the order things really happened in. The
+price of that is that nobody knows it until the order is placed. In the transaction that
+places it, `AgreedTime::on_commit()` stands in for a time that isn't known yet, and the
+database puts the real one in its place.
 
-and passes the time *into* the work as data. A basket records when it last changed, by the
-clock of the node that changed it:
+That gives a rule for which to use:
+
+- **`AgreedTime` for when something happened:** an order placed, a product added.
+- **`ClusterTime` for when something should happen:** a basket emptied, a report sent.
+
+A plain number won't do for either. A field called `placed_ms: u64` doesn't compile: nothing
+about it says that it's a time, or by whose clock, so `#[haplak::model]` asks for one of
+these types instead.
+
+### Read the Clock Outside the Transaction
+
+`db.now()` belongs to the database, not to the transaction, so the shop reads it before a
+transaction and takes the answer in with it. A transaction's closure may run more than once
+(Chapter 3), and each run should be deciding the same question, not a slightly later one. And
+code that is *given* the time can be tested at any time you like, as the card's expiry was,
+without waiting for it.
+
+## A Basket That Empties Itself
+
+A basket now says when it's to be emptied:
 
 ```{.rust include="ch10/src/models/basket.rs" anchor="basket"}
 ```
 
-Putting a product in a basket now takes the time as an argument, read before the
-transaction:
+`#[deadline]`\index{deadline} on a field means that the database acts when that time
+passes: it hands the row to a function of yours. Every change to a basket moves its deadline
+on to half an hour from now:
 
 ```{.rust include="ch10/src/baskets.rs" anchor="add"}
 ```
 
-1. None left on the shelf: refused, as in Chapter 6.
-2. The time, as given. Every node applies the same number, whichever node's clock it came
-   from.
-3. One fewer on the shelf.
-4. Decided and applied.
+1. Half an hour from now, read before the transaction.
+2. None left on the shelf: refused, as in Chapter 6.
+3. However long the basket had left, it has half an hour again.
+4. One fewer on the shelf.
+5. Decided and applied.
 
-Because the time is data in the log, every node agrees on when each basket last changed,
-even though their clocks don't agree on what time it is now.
+When nobody has touched a basket for half an hour, this function is given it:
+
+```{.rust include="ch10/src/background.rs" anchor="empty"}
+```
+
+It runs as a transaction like any other: it reads, it writes, and it commits everywhere or
+nowhere. Deleting the row removes its deadline too. The app says which function goes with
+which deadline, and won't start if one has none:
+
+```{.rust include="ch10/src/lib.rs" anchor="deadline"}
+```
 
 ::: note
 `Basket` has a new field, so a shop that ran Chapter 9's code has baskets stored without
@@ -48,147 +82,143 @@ it. Start this chapter's shop with `./run.sh --fresh`. Chapter 14 shows how to c
 model while the shop runs, without losing anything.
 :::
 
-::: {.note title="Draft"}
-haplak-consensus already agrees a time for the whole cluster, carried in the log. haplak-db
-doesn't yet let a transaction set a *deadline* on that agreed time ("empty this basket at
-14:30"), which every node would act on at the same point in the log, with no background
-thread at all. When it does, this chapter will use it for idle baskets, and keep the
-background thread for work that must call the outside world, such as email.
-:::
-
-## One Node at a Time: Claims and Owners
-
-Every node runs the same background work. If all of them emptied every idle basket, they'd
-all try at once, and conflict (harmlessly, as you'll see, but wastefully). Better that each
-basket has one node responsible for it, chosen in a way every node agrees on without asking
-the others: its *owner*,\index{owner} from a hash of its id.
-
-```{.rust include="ch10/src/core/idle.rs" anchor="rules"}
-```
-
-A basket's owner empties it once it's been idle half an hour. The other nodes give the
-owner ten more minutes, then any of them will do it, in case the owner is down. The rules
-are pure, so they're tested without a clock:
-
-```{.rust include="ch10/src/core/idle.rs" anchor="tests"}
-```
-
-Owners are an efficiency, not a lock. Nothing stops two nodes emptying the same basket at
-once (the owner, and another that thinks the owner is down). What makes that safe is the
-next section.
-
-## Emptying Idle Baskets
-
-The sweep reads this node's baskets, and empties each one this node should:
-
-```{.rust include="ch10/src/background.rs" anchor="sweep"}
-```
-
-1. The basket has gone: another node emptied it first, or the customer checked out.
-2. The basket changed since the sweep read it: the customer is back. Leave it alone.
-
-The check that matters happens *inside* the transaction. The sweep's read of the baskets
-is a moment old by the time it acts, and another node may be acting too. The transaction
-reads the basket again and checks that it's still there and still idle; if two nodes empty
-the same basket, the second finds it gone, or conflicts with the first and then finds it
-gone, and does nothing. Emptying is safe to do twice, and that's what lets the owners'
-rule be merely a courtesy.
+What if the customer comes back at the last moment, just as their basket is being emptied?
+Two transactions then want to change the same basket, and the log puts one first. If the
+customer's is first, the emptying conflicts with it, looks again, and finds a basket with half
+an hour left, so there's nothing to do. If the emptying is first, the customer's runs again,
+finds no basket, and starts a new one with the product they chose.
 
 Each line's product goes back on the shelf with no check that it's still there: a line's
 `Ref` is checked by every node, so it is. The basket itself is another matter. The
-visitor's session cookie still names it after the sweep has removed it, and nothing can
+visitor's session cookie still names it after it has been emptied, and nothing can
 stop that: the cookie is in the browser, outside the database, so no node can check it or
 clear it. So the session's basket id is a plain `String`, and every page that reads it
 treats a basket that has gone as an empty one. A key that names something outside the
 database can't be a `Ref`, and the code that uses it must expect it to be gone.
 
-This test drives the sweep with times of its own, so it needn't wait half an hour:
+The test needn't wait half an hour. `run_deadlines` runs every deadline that would be due by a
+time you give it:
 
 ```{.rust include="ch10/tests/background.rs" anchor="idle"}
 ```
 
-## Retries, Backoff, and Doing Things Safely Twice
+1. Halfway there: nothing is due, so the basket stays.
 
-A thread on each node does the work, every minute:
+## What If That Node Dies?
 
-```{.rust include="ch10/src/background.rs" anchor="start"}
-```
+A deadline's function runs on one node, not on all three. Which one? It doesn't matter much,
+because no node owns the work. The deadline is in a row, every node has the row, and every
+node is watching for it.
 
-1. The thread holds the shop *weakly*, so it doesn't keep it alive: once the shop has
-   stopped, the next wake finds it gone, and the thread ends.
-2. After a failure (the cluster lost its majority, say) it waits twice as long, up to ten
-   minutes, so a node in trouble doesn't make more of it. A success sets it back to a
-   minute.
+They take turns. From the row's key, each node works out the same order for them all, leaving
+out any it can't hear from. The first tries as soon as the deadline passes, the second five
+seconds later if the work still isn't done, and so on.
 
-The router starts it, as it seeded the catalogue:
+- **If the first node died an hour ago,** it's been left out, and the next does the work at
+  once.
+- **If it dies before its transaction is decided,** nothing has changed, and the next node
+  does the work a few seconds later.
+- **If it dies after that,** the work is done, on every node.
+- **If it was only slow, and two nodes try,** one transaction commits. The other conflicts,
+  looks again, and finds nothing to do.
+- **If most of the nodes are down,** nothing can commit, so deadlines wait. They run when a
+  majority is back.
 
-```{.rust include="ch10/src/lib.rs" anchor="background"}
-```
-
-Background work in a cluster comes down to one rule: **make each piece safe to do twice**.
-A node may crash after doing something and before recording it; a timeout may hide a write
-that committed; two nodes may each think it's their turn. The shop's work follows the rule
-in two ways:
-
-- **Check inside the transaction.** Emptying a basket rereads it and checks it's still idle,
-  so a second attempt finds nothing to do.
-- **Record what was done, in the same transaction.** The daily report, next, writes "done
-  today" in the same transaction that queues its emails, so the record and the emails exist
-  together or not at all.
+The cluster decides that a deadline has passed by agreed time, as it gave the order its time,
+so every change made before the deadline has already been applied. In a quiet shop that can
+make it a second or two late.
 
 ::: {.sidebar .rustaceans title="Why not a job queue?"}
 Rails and Django apps usually hand background work to a queue (Sidekiq, Celery) backed by
-Redis. Here the database is already replicated and already ordered by consensus, so a table
-can be the queue: haplak-mail's outbox (Chapter 9) is one. The patterns are the same as a
-queue's (claim a job, do it, record it), but there's no broker to run, and a job and the
-change that caused it commit together.
+Redis. Here the database is already replicated and already ordered by consensus, so a row
+can be the job: its deadline says when, its other fields say what, and it commits together
+with the change that caused it. There's no broker to run, and no worker to watch.
 :::
 
-## Scheduled Tasks
+## Work on a Schedule
 
-Every morning from seven, the admins get an email listing the products running low. Every
-node checks every minute whether it's due, and the cluster must send it once a day, not
-three times. The task's row says when it last ran:
+Every morning at seven, the admins get an email listing the products running low. That's a
+deadline too. It needs a row to be on:
 
 ```{.rust include="ch10/src/models/task.rs" anchor="task"}
 ```
 
-and when it's due is pure:
+Its key is a natural one, the task's name (Chapter 3): the code that runs the task knows its
+name, nothing else refers to the row, and the name never changes, so an id would add nothing.
 
-```{.rust include="ch10/src/core/daily.rs" anchor="due"}
+When the task is next due is pure:
+
+```{.rust include="ch10/src/core/daily.rs" anchor="next"}
 ```
 
-The task itself reads, builds the emails, and then *claims the day* in a transaction:
+The first node to start makes the row, as the first to start fills the catalogue. And every
+node gives the deadline its function:
+
+```{.rust include="ch10/src/background.rs" anchor="schedule"}
+```
+
+This one is a closure, given to the database rather than to the app, because it needs
+something the app doesn't have until it's running: the shop's messages, to write the report
+in. So the router calls it, after filling the catalogue:
+
+```{.rust include="ch10/src/lib.rs" anchor="schedule"}
+```
+
+The report reads the products, queues the emails, and moves its own deadline on:
 
 ```{.rust include="ch10/src/background.rs" anchor="report"}
 ```
 
-1. This node already knows it ran today: nothing to do, and nothing written.
-2. It ran today after all: another node claimed the day between this node's read and its
-   transaction (or the transaction conflicted with that node's, and ran again).
-3. The day, claimed, and the emails queued, in one transaction.
+1. Queued in the outbox (Chapter 9), not sent: a transaction changes only the database.
+2. The next one is due tomorrow. The emails and the new deadline commit together, so there
+   can't be one without the other.
 
-When three nodes all decide at 07:00 that the report is due, all three write the task's
-row; the log puts one first, and the other two conflict, run again, find today claimed, and
-return without queueing anything. The test makes all three nodes try at once:
+That last step is what a deadline's function must always do: delete the row, as
+`empty_basket` does, or give it a later time. One that does neither would be due again at
+once, and for ever, so its transaction is refused.
+
+`next_morning` is worked out from `now`, not from yesterday's deadline. If the whole cluster
+is off for a week, the admins get one report when it comes back, not seven.
+
+The test makes all three nodes try at once, and counts the emails:
 
 ```{.rust include="ch10/tests/background.rs" anchor="daily"}
 ```
 
+1. Three nodes send one report between them: the log puts one node's transaction first, and
+   the others run again and find that it isn't due until tomorrow.
+
 ::: note
 The report's emails go to admins who have given an email address on their account page.
-The task's day is in UTC, so a shop on the other side of the world gets its "morning"
-report at seven, UTC.
+Seven o'clock is in UTC, so a shop on the other side of the world gets its "morning" report
+at some other time of its day.
 :::
+
+## Failures, and Doing Things Safely Twice
+
+A deadline's function can fail: it refuses, or the cluster loses its majority halfway. Then
+nothing it wrote is kept, and the deadline is tried again, after a second, then two, then
+four, up to once an hour, while the others carry on. The failure is in the node's log, and
+on the status page (Chapter 22), until it succeeds.
+
+So the work may be *tried* many times, but it's *done* once, because the work and the record
+that it's done are one transaction. That's the rule to hold on to for anything a cluster does
+by itself: **record what was done in the same transaction that does it.**
+
+It works only for work that is a change to the database. Sending an email isn't. A node may
+send one and crash before recording it, and then no node can tell whether it went. For work
+like that, the rule is the next best thing: **make it safe to do twice.** That's why the report
+queues its emails rather than sending them, and why haplak-mail gives each one a `Message-ID`
+that lets mail systems drop a second copy (Chapter 9).
 
 ## Summary
 
-A transaction must never read the clock; the shop reads it once, outside, and passes the
-time in as data, so every node agrees on when a basket last changed. Background work runs
-on every node, every minute, from a thread that holds the shop weakly and backs off after
-failures. Each idle basket has an owner node, chosen by a hash every node computes alike,
-and the others step in after a grace. Every piece of work is safe to do twice: it checks
-again inside its transaction, and records what it did in the same transaction it does it
-in, which is how a daily task runs once for the whole cluster.
+No node's clock can be trusted alone, so the shop asks the database: `db.now()` is the time by
+the cluster's clocks, read before a transaction, for when something should happen. An
+`AgreedTime` is filled in as a transaction commits, for when something did. A `#[deadline]` on
+a row's field has the database hand the row to a function once its time passes: on one node, in
+a transaction, with the others ready to take over if that node dies. The function deletes the
+row or moves its deadline, in the same transaction as its work, so the work is done once. A
+scheduled task is the same thing, with a row that always has a next time.
 
 In the next chapter, the catalogue grows: pages of products, and a search box.

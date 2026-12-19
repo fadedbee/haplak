@@ -1,6 +1,7 @@
 <h1>{t("auth-title-forgot")}</h1>
 <p :if={@sent} class="notice" role="status">{t("auth-done-forgot-sent")}</p>
-<p class="muted">{t("auth-forgot-help")}</p>
+<p :if={!@recovery} class="muted">{t("auth-forgot-help")}</p>
+<p :if={@recovery} class="muted">{t("auth-forgot-recovery-help")}</p>
 <form method="post" action={paths::forgot()}>
   <input type="hidden" name="_csrf_token" value={&@csrf}>
   <.form_problem form={&@form}/>

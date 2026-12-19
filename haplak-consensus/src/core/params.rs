@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TICK_MS: u64 = 5;
 pub const DEFAULT_RETRY_MS: u64 = 50;
-pub const DEFAULT_HEARTBEAT_MS: u64 = 10_000;
+pub const DEFAULT_HEARTBEAT_MS: u64 = 1_000;
 pub const DEFAULT_HEDGE_DELAY_MS: u64 = 100;
 pub const DEFAULT_FETCH_BATCH: u64 = 64;
 pub const DEFAULT_FLOOR_MARGIN_MS: u64 = 1_000;

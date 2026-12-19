@@ -2,7 +2,7 @@
 //! and encoding, for queries and responses alike.
 //!
 //! Only the record types this server deals in get structured data (A, AAAA,
-//! NS, CNAME and SOA); any other type is kept as raw bytes.  Names are
+//! NS, CNAME, SOA, TXT, MX and SRV); any other type is kept as raw bytes.  Names are
 //! compressed when encoding.  Parsing never panics: anything malformed is an
 //! `Err`.
 
@@ -13,8 +13,10 @@ pub const TYPE_A: u16 = 1;
 pub const TYPE_NS: u16 = 2;
 pub const TYPE_CNAME: u16 = 5;
 pub const TYPE_SOA: u16 = 6;
+pub const TYPE_MX: u16 = 15;
 pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
 pub const TYPE_OPT: u16 = 41;
 pub const TYPE_IXFR: u16 = 251;
 pub const TYPE_AXFR: u16 = 252;
@@ -205,6 +207,8 @@ pub enum RData {
     Soa(Soa),
     /// Character-strings of at most 255 bytes each.
     Txt(Vec<Vec<u8>>),
+    Mx { preference: u16, exchange: Name },
+    Srv { priority: u16, weight: u16, port: u16, target: Name },
     /// Any other type, as raw bytes.
     Other { rtype: u16, bytes: Vec<u8> },
 }
@@ -218,6 +222,8 @@ impl RData {
             RData::Cname(_) => TYPE_CNAME,
             RData::Soa(_) => TYPE_SOA,
             RData::Txt(_) => TYPE_TXT,
+            RData::Mx { .. } => TYPE_MX,
+            RData::Srv { .. } => TYPE_SRV,
             RData::Other { rtype, .. } => *rtype,
         }
     }
@@ -445,6 +451,8 @@ impl Reader<'_> {
                 expire: self.u32()?,
                 minimum: self.u32()?,
             }),
+            TYPE_MX => RData::Mx { preference: self.u16()?, exchange: self.name()? },
+            TYPE_SRV => RData::Srv { priority: self.u16()?, weight: self.u16()?, port: self.u16()?, target: self.name()? },
             TYPE_TXT => {
                 let mut strings = Vec::new();
                 while self.pos < end {
@@ -496,6 +504,15 @@ impl Writer {
         self.u8(0);
     }
 
+    /// Writes a name in full, for records whose names mustn't be compressed.
+    fn whole_name(&mut self, n: &Name) {
+        for label in &n.labels {
+            self.u8(label.len() as u8);
+            self.b.extend_from_slice(label);
+        }
+        self.u8(0);
+    }
+
     fn record(&mut self, r: &Record) {
         self.name(&r.name);
         self.u16(r.data.rtype());
@@ -520,6 +537,16 @@ impl Writer {
                     self.b.push(t.len() as u8);
                     self.b.extend_from_slice(t);
                 }
+            }
+            RData::Mx { preference, exchange } => {
+                self.u16(*preference);
+                self.name(exchange);
+            }
+            RData::Srv { priority, weight, port, target } => {
+                for v in [priority, weight, port] {
+                    self.u16(*v);
+                }
+                self.whole_name(target); // RFC 2782
             }
             RData::Other { bytes, .. } => self.b.extend_from_slice(bytes),
         }
@@ -561,6 +588,8 @@ mod tests {
                 }),
             )],
             additional: vec![
+                Record::new(name("example.org"), 7, RData::Mx { preference: 10, exchange: name("mx.example.org") }),
+                Record::new(name("_imaps._tcp.example.org"), 7, RData::Srv { priority: 0, weight: 1, port: 993, target: name("mail.example.org") }),
                 Record::new(name("x.example.org"), 7, RData::Txt(vec![b"hello".to_vec(), Vec::new(), vec![b'x'; 255]])),
                 Record::new(name("x.example.org"), 7, RData::Other { rtype: 99, bytes: b"\x05hello".to_vec() }),
             ],

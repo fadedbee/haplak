@@ -9,7 +9,6 @@
 
 use crate::core::message::{Outgoing, message_id};
 use crate::core::outbox::{Email, EmailIndex};
-use crate::mail::now_ms;
 use crate::transport::Transport;
 use haplak_db::{Database, Error, Freshness};
 use std::sync::Arc;
@@ -66,8 +65,8 @@ impl Worker {
         let (me, nodes) = (self.db.node().id(), self.db.node().cluster_size());
         let mut changes = self.db.watch::<Email>(..).ok();
         while !stop.load(Ordering::Relaxed) {
-            let now = now_ms();
-            let due = self.db.read(Freshness::Local, |tx| tx.range_by(EmailIndex::due_ms, ..=now)).unwrap_or_default();
+            let now = self.db.now();
+            let due = self.db.read(Freshness::Local, |tx| tx.range_by(EmailIndex::due_at, ..=now)).unwrap_or_default();
             for e in due.into_iter().filter(|e| e.may_claim(me, nodes, now)) {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -88,8 +87,8 @@ impl Worker {
 
     /// Claims email `id`, sends it, and records how it went.
     fn attempt(&self, id: &str, me: u16, nodes: usize) {
+        let now = self.db.now();
         let claimed = self.db.write(|tx| {
-            let now = now_ms();
             let mut e: Email = tx.get(id)?.ok_or_else(|| haplak_db::refused("mail-gone"))?;
             if !e.may_claim(me, nodes, now) {
                 return Err(haplak_db::refused("mail-not-due")); // another node took it
@@ -113,16 +112,16 @@ impl Worker {
         if let Some(Err(err)) = &outcome {
             eprintln!("n{me}: mail {id}: {}{}", if err.permanent { "failed for good: " } else { "failed: " }, err.error);
         }
+        let now = self.db.now();
         let recorded = self.db.write(|tx| {
-            let now = now_ms();
             let Some(mut e) = tx.get::<Email, str>(id)? else { return Ok(()) };
             if !e.claimed_by(me) {
                 return Ok(()); // the claim expired, and another node took it
             }
             match &outcome {
-                Some(Ok(provider_id)) => e.sent(me, now, provider_id.clone()),
+                Some(Ok(provider_id)) => e.sent(me, provider_id.clone()),
                 Some(Err(err)) => e.failed(now, err.permanent),
-                None => e.forgotten(now),
+                None => e.forgotten(),
             }
             if e.done() {
                 e.content = None;

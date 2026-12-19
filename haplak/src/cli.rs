@@ -5,7 +5,9 @@
 //! shop cluster-config --dir DIR [--nodes 3] [--base-port 7400] [--http-base 8080]
 //! shop verify --config FILE...          the stopped nodes' databases are identical, or which differ
 //! shop status --config FILE             the node's state and last applied slot (from its /up)
+//! shop check-upgrade --config FILE      what would happen to the node's data if this program replaced the one it runs
 //! shop route --config FILE              the node's route.json, for haplak-mux
+//! shop console --config FILE [COMMAND]  looks at the stopped node's data (haplak_db::console)
 //! shop --config FILE [flags] show-config  the config the node would run with, as JSON
 //! shop export ... / shop import ...     with the `export` feature
 //! ```
@@ -15,7 +17,12 @@ use crate::config::Config;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use haplak_config::DevConfig;
-use std::io::{Read, Write};
+use haplak_db::Models;
+use haplak_db::console::{Console, File, file_holds};
+use haplak_db::core::console::{Command as Ask, parse};
+use haplak_db::core::store::Snapshot;
+use haplak_db::core::upgrade::{Holds, Verdict, judge, verdict};
+use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -41,18 +48,46 @@ enum Cmd {
     Verify,
     /// Show the node's state and last applied slot, from its /up.
     Status,
+    /// Say what would happen to the node's data if this program replaced the one it runs:
+    /// kept, migrated or refused. It changes nothing. The node is asked if it's running, else
+    /// its database file is read. It exits with 0 (kept), 5 (kept, and still being migrated), 10
+    /// (it will be migrated), 20 (refused: this program can't use it), or 30 (it can't tell).
+    CheckUpgrade(CheckUpgradeArgs),
     /// Print the node's route for haplak-mux (its `route.json`): its zone, names and
     /// ports, from its config. Nothing secret is in it.
     Route,
     /// Print the config the node would run with, as JSON: the file, the flags given
     /// before `show-config` over it, and every default (the app's settings included).
     ShowConfig,
+    /// Look at a stopped node's data, at a prompt or with one command (`help` lists them).
+    /// It only reads.
+    Console(ConsoleArgs),
     /// Export a stopped node's database (JSON, MariaDB or PostgreSQL).
     #[cfg(feature = "export")]
     Export(haplak_export::cli::ExportArgs),
     /// Restore a JSON export into a new, empty cluster, through this node.
     #[cfg(feature = "export")]
     Import(haplak_export::cli::ImportArgs),
+}
+
+#[derive(Args)]
+struct CheckUpgradeArgs {
+    /// Print what was found as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Instead, print what the node holds: how many rows each model has.
+    #[arg(long, conflicts_with = "json")]
+    contents: bool,
+}
+
+#[derive(Args)]
+struct ConsoleArgs {
+    /// Show the fields marked `#[export(skip)]` too (those marked `#[secret]` never are).
+    #[arg(long)]
+    show_hidden: bool,
+    /// One command to answer, such as `last 20 Order`, instead of a prompt.
+    #[arg(value_name = "COMMAND", allow_negative_numbers = true)]
+    command: Vec<String>,
 }
 
 #[derive(Args)]
@@ -114,7 +149,15 @@ fn command(app: App, router: impl FnOnce(&Context) -> Result<axum::Router, Strin
                 let running = app.start(config, router).await?;
                 let id = running.context.node;
                 println!("n{id}: serving {}", running.url());
-                stopping().await;
+                tokio::select! {
+                    () = stopping() => {}
+                    // Its data would only get older: better to exit, for DNS and haplak-mux to
+                    // send visitors elsewhere, and for systemd to try again.
+                    why = running.failed() => {
+                        eprintln!("{bin}: n{id} has stopped: {why}");
+                        std::process::exit(1);
+                    }
+                }
                 running.stop().await?;
                 println!("n{id}: stopped");
                 Ok(())
@@ -153,6 +196,31 @@ fn command(app: App, router: impl FnOnce(&Context) -> Result<axum::Router, Strin
                 std::process::exit(1);
             }
             Ok(())
+        }
+        Some(Cmd::CheckUpgrade(args)) => {
+            let config = Config::from_matches(one("check-upgrade")?, &matches)?;
+            std::process::exit(if args.contents { contents(&config) } else { check_upgrade(&config, &app.models()?, args.json) });
+        }
+        Some(Cmd::Console(args)) => {
+            let config = Config::from_matches(one("console")?, &matches)?;
+            let (models, file) = (app.models()?, File::open(&config.db.path)?);
+            let console = Console::new(&models, file.snapshot()).show_hidden(args.show_hidden);
+            let mut out = std::io::stdout().lock();
+            let done = if args.command.is_empty() {
+                let input = std::io::stdin().lock();
+                let prompt = input.is_terminal().then(|| format!("{bin}> "));
+                prompt_loop(&console, input, &mut out, prompt.as_deref())
+            } else {
+                match parse(&typed(&args.command))? {
+                    Some(command) => writeln!(out, "{}", console.answer(&command)?),
+                    None => Ok(()),
+                }
+            };
+            match done {
+                // Whatever read the answers (`head`, say) has had enough.
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+                done => Ok(done?),
+            }
         }
         #[cfg(feature = "export")]
         Some(Cmd::Export(e)) => {
@@ -193,6 +261,34 @@ fn effective(settings: Option<crate::app::SettingsType>, file: Option<&Path>, ma
         None => e,
     })?;
     Ok(config)
+}
+
+/// The console's command, from words the shell has taken the quotes off: one with spaces in it
+/// gets them back.
+fn typed(words: &[String]) -> String {
+    let word = |w: &String| if w.contains(char::is_whitespace) && !w.contains('"') { format!("\"{w}\"") } else { w.clone() };
+    words.iter().map(word).collect::<Vec<_>>().join(" ")
+}
+
+/// Answers each line of `input`, until `quit` or its end. `prompt` is written before each, for
+/// a person.
+fn prompt_loop<S: Snapshot>(console: &Console<S>, input: impl BufRead, out: &mut impl Write, prompt: Option<&str>) -> std::io::Result<()> {
+    if prompt.is_some() {
+        writeln!(out, "Reading only. Type help for the commands.")?;
+    }
+    let ask = |out: &mut dyn Write| prompt.map_or(Ok(()), |p| write!(out, "{p}").and_then(|()| out.flush()));
+    ask(out)?;
+    for line in input.lines() {
+        match parse(&line?) {
+            Ok(Some(Ask::Quit)) => return Ok(()),
+            Ok(Some(command)) => writeln!(out, "{}", console.answer(&command).unwrap_or_else(|e| e))?,
+            Ok(None) => {}
+            Err(e) => writeln!(out, "{e}")?,
+        }
+        ask(out)?;
+    }
+    // Ctrl-D leaves the cursor after the prompt.
+    if prompt.is_some() { writeln!(out) } else { Ok(()) }
 }
 
 /// Ctrl-C or SIGTERM.
@@ -267,14 +363,92 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(text.as_bytes())
 }
 
-/// `status`: asks the node's `/up` (over a loopback address, so it answers with its figures)
-/// and prints them. Whether the node is up.
-fn status(config: &Config) -> Result<bool> {
-    let id = config.node.id;
+/// Where this machine reaches the node's plain HTTP: over a loopback address, if it listens on
+/// every address.
+fn local_addr(config: &Config) -> SocketAddr {
     let mut addr = config.http;
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv4() { std::net::Ipv4Addr::LOCALHOST.into() } else { std::net::Ipv6Addr::LOCALHOST.into() });
     }
+    addr
+}
+
+/// `check-upgrade`'s exit code when the node can't be asked.
+const CANNOT_TELL: i32 = 30;
+
+/// `check-upgrade --contents`: how many rows the node holds of each model, and its exit code.
+fn contents(config: &Config) -> i32 {
+    let id = config.node.id;
+    match node_holds(config) {
+        Ok(None) => println!("n{id}: it has no data yet"),
+        Ok(Some(holds)) if holds.models.is_empty() => println!("n{id}: its data is in another format, so its rows can't be counted"),
+        Ok(Some(holds)) => {
+            println!("n{id} holds:");
+            for m in holds.models.values().filter(|m| m.rows > 0) {
+                println!("    {}: {} row{}", m.definition.name, m.rows, if m.rows == 1 { "" } else { "s" });
+            }
+        }
+        Err(why) => {
+            println!("n{id}: {why}");
+            return CANNOT_TELL;
+        }
+    }
+    0
+}
+
+/// `check-upgrade`: prints what would happen to the node's data, and the exit code that says so.
+fn check_upgrade(config: &Config, models: &Models, json: bool) -> i32 {
+    let id = config.node.id;
+    let (verdict, found, code) = match models.check_references().map_err(|e| e.to_string()).map(|()| node_holds(config)) {
+        Err(e) => ("refuse", vec![e], 20),
+        Ok(Err(why)) => ("cannot-tell", vec![why], CANNOT_TELL),
+        Ok(Ok(None)) => ("keep", vec!["it has no data yet".into()], 0),
+        Ok(Ok(Some(holds))) => {
+            let found = judge(&holds, models.code());
+            let (name, code) = match verdict(&found) {
+                Verdict::Keep => ("keep", 0),
+                Verdict::Migrating => ("migrating", 5),
+                Verdict::Migrate => ("migrate", 10),
+                Verdict::Refuse => ("refuse", 20),
+            };
+            (name, found.iter().map(ToString::to_string).collect(), code)
+        }
+    };
+    if json {
+        println!("{}", serde_json::json!({ "node": id, "verdict": verdict, "found": found }));
+        return code;
+    }
+    let says = match verdict {
+        "keep" => "its data is kept",
+        "migrating" => "its data is kept, and a migration is still in progress",
+        "migrate" => "its data is kept, and will be migrated (after which the older program can't be used)",
+        "refuse" => "this program can't use its data",
+        _ => "can't tell what would happen to its data",
+    };
+    println!("n{id}: {says}");
+    for line in found.iter().flat_map(|f| f.lines()) {
+        println!("    {line}");
+    }
+    code
+}
+
+/// What the node holds: as it says itself if it's running, else as its file has it (`None`: it
+/// has none).
+fn node_holds(config: &Config) -> Result<Option<Holds>, String> {
+    match get(local_addr(config), crate::up::HOLDS, config.proxy_protocol) {
+        Ok((200, body)) => Holds::parse(&body).map(Some),
+        Ok((code, _)) => Err(format!("the program running there is too old to say what it holds (it answered {code})")),
+        // Not running, or not serving yet: then the file is in use, and can't be read.
+        Err(_) if config.db.path.exists() => file_holds(&config.db.path).map(Some),
+        Err(_) => Ok(None),
+    }
+}
+
+/// `status`: asks the node's `/up` (over a loopback address, so it answers with its figures)
+/// and prints them. Whether the node is up.
+fn status(config: &Config) -> Result<bool> {
+    let id = config.node.id;
+    let addr = local_addr(config);
     match get(addr, crate::up::PATH, config.proxy_protocol) {
         Ok((code, body)) => {
             let shown = serde_json::from_str::<serde_json::Value>(&body).map(|v| serde_json::to_string_pretty(&v).unwrap_or(body.clone())).unwrap_or(body);
@@ -316,5 +490,26 @@ mod tests {
         assert_eq!(Cli::from_arg_matches(&m).unwrap().config, [PathBuf::from("a.json"), PathBuf::from("b.json")]);
         let m = Cli::command().try_get_matches_from(["shop", "--config", "a.json", "status"]).unwrap();
         assert_eq!(Cli::from_arg_matches(&m).unwrap().config, [PathBuf::from("a.json")]);
+    }
+
+    #[test]
+    fn the_console_takes_a_command_or_reads_them() {
+        let m = Cli::command().try_get_matches_from(["shop", "console", "get", "Reading", "-5", "--config", "a.json", "--show-hidden"]).unwrap();
+        let cli = Cli::from_arg_matches(&m).unwrap();
+        let Some(Cmd::Console(args)) = cli.cmd else { panic!("not console") };
+        assert!(args.show_hidden && cli.config == [PathBuf::from("a.json")]);
+        assert_eq!(typed(&args.command), "get Reading -5");
+        assert_eq!(typed(&["get".into(), "Product".into(), "a cosy".into()]), "get Product \"a cosy\"");
+
+        let (models, store) = (haplak_db::Models::new(), haplak_db::core::memstore::MemStore::default());
+        let console = Console::new(&models, &store);
+        let run = |input: &str, prompt: Option<&str>| {
+            let mut out = Vec::new();
+            prompt_loop(&console, input.as_bytes(), &mut out, prompt).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let said = run("dance\n\nget Order 1\nquit\ntables\n", None);
+        assert_eq!(said.lines().count(), 2, "an error doesn't end it, and quit does: {said}");
+        assert!(run("", Some("shop> ")).ends_with("shop> \n"));
     }
 }

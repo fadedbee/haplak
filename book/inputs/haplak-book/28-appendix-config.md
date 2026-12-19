@@ -13,7 +13,9 @@ node would run with, and `shop --help` describes each one.
 shop --config FILE [FLAGS]                serve one node (the default)
 shop --config FILE [FLAGS] show-config    the config it would run with, as JSON
 shop --config FILE status                 the node's state, from its /up
+shop --config FILE check-upgrade          what this program would do with the node's data
 shop --config FILE route                  its route.json, for haplak-mux (Chapter 20)
+shop --config FILE console [COMMAND]      look at a stopped node's data (Chapter 3)
 shop verify --config FILE...              whether stopped nodes' databases are identical
 shop cluster-config --dir DIR [FLAGS]     configs and secrets for a cluster on this machine
 shop --config FILE export [OPTIONS]       export a stopped node's database (Appendix D)
@@ -21,7 +23,8 @@ shop --config FILE import FILE            restore a JSON export into an empty da
 ```
 
 `--config` names a node's config file; `verify` takes one per node. Flags for the node go
-before a subcommand.
+before a subcommand. `console` with no command gives a prompt; with `--show-hidden` it shows
+the fields marked `#[export(skip)]` too, though never those marked `#[secret]`.
 
 ## The Top Level
 
@@ -57,7 +60,7 @@ before a subcommand.
 |---|---|---|---|
 | `tick_ms` | `--tick-ms` | `5` | How often retries, heartbeats and hedging are checked |
 | `retry_ms` | `--retry-ms` | `50` | When to send an unanswered request again |
-| `heartbeat_ms` | `--heartbeat-ms` | `10000` | A heartbeat goes to a node sent nothing else for this long; DNS counts a node as up for 2.5 times this |
+| `heartbeat_ms` | `--heartbeat-ms` | `1000` | A heartbeat goes to a node sent nothing else for this long; DNS counts a node as up for 2.5 times this |
 | `hedge_delay_ms` | `--hedge-delay-ms` | `100` | The base hedging delay (Chapter 23), and with adaptive hedging its upper bound |
 | `adaptive_hedging` | `--adaptive-hedging` | `true` | Follow the measured round trip (four of them, down to a tenth of `hedge_delay_ms`) |
 | `fetch_batch` | `--fetch-batch` | `64` | The most log entries one catch-up reply carries |
@@ -159,7 +162,7 @@ An app's settings are its own (Chapter 19); these are Kettle & Crumb's.
 
 | Key | Flag | Default | Meaning |
 |---|---|---|---|
-| `report_hour` | `--report-hour` | `7` | The hour of the day (UTC) the low-stock report is sent from |
+| `report_hour` | `--report-hour` | `7` | The hour of the day (UTC) the low-stock report is sent at |
 | `low_stock` | `--low-stock` | `3` | So few in stock is low: marked on the stock page, and reported |
 
 ## `dev.json`: A Cluster on This Machine
@@ -184,7 +187,7 @@ from these (Chapter 20), and keeps them in its `deploy.json`.
 
 | Key | Flag | Default | Meaning |
 |---|---|---|---|
-| `hosts` | `--host` | (required) | Each node's host, as its IP address, node 0 first; repeat for each |
+| `hosts` | `--host` | (required) | Each node's host, node 0 first: `IP`, or `IP,NAME` for a name besides `nodeN`; repeat for each |
 | `zone` | `--zone` | (required; with `--staging`, production's sibling) | The domain the cluster serves |
 | `staging` | `--staging` | off | The `staging-` package: a cluster of its own, with its own zone, secrets and ports |
 | `form` | `--direct` | `mux` | `mux`: behind haplak-mux; `direct`: the nodes bind ports 53, 80 and 443 themselves |
@@ -221,7 +224,7 @@ Each host's haplak-mux reads this file, if it's there; each field is also a flag
 
 `haplak-mux check FILE` says whether a route fits beside the host's others, `haplak-mux
 status` lists each route and whether its node answers, and `haplak-mux firewall [--apply]`
-prints (or loads) the host's firewall.
+prints (or applies, with ufw) the host's firewall rules.
 
 ## `AuthConfig`: Users, Set in Code
 

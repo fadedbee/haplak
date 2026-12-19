@@ -1,0 +1,23 @@
+[package]
+name = "haplak-smtp"
+version = "0.1.0"
+edition.workspace = true
+description = "SMTP for servers and clients: the protocol as pure state machines, with thin tokio drivers, storage and policy left to the caller"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+keywords = ["smtp", "email", "mta", "server", "client"]
+categories = ["email", "network-programming"]
+
+[dependencies]
+base64 = "0.22"
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+smtp-proto = "0.2.5"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1.0.9"
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -7,7 +7,7 @@
 //! It is JSON, so haplak-consensus's log (`log/*.jsonl`) stays readable:
 //!
 //! ```json
-//! {"format":1,
+//! {"format":5,
 //!  "reads":[{"get":{"model":1,"key":"0000002a","version":17}}],
 //!  "writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"},
 //!                    "indexes":[{"index":"tag","key":"07"}]}}]}
@@ -16,6 +16,10 @@
 //! A value travels as its exact bytes (a JSON model's as a JSON *string*, a postcard
 //! model's as base64), and is stored as it came: parsing and serialising it again could
 //! give different bytes on nodes with different serde_json versions or features.
+//!
+//! The one exception is a time that is only known once the transaction is decided (an
+//! [`crate::AgreedTime`]): a write says where in its value and keys those are ([`Stamps`]),
+//! and every node replaces them with its slot's time (`core/stamp.rs`).
 //!
 //! Pure: no IO, clocks or threads.
 
@@ -27,10 +31,9 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// The envelope format this code writes and applies. The rules for validating and
-/// applying are a protocol: a node meeting a newer format stops rather than guess.
-/// Format 2 added each write's blobs ([`Write::Put`]'s `items`); format 1 is still
-/// applied (its writes declare none).
-pub const FORMAT: u32 = 2;
+/// applying are a protocol: a node meeting another format stops rather than guess.
+/// (Formats before this were earlier versions': see [`crate::STARTS_AFRESH`].)
+pub const FORMAT: u32 = 5;
 
 /// A model's id: unique within a database.
 pub type TableId = u32;
@@ -91,8 +94,85 @@ impl KeyRange {
         KeyRange { from: Some(k.clone()), to: Some(Key(end)) }
     }
 
+    /// The keys that start with `prefix` and go on with one of this range: how the keys of an
+    /// index over several fields are narrowed to those with a given first field.
+    pub fn under(self, prefix: &[u8]) -> KeyRange {
+        let join = |k: Key| Key([prefix, k.as_bytes()].concat());
+        // Past every key with the prefix: the prefix, its last byte that can be made one larger
+        // made so, and the rest dropped (all `ff`, or empty: nothing is past them).
+        let past = || {
+            let last = prefix.iter().rposition(|&b| b != 0xff)?;
+            let mut end = prefix[..=last].to_vec();
+            end[last] += 1;
+            Some(Key(end))
+        };
+        KeyRange { from: self.from.map(join).or_else(|| (!prefix.is_empty()).then(|| Key(prefix.to_vec()))), to: self.to.map(join).or_else(past) }
+    }
+
+    /// Whether it ends before it starts, or as it does.
+    pub fn is_empty(&self) -> bool {
+        matches!((&self.from, &self.to), (Some(from), Some(to)) if from >= to)
+    }
+
     pub fn contains(&self, k: &Key) -> bool {
         self.from.as_ref().is_none_or(|f| k >= f) && self.to.as_ref().is_none_or(|t| k < t)
+    }
+}
+
+/// The part of an index a scan covers. An index's entries are in order of their key, and, for
+/// equal keys, of their rows' primary keys, so a scan may start or end at an entry: part of
+/// the way through the rows that share a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryRange {
+    keys: KeyRange,
+    from: Option<(Key, Key)>,
+    to: Option<(Key, Key)>,
+}
+
+impl From<KeyRange> for EntryRange {
+    fn from(keys: KeyRange) -> EntryRange {
+        EntryRange { keys, from: None, to: None }
+    }
+}
+
+impl EntryRange {
+    /// The entries with keys in `keys`, from `from` (inclusive) to `to` (exclusive), each an
+    /// index key and a primary key.
+    pub fn new(mut keys: KeyRange, from: Option<(Key, Key)>, to: Option<(Key, Key)>) -> EntryRange {
+        // No wider than the two entries need, so a store reads no more keys than it must.
+        if let Some((key, _)) = &from {
+            keys.from = keys.from.max(Some(key.clone()));
+        }
+        if let Some((key, _)) = &to {
+            let end = KeyRange::only(key).to;
+            keys.to = if keys.to.is_none() { end } else { keys.to.min(end) };
+        }
+        EntryRange { keys, from, to }
+    }
+
+    /// The keys it covers, some of them perhaps in part.
+    pub fn keys(&self) -> &KeyRange {
+        &self.keys
+    }
+
+    /// The one key it covers, if it covers every entry with that key and no others.
+    pub fn whole_key(&self) -> Option<&Key> {
+        let key = self.keys.from.as_ref()?;
+        (self.from.is_none() && self.to.is_none() && self.keys == KeyRange::only(key)).then_some(key)
+    }
+
+    /// Whether the entry `(key, primary)` comes before it starts.
+    pub fn starts_after(&self, key: &[u8], primary: &[u8]) -> bool {
+        self.keys.from.as_ref().is_some_and(|f| key < f.as_bytes()) || self.from.as_ref().is_some_and(|(k, p)| (key, primary) < (k.as_bytes(), p.as_bytes()))
+    }
+
+    /// Whether the entry `(key, primary)` comes after it ends.
+    pub fn ends_before(&self, key: &[u8], primary: &[u8]) -> bool {
+        self.keys.to.as_ref().is_some_and(|t| key >= t.as_bytes()) || self.to.as_ref().is_some_and(|(k, p)| (key, primary) >= (k.as_bytes(), p.as_bytes()))
+    }
+
+    pub fn contains(&self, key: &Key, primary: &Key) -> bool {
+        !self.starts_after(key.as_bytes(), primary.as_bytes()) && !self.ends_before(key.as_bytes(), primary.as_bytes())
     }
 }
 
@@ -123,6 +203,34 @@ pub enum Read {
         range: KeyRange,
         since: u64,
     },
+    /// How many rows a model has, or (with `of`) how many have one key of one of its
+    /// indexes: it holds if the number is still `seen`. So, unlike a scan, it doesn't mind
+    /// rows being updated.
+    Count {
+        model: TableId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<IndexKey>,
+        seen: u64,
+    },
+}
+
+/// Where a write has times to fill in with its slot's, each a placeholder as wide as a
+/// time: 13 digits in a JSON value, eight big-endian bytes in a postcard value or a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stamps {
+    /// Offsets in the value's bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value: Vec<u32>,
+    /// `(entry, offset)`: which of the write's `indexes`, and the offset in its key's bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<(u32, u32)>,
+}
+
+impl Stamps {
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty() && self.keys.is_empty()
+    }
 }
 
 /// A write the transaction wants.
@@ -141,9 +249,12 @@ pub enum Write {
         #[serde(default, skip_serializing_if = "is_zero")]
         model_version: u32,
         /// The blobs the value holds (commitments, as hex), so every node knows which
-        /// items rows still reference (format 2).
+        /// items rows still reference.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         items: Vec<String>,
+        /// Where its agreed times go.
+        #[serde(default, skip_serializing_if = "Stamps::is_empty")]
+        stamps: Stamps,
     },
     /// Remove the row under `key`, if any.
     Remove { model: TableId, key: Key },
@@ -188,7 +299,7 @@ pub struct Envelope {
 /// Why a command could not be decoded as an envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecodeError {
-    /// A format newer than this code: the node must stop, not guess.
+    /// Another format, newer or older: the node must stop, not guess.
     UnknownFormat(u32),
     /// Not an envelope this code would write: rejected, the same on every node.
     Malformed(String),
@@ -209,6 +320,19 @@ impl Envelope {
         Envelope { format: FORMAT, define: BTreeMap::new(), finish: models, reads: Vec::new(), writes: Vec::new() }
     }
 
+    /// The transaction as applied in a slot whose time is `time`, in ms since 1970: its
+    /// agreed times filled in. An error (the transaction is then `Invalid` on every node) if
+    /// it names a place that has none. For tools that read transactions from the log.
+    pub fn stamped(mut self, time: u64) -> Result<Envelope, String> {
+        super::stamp::stamp(&mut self.writes, time)?;
+        Ok(self)
+    }
+
+    /// Whether it has agreed times to fill in.
+    pub(crate) fn has_stamps(&self) -> bool {
+        self.writes.iter().any(|w| matches!(w, Write::Put { stamps, .. } if !stamps.is_empty()))
+    }
+
     /// Whether this is a schema transaction.
     pub fn is_schema(&self) -> bool {
         !self.define.is_empty() || !self.finish.is_empty()
@@ -225,11 +349,11 @@ impl Envelope {
             format: u32,
         }
         match serde_json::from_str::<Envelope>(text) {
-            Ok(e) if e.format == FORMAT || e.format == 1 => Ok(e),
-            Ok(e) if e.format > FORMAT => Err(DecodeError::UnknownFormat(e.format)),
+            Ok(e) if e.format == FORMAT => Ok(e),
+            Ok(e) if e.format > 0 => Err(DecodeError::UnknownFormat(e.format)),
             Ok(e) => Err(DecodeError::Malformed(format!("format {} is not used", e.format))),
             Err(err) => match serde_json::from_str::<Probe>(text) {
-                Ok(p) if p.format > FORMAT => Err(DecodeError::UnknownFormat(p.format)),
+                Ok(p) if p.format > 0 && p.format != FORMAT => Err(DecodeError::UnknownFormat(p.format)),
                 _ => Err(DecodeError::Malformed(err.to_string())),
             },
         }
@@ -247,6 +371,8 @@ mod tests {
                 Read::Get { model: 1, key: 42u32.to_key(), version: Some(17) },
                 Read::Get { model: 2, key: "ann".to_key(), version: None },
                 Read::Scan { model: 1, index: Some("tag".into()), range: KeyRange::only(&7u8.to_key()), since: 20 },
+                Read::Count { model: 1, of: None, seen: 3 },
+                Read::Count { model: 1, of: Some(IndexKey { index: "tag".into(), key: 7u8.to_key() }), seen: 0 },
             ],
             vec![
                 Write::Put {
@@ -256,8 +382,9 @@ mod tests {
                     indexes: vec![IndexKey { index: "tag".into(), key: 7u8.to_key() }],
                     model_version: 2,
                     items: vec!["ab".repeat(32)],
+                    stamps: Stamps { value: vec![5], keys: vec![(0, 0)] },
                 },
-                Write::Put { model: 3, key: 1u8.to_key(), value: Value::Postcard(vec![0, 1, 255]), indexes: vec![], model_version: 0, items: vec![] },
+                Write::Put { model: 3, key: 1u8.to_key(), value: Value::Postcard(vec![0, 1, 255]), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default() },
                 Write::Remove { model: 2, key: "bob".to_key() },
             ],
         )
@@ -277,29 +404,31 @@ mod tests {
     fn the_log_line_is_readable() {
         let e = Envelope::new(
             vec![Read::Get { model: 1, key: 42u32.to_key(), version: Some(17) }],
-            vec![Write::Put { model: 1, key: 42u32.to_key(), value: Value::Json(r#"{"n":3}"#.into()), indexes: vec![], model_version: 0, items: vec![] }],
+            vec![Write::Put { model: 1, key: 42u32.to_key(), value: Value::Json(r#"{"n":3}"#.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default() }],
         );
         assert_eq!(
             e.encode(),
-            r#"{"format":2,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"}}}]}"#
+            r#"{"format":5,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"}}}]}"#
         );
         let schema = crate::core::schema::Schema::new().model(1, "Item", 2, &[("tag", false)]);
         assert_eq!(
             Envelope::define(schema.models).encode(),
-            r#"{"format":2,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
+            r#"{"format":5,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
         );
     }
 
     #[test]
-    fn newer_formats_stop_the_node_and_anything_else_is_malformed() {
-        assert_eq!(Envelope::decode(r#"{"format":3,"writes":[]}"#), Err(DecodeError::UnknownFormat(3)));
-        assert_eq!(Envelope::decode(r#"{"format":2}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
-        // Format 1 (writes declare no blobs) is still applied.
-        assert_eq!(Envelope::decode(r#"{"format":1}"#).map(|e| e.format), Ok(1));
+    fn other_formats_stop_the_node_and_anything_else_is_malformed() {
+        assert_eq!(Envelope::decode(r#"{"format":6,"writes":[]}"#), Err(DecodeError::UnknownFormat(6)));
+        assert_eq!(Envelope::decode(r#"{"format":5}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
+        // Earlier versions' formats are refused, whatever is in them.
+        for old in [r#"{"format":1}"#, r#"{"format":2,"writes":[]}"#, r#"{"format":3,"writes":[]}"#, r#"{"format":1,"extra":1}"#] {
+            assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=4))), "{old}");
+        }
         // A newer format may have fields this code doesn't know: still "unknown", not "malformed".
         assert_eq!(Envelope::decode(r#"{"format":9,"writes":[],"new":true}"#), Err(DecodeError::UnknownFormat(9)));
-        for bad in ["hello", "{}", r#"{"format":1,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
-                    r#"{"format":1,"writes":[{"put":{"model":1,"key":"zz","value":{"json":"1"}}}]}"#] {
+        for bad in ["hello", "{}", r#"{"format":5,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
+                    r#"{"format":5,"writes":[{"put":{"model":1,"key":"zz","value":{"json":"1"}}}]}"#] {
             assert!(matches!(Envelope::decode(bad), Err(DecodeError::Malformed(_))), "{bad}");
         }
     }
@@ -312,5 +441,15 @@ mod tests {
         assert!(KeyRange::all().contains(&k));
         let r = KeyRange { from: Some(3u32.to_key()), to: Some(5u32.to_key()) };
         assert!(r.contains(&3u32.to_key()) && r.contains(&4u32.to_key()) && !r.contains(&k));
+        // Narrowed to the pairs that start with 7, then with 255 (whose bytes end in `ff`).
+        for first in [7u8, 255] {
+            let p = first.to_key().0;
+            let all = KeyRange::all().under(&p);
+            assert!(all.contains(&(first, 0u32).to_key()) && all.contains(&(first, u32::MAX).to_key()) && !all.contains(&(first - 1, u32::MAX).to_key()));
+            assert!(first == 255 || !all.contains(&(first + 1, 0u32).to_key()));
+            let some = r.clone().under(&p);
+            assert!(some.contains(&(first, 3u32).to_key()) && !some.contains(&(first, 5u32).to_key()) && !some.contains(&(first, 2u32).to_key()));
+        }
+        assert_eq!(KeyRange::all().under(&[]), KeyRange::all());
     }
 }

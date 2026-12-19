@@ -7,11 +7,14 @@ use crate::core::envelope::{Envelope, KeyRange, TableId, Read};
 use crate::core::key::Key;
 use crate::core::schema::{ModelDef, OnDelete, Schema};
 use crate::core::store::Snapshot;
+use crate::core::time::{AgreedTime, ClusterTime};
+use crate::core::upgrade::{rows_to_upgrade, Formats, Holds};
 use crate::model::Models;
-use crate::store_redb::{RedbSnapshot, RedbStore, ABORTED_FROM, DB_FORMAT, FORMAT_KEY, NEXT_INDEX, NEXT_SLOT};
+use crate::store_redb::{RedbSnapshot, RedbStore, ABORTED_FROM, DB_FORMAT, FORMAT_KEY, LAST_TIME, LOG_FORMAT_KEY, NEXT_INDEX, NEXT_SLOT};
 use crate::core::key::ToKey;
-use crate::model::{Model, Index};
+use crate::model::{IndexOn, Model};
 use crate::blob::Blob;
+use crate::deadline::Deadlines;
 use crate::tx::Tx;
 use crate::watch::{Filter, Watch};
 use haplak_message::Message;
@@ -139,6 +142,9 @@ pub enum Error {
     UndefinedReference { model: String, references: String },
     /// The log records a different definition of this model, at the same version.
     SchemaMismatch { model: String },
+    /// The database has rows of an older version of this model, and the code doesn't say how
+    /// to read them ([`Models::upgrade`], [`Models::reads_older`]).
+    NoUpgrade { model: String, from: u32, to: u32 },
     /// A write inside `read`.
     ReadOnly,
     /// A query on a secondary index that a migration is still building.
@@ -151,6 +157,8 @@ pub enum Error {
     Storage(String),
     /// The database file is of another format.
     Format(u64),
+    /// The log is in another format.
+    LogFormat(u64),
     /// The haplak-consensus node refused the command, or has stopped.
     Node(String),
     /// The encoded transaction is larger than one haplak-consensus command allows.
@@ -205,17 +213,17 @@ impl std::fmt::Display for Error {
             Error::AmbiguousReference { model, to, fields } => write!(f, "{model} refers to {to} through {}: use all_by with the one you mean", fields.join(" and ")),
             Error::UndefinedReference { model, references } => write!(f, "{model} refers to {references}, which isn't one of this database's models"),
             Error::SchemaMismatch { model } => write!(f, "{model} is defined differently in the log, at the same version"),
+            Error::NoUpgrade { model, from, to } => f.write_str(&crate::core::upgrade::no_upgrade(model, *from, *to)),
             Error::ReadOnly => write!(f, "a read cannot write"),
             Error::IndexBuilding { model, index } => write!(f, "{model}'s index {index} is still being built: migrate {model}"),
             Error::Encode(e) => write!(f, "encoding: {e}"),
             Error::Decode(e) => write!(f, "decoding: {e}"),
             Error::Invalid(e) => write!(f, "invalid transaction: {e}"),
             Error::Storage(e) => write!(f, "storage: {e}"),
-            Error::Format(v) if *v < DB_FORMAT => write!(
-                f,
-                "the database file is format {v}; this code reads format {DB_FORMAT}: delete it, and it is rebuilt from the log (or a peer's snapshot)"
-            ),
+            Error::Format(v) if *v < DB_FORMAT => write!(f, "the database file is format {v}: {}", crate::STARTS_AFRESH),
             Error::Format(v) => write!(f, "the database file is format {v}; this code reads format {DB_FORMAT}"),
+            Error::LogFormat(v) if *v < Formats::OURS.log => write!(f, "the log is format {v}: {}", crate::STARTS_AFRESH),
+            Error::LogFormat(v) => write!(f, "the log is format {v}; this code writes format {}", Formats::OURS.log),
             Error::Node(e) => write!(f, "haplak-consensus: {e}"),
             Error::TooLarge(n) => write!(f, "the transaction is {n} bytes; one command holds at most {MAX_COMMAND_BYTES}"),
             Error::Stopped(e) => write!(f, "the database has stopped: {e}"),
@@ -271,9 +279,16 @@ pub struct Committed<T> {
     /// Its global command index, the version of every row it wrote; `None` if it wrote
     /// nothing (and so was not submitted).
     pub index: Option<u64>,
-    /// The slot's effective time, in ms since the Unix epoch, the same on every node; `None`
-    /// if it wrote nothing.
-    pub time: Option<u64>,
+    /// When the cluster agreed it: what its rows' [`AgreedTime::on_commit`] fields hold, the
+    /// same on every node. `None` if it wrote nothing.
+    pub time: Option<AgreedTime>,
+}
+
+impl<T> Committed<T> {
+    /// The same commit, with another value made from what the closure returned.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Committed<U> {
+        Committed { value: f(self.value), slot: self.slot, index: self.index, time: self.time }
+    }
 }
 
 pub struct Database {
@@ -286,6 +301,7 @@ pub struct Database {
     models: Models,
     /// The highest slot this handle's writes have landed in.
     last_committed: AtomicU64,
+    deadlines: Deadlines,
 }
 
 /// A random id for a `write` call (its attempts' keys are `<id>.<n>`).
@@ -334,11 +350,11 @@ impl Database {
             Ok(db) => db,
             Err(e) => return Err(Box::new((e, node))),
         };
-        let (next_slot, next_index) = match Database::position(&db) {
+        let (next_slot, next_index, agreed_ms) = match Database::position(&db) {
             Ok(p) => p,
             Err(e) => return Err(Box::new((e, node))),
         };
-        let shared = Arc::new(Shared::new(db, next_slot, next_index));
+        let shared = Arc::new(Shared::new(db, next_slot, next_index, agreed_ms));
         let stop = Arc::new(AtomicBool::new(false));
         node.serve_snapshots(Arc::new(DumpSource { shared: Arc::downgrade(&shared) }));
         let applier = Applier {
@@ -359,7 +375,7 @@ impl Database {
             Ok(t) => t,
             Err(e) => return Err(Box::new((storage(e), node))),
         };
-        Ok(Database { shared, stop, applier: std::sync::Mutex::new(Some(thread)), node: Some(node), config, schema, models, last_committed: AtomicU64::new(0) })
+        Ok(Database { shared, stop, applier: std::sync::Mutex::new(Some(thread)), node: Some(node), config, schema, models, last_committed: AtomicU64::new(0), deadlines: Deadlines::default() })
     }
 
     /// Writes a dump of the database as this node has applied it (see
@@ -376,18 +392,27 @@ impl Database {
     }
 
     /// Checks the file's format (or records it), and reads where the database is.
-    fn position(db: &redb::Database) -> Result<(u64, u64), Error> {
+    fn position(db: &redb::Database) -> Result<(u64, u64, u64), Error> {
         let mut txn = db.begin_write().map_err(storage)?;
         // Durable, so with quick-repair, as every durable commit (see `applier`).
         txn.set_quick_repair(true);
         let position = {
             let store = RedbStore::new(&txn);
             match store.meta(FORMAT_KEY) {
-                None => store.set_meta(FORMAT_KEY, DB_FORMAT),
+                None => {
+                    store.set_meta(FORMAT_KEY, DB_FORMAT);
+                    store.set_meta(LOG_FORMAT_KEY, Formats::OURS.log);
+                }
                 Some(DB_FORMAT) => {}
                 Some(other) => return Err(Error::Format(other)),
             }
-            let position = (store.meta(NEXT_SLOT).unwrap_or(0), store.meta(NEXT_INDEX).unwrap_or(0));
+            // The nodes this one would write to the log with read only the log's own format:
+            // anything else would stop them all.
+            match store.meta(LOG_FORMAT_KEY) {
+                Some(v) if v != Formats::OURS.log => return Err(Error::LogFormat(v)),
+                _ => {}
+            }
+            let position = (store.meta(NEXT_SLOT).unwrap_or(0), store.meta(NEXT_INDEX).unwrap_or(0), store.meta(LAST_TIME).unwrap_or(0));
             // Aborted commands are recorded from the first slot this code applies.
             if store.meta(ABORTED_FROM).is_none() {
                 store.set_meta(ABORTED_FROM, position.0);
@@ -404,10 +429,19 @@ impl Database {
     /// Records the definitions the log lacks (or has at an older version). A definition the
     /// log has at the same version but differently is an error: two releases disagree.
     fn record_schema(&self, deadline: Instant) -> Result<(), Error> {
-        let recorded = self.snapshot()?.schema();
+        let snap = self.snapshot()?;
+        let recorded = snap.schema();
+        let code = self.models.code();
         let name = |id: &TableId| self.schema.models[id].name.clone();
         let mut needed: BTreeMap<TableId, ModelDef> = BTreeMap::new();
         for (id, def) in &self.schema.models {
+            // Rows this code can't read: refused before anything is recorded.
+            if let Some(old) = recorded.models.get(id)
+                && let Some(from) = rows_to_upgrade(old, snap.row_count(*id), def)
+                && code.reads.get(id).is_some_and(|r| !r.can_read(from))
+            {
+                return Err(Error::NoUpgrade { model: name(id), from, to: def.version });
+            }
             match recorded.models.get(id) {
                 None => {
                     needed.insert(*id, def.clone());
@@ -423,6 +457,7 @@ impl Database {
                 Some(_) => {}
             }
         }
+        drop(snap);
         if needed.is_empty() {
             return Ok(());
         }
@@ -445,8 +480,36 @@ impl Database {
         }
     }
 
+    pub(crate) fn deadlines(&self) -> &Deadlines {
+        &self.deadlines
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
     pub fn node(&self) -> &NodeHandle {
         self.node.as_ref().expect("the node is held until shutdown")
+    }
+
+    /// The time now, as most of the cluster's clocks have it: this node's clock, corrected by
+    /// the median of how far its peers' are from it, so one wrong clock can't upset it. Read
+    /// it before a transaction, and pass it in: a closure may run again after a conflict, and
+    /// a function that is given the time can be tested with any.
+    ///
+    /// It never fails, nor waits. While a quorum can't be heard it keeps the last correction,
+    /// and before the first it is this node's own clock. It may step back a little as
+    /// corrections change ([`ClusterTime::since`] allows for that).
+    ///
+    /// For when something happened, store an [`AgreedTime`] instead.
+    pub fn now(&self) -> ClusterTime {
+        ClusterTime::from_unix_ms(self.node().status().cluster_ms())
+    }
+
+    /// What this node holds, for other code to judge ([`crate::core::upgrade`]): the formats,
+    /// and each model's recorded definition and number of rows. Nothing from any row.
+    pub fn holds(&self) -> Result<Holds, Error> {
+        crate::console::holds(&self.snapshot()?, Some(&self.schema)).map_err(Error::Storage)
     }
 
     /// The models this database was opened with.
@@ -515,7 +578,7 @@ impl Database {
                         if row.model_version >= M::VERSION {
                             continue;
                         }
-                        let mut new = upgrade(crate::model::decode::<Old>(&row.value)?);
+                        let mut new = crate::model::upgraded(upgrade(crate::model::decode::<Old>(&row.value)?))?;
                         // A `"set_null"` reference to a row deleted before it was checked is
                         // cleared, as removing the row would have done.
                         for r in M::references() {
@@ -579,9 +642,9 @@ impl Database {
 
     /// Watches the rows of model `M` whose secondary key `index` is in `range`, before or
     /// after a change (so a row leaving the range is seen too).
-    pub fn watch_by<M: Model, K: ToKey>(&self, index: Index<M, K>, range: impl std::ops::RangeBounds<K>) -> Result<Watch<M>, Error> {
-        self.known::<M>()?;
-        Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index.name().to_string(), crate::tx::key_range(&range))))
+    pub fn watch_by<I: IndexOn>(&self, index: I, range: impl std::ops::RangeBounds<I::Key>) -> Result<Watch<I::Model>, Error> {
+        self.known::<I::Model>()?;
+        Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index.name().to_string(), index.entries(crate::tx::key_range(&range)))))
     }
 
     fn known<M: Model>(&self) -> Result<(), Error> {
@@ -630,6 +693,13 @@ impl Database {
         }
     }
 
+    /// Why this database has stopped applying the log, if it has (its node halted, or it was
+    /// shut down): from then on, nothing it does changes.
+    pub fn stopped(&self) -> Option<String> {
+        let st = self.shared.state.lock().unwrap();
+        st.stopped.then(|| st.halted.clone().unwrap_or_else(|| "shut down".into()))
+    }
+
     /// Waits until this node has applied every slot before `next_slot`.
     pub fn wait_applied(&self, next_slot: u64, timeout: Duration) -> Result<(), Error> {
         let deadline = Instant::now() + timeout;
@@ -669,7 +739,7 @@ impl Database {
     pub fn read<T>(&self, freshness: Freshness, f: impl FnOnce(&mut Tx) -> Result<T, Error>) -> Result<T, Error> {
         self.catch_up(freshness)?;
         let snap = self.snapshot()?;
-        let mut tx = Tx::new(&snap, &self.models, false);
+        let mut tx = Tx::new(&snap, &self.models, false, self.now());
         let value = f(&mut tx);
         match snap.error() {
             Some(e) => Err(Error::Storage(e)),
@@ -692,9 +762,10 @@ impl Database {
     fn write_attempts<T>(&self, call: &str, f: &mut impl FnMut(&mut Tx) -> Result<T, Error>) -> Result<Committed<T>, Error> {
         let deadline = Instant::now() + Duration::from_millis(self.config.write_timeout_ms);
         let (mut attempt, mut conflicts, mut fresh) = (0u32, 0u32, false);
+        let began = self.now();
         loop {
             let snap = self.snapshot()?;
-            let mut tx = Tx::new(&snap, &self.models, true);
+            let mut tx = Tx::new(&snap, &self.models, true, began);
             let result = f(&mut tx).and_then(|v| tx.check_references().map(|()| v));
             if let Some(e) = snap.error() {
                 return Err(Error::Storage(e));
@@ -722,7 +793,7 @@ impl Database {
             match applied.outcome {
                 Outcome::Committed => {
                     self.last_committed.fetch_max(applied.slot, Ordering::Relaxed);
-                    return Ok(Committed { value, slot: applied.slot, index: Some(applied.index), time: Some(applied.time) });
+                    return Ok(Committed { value, slot: applied.slot, index: Some(applied.index), time: Some(AgreedTime::agreed(applied.time)) });
                 }
                 Outcome::Conflict { read } => {
                     conflicts += 1;
@@ -881,10 +952,12 @@ impl Database {
         self.close()?.shutdown().map_err(|e| Error::Node(e.to_string()))
     }
 
-    /// Stops the applier, after a last durable commit, from a shared handle: for a server
+    /// Stops the deadlines and the applier, after a last durable commit, from a shared handle: for a server
     /// whose handlers still hold the database when it exits. Reads still work; writes wait
     /// for an applier that no longer runs, and fail. Stopping twice is harmless.
     pub fn stop(&self) -> Result<(), Error> {
+        // Deadlines first: their transactions wait for the applier.
+        self.deadlines.stop(&self.shared);
         self.stop.store(true, Ordering::Relaxed);
         let thread = self.applier.lock().unwrap().take();
         if let Some(t) = thread {

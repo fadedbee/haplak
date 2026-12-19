@@ -1,6 +1,6 @@
 [package]
 name = "haplak-db"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "A clustered, Rust-native database: transactions are decided by haplak-consensus's replicated log, so every node holds the same contents"
 license = "MIT OR Apache-2.0"
@@ -14,24 +14,22 @@ required-features = ["cli"]
 default = ["cli"]
 # clap derives on DbConfig, so an app's command line can share it with its config file.
 cli = ["dep:clap"]
-# Field descriptions for these crates' time types (they become timestamp columns in exports).
-chrono = ["dep:chrono"]
-time = ["dep:time"]
+# haplak_db::testing: agreed times, and deadlines, as of a time a test chooses.
+testing = []
 
 [dependencies]
 base64 = "0.22.1"
-chrono = { version = "0.4", default-features = false, optional = true }
 clap = { version = "4.6.7", features = ["derive"], optional = true }
-haplak-db-macros = { path = "../haplak-db-macros", version = "0.1.0" }
+haplak-db-macros = { path = "../haplak-db-macros", version = "0.2.0" }
 getrandom = "0.3"
 haplak-message = { path = "../haplak-message", version = "0.1.0" }
 postcard = { version = "1.2", default-features = false, features = ["alloc"] }
-haplak-consensus = { path = "../haplak-consensus", version = "0.1.0", default-features = false }
+haplak-consensus = { path = "../haplak-consensus", version = "0.2.0", default-features = false }
+jiff = "0.2.39"
 redb = "5.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"
-time = { version = "0.3.55", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]

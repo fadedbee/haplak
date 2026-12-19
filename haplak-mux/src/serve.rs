@@ -1,6 +1,7 @@
-//! Serving: each connection or query is routed by the name it's for, and forwarded to the
-//! app node that claims it, on this host, with a PROXY protocol header (TLS and HTTP) so the
-//! app sees the client's address. Nothing is decrypted; no certificate or key is held here.
+//! Serving: each connection or query is routed by the name it's for (or, on a port an app
+//! claims whole, by the port), and forwarded to the app node that claims it, on this host,
+//! with a PROXY protocol header (all but DNS) so the app sees the client's address. Nothing
+//! is decrypted; no certificate or key is held here.
 
 use crate::config::MuxConfig;
 use crate::core::sniff::{self, Sniff};
@@ -77,6 +78,9 @@ pub async fn serve(mux: Arc<Mux>, listeners: Listeners) -> Result<(), String> {
     for l in listeners.dns_tcp {
         tokio::spawn(accept(mux.clone(), tcp(l)?, Kind::DnsTcp));
     }
+    for (port, l) in listeners.ports {
+        tokio::spawn(accept(mux.clone(), tcp(l)?, Kind::Port(port)));
+    }
     for s in listeners.dns_udp {
         s.set_nonblocking(true).map_err(|e| e.to_string())?;
         tokio::spawn(dns_udp(mux.clone(), Arc::new(UdpSocket::from_std(s).map_err(|e| e.to_string())?)));
@@ -101,6 +105,8 @@ enum Kind {
     Https,
     Http,
     DnsTcp,
+    /// A public port an app claims whole.
+    Port(u16),
 }
 
 async fn accept(mux: Arc<Mux>, listener: TcpListener, kind: Kind) {
@@ -115,6 +121,7 @@ async fn accept(mux: Arc<Mux>, listener: TcpListener, kind: Kind) {
                 Kind::Https => https(&mux, stream, client).await,
                 Kind::Http => http(&mux, stream, client).await,
                 Kind::DnsTcp => dns_tcp(&mux, stream).await,
+                Kind::Port(port) => claimed(&mux, stream, client, port).await,
             };
         });
     }
@@ -181,6 +188,14 @@ async fn http(mux: &Mux, mut stream: TcpStream, client: SocketAddr) -> std::io::
             stream.shutdown().await
         }
     }
+}
+
+/// A port an app claims whole (SMTP's 25, which has no name to route by until after
+/// STARTTLS): forwarded to it at once, with a PROXY header. Closed if no app claims it now.
+async fn claimed(mux: &Mux, stream: TcpStream, client: SocketAddr, port: u16) -> std::io::Result<()> {
+    let table = mux.table();
+    let Some((_, to)) = table.port(port) else { return Ok(()) };
+    forward(mux, stream, client, Vec::new(), to, true).await
 }
 
 /// Connects to `to`, sends the PROXY header (if `proxy`) and what was read, then copies both
@@ -281,7 +296,7 @@ pub fn refused(state_dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(state_dir.join(REFUSED)).ok().map(|s| s.trim().to_string())
 }
 
-/// Where the firewall is kept on the host, for loading at boot.
+/// Where the host's firewall rules are kept, once applied: there, they say the firewall is on.
 pub fn firewall_path(config_path: &std::path::Path) -> PathBuf {
-    config_path.parent().unwrap_or(std::path::Path::new("/etc/haplak/haplak-mux")).join("firewall.nft")
+    config_path.parent().unwrap_or(std::path::Path::new("/etc/haplak/haplak-mux")).join("firewall.ufw")
 }

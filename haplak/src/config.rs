@@ -6,6 +6,7 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +59,14 @@ pub struct Config {
     #[command(flatten)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<haplak_tls::TlsConfig>,
+    /// Public TCP ports the app serves whole, beside HTTP, HTTPS and DNS (a mail server's 25,
+    /// 587 and others), each with where to serve it: behind haplak-mux a loopback port it
+    /// forwards to (connections then start with a PROXY header, as `proxy_protocol` says);
+    /// in direct form the port itself. `haplak deploy init --ports` writes it; apps find
+    /// their addresses with [`Config::port_addr`].
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ports: BTreeMap<u16, SocketAddr>,
     /// The app's own settings (see [`App::settings`](crate::App::settings)): its flags
     /// are the app's, and in the file they're this object's fields.
     #[arg(skip)]
@@ -120,6 +129,11 @@ impl Config {
     /// The flags, as a clap command (for tests and help).
     pub fn command() -> Command {
         Config::augment_args(Command::new("haplak"))
+    }
+
+    /// Where to serve public port `port`: its address in `ports`, if it's there.
+    pub fn port_addr(&self, port: u16) -> Option<SocketAddr> {
+        self.ports.get(&port).copied()
     }
 
     /// The HTTPS address, with `tls`: `https`, or [`DEFAULT_HTTPS`].
@@ -285,26 +299,63 @@ mod tests {
     #[test]
     fn every_deployed_config_parses_and_normalises() {
         let deploy = haplak_config::DeployConfig {
-            hosts: vec!["192.0.2.10".into(), "198.51.100.20".into(), "2001:db8::30".into()],
+            hosts: ["192.0.2.10,ev", "198.51.100.20", "2001:db8::30,hk"].map(|h| h.parse().unwrap()).into(),
             zone: "shop.example".into(),
             agree_tos: true,
             contact: vec!["mailto:ops@shop.example".into()],
             ..Default::default()
         };
         for form in [haplak_config::Form::Mux, haplak_config::Form::Direct] {
-            let deploy = haplak_config::DeployConfig { form, port_base: Some(21470), ..deploy.clone() };
+            let deploy = haplak_config::DeployConfig { form, port_base: Some(21470), ports: vec![25, 993], ..deploy.clone() };
             let layout = haplak_config::deploy_layout(&deploy, "shop").unwrap();
             for (name, json) in haplak_config::configs(&layout) {
                 let c: Config = serde_json::from_value(json).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let node = c.node.clone().normalise().unwrap_or_else(|e| panic!("{name}: {e}"));
                 let tls = c.tls.clone().expect("tls").normalise(&node).unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(tls.identifiers(&node)[..2], ["shop.example", "www.shop.example"]);
+                let names = tls.identifiers(&node);
+                assert_eq!(names[..2], ["shop.example", "www.shop.example"]);
+                assert_eq!(node.name(), [Some("ev"), None, Some("hk")][node.id as usize]);
+                assert_eq!(names.contains(&"ev.shop.example".to_string()), node.id == 0, "a name is on its own node's certificate: {names:?}");
                 assert_eq!(c.proxy_protocol, form == haplak_config::Form::Mux);
                 assert_eq!(c.https_addr().port(), if c.proxy_protocol { 21472 } else { 443 });
                 // `shop route`: the same route from the typed config as from its JSON.
                 let route = haplak_config::RouteConfig::of_config(&serde_json::to_value(&c).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!((route.form, route.port_base, route.zone.as_str()), (form, 21470, "shop.example"));
+                assert_eq!(route.ports, c.ports, "the claimed ports survive the typed config");
+                assert_eq!(c.port_addr(993).map(|a| a.port()), Some(if c.proxy_protocol { 21475 } else { 993 }));
             }
+        }
+    }
+
+    /// `deploy init` checks nodes' names with rules of its own (haplak-config doesn't depend
+    /// on haplak-consensus): every name it accepts must be one the nodes start with.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_node_accepts_every_name_deploy_init_does() {
+        let long = "x".repeat(63);
+        let too_long = "x".repeat(64);
+        let good = ["ev", "EV", "1st", "f00", "new-york", "node", "node-a", "check", &long];
+        let bad = ["", "new_york", "ny.us", "-ny", "ny-", "münchen", "leader", "Leader", "www", "node0", "node2", &too_long];
+        // deploy init refuses these too, though a node of three would start: they mislead.
+        let only_deploy_init_refuses = ["7", "node3", "node07"];
+        // Whether node 0, of three, starts when node 0 has this name.
+        let node_accepts = |name: &str| {
+            let hosts = ["192.0.2.10", "198.51.100.20", "203.0.113.30"].map(|h| h.parse().unwrap()).into();
+            let deploy = haplak_config::DeployConfig { hosts, zone: "shop.example".into(), acme: "none".into(), ..Default::default() };
+            let mut layout = haplak_config::deploy_layout(&deploy, "shop").unwrap();
+            layout.places[0].name = Some(name.into()); // past deploy init's own check
+            let (_, json) = haplak_config::configs(&layout).remove(0);
+            serde_json::from_value::<Config>(json).unwrap().node.normalise().is_ok()
+        };
+        let init_accepts = |name: &str| format!("192.0.2.10,{name}").parse::<haplak_config::Host>().is_ok();
+        for name in good {
+            assert!(init_accepts(name) && node_accepts(name), "{name:?}");
+        }
+        for name in bad {
+            assert!(!init_accepts(name) && !node_accepts(name), "{name:?}");
+        }
+        for name in only_deploy_init_refuses {
+            assert!(!init_accepts(name) && node_accepts(name), "{name:?}");
         }
     }
 

@@ -14,7 +14,7 @@ fn app() -> haplak::App {
 }
 
 /// The teapot's stock, as a page shows it.
-const FOUR_CUPS: &str = "/products/brown-betty-4";
+const FOUR_CUPS: &str = "/products/1";
 
 // ANCHOR: watch
 #[tokio::test(flavor = "multi_thread")]
@@ -30,7 +30,7 @@ async fn a_change_on_one_node_reaches_a_page_on_another() {
     let stock =
         LiveClient::connect(cluster.addr(0), "/admin/stock", Some(&staff));
     let mut on_n0 = stock.await.unwrap();
-    let less = [("code", "brown-betty-4"), ("by", "-1")];
+    let less = [("product", "1"), ("by", "-1")];
     on_n0.click("adjust", &less).await.unwrap();
 
     // Node 2's page is told, without asking.
@@ -45,6 +45,9 @@ async fn a_change_on_one_node_reaches_a_page_on_another() {
 // ANCHOR_END: watch
 
 // ANCHOR: fresh
+/// The cast-iron kettle's id: it's fourth in the first catalogue.
+const KETTLE: u64 = 4;
+
 /// Writes on node 0, then reads the same row on node 2 at once: 50 times
 /// for each freshness, counting the reads that missed the write, and
 /// timing them.
@@ -59,8 +62,7 @@ async fn how_fresh_each_kind_of_read_is() {
         for _ in 0..50 {
             let committed = n0
                 .write(|tx| {
-                    let mut kettle: Product =
-                        tx.get("cast-iron-kettle")?.unwrap();
+                    let mut kettle: Product = tx.get(&KETTLE)?.unwrap();
                     kettle.stock += 1;
                     let stock = kettle.stock;
                     tx.update(kettle)?;
@@ -75,8 +77,7 @@ async fn how_fresh_each_kind_of_read_is() {
             let started = Instant::now();
             let seen = n2
                 .read(freshness, |tx| {
-                    let kettle =
-                        tx.get::<Product, _>("cast-iron-kettle")?;
+                    let kettle = tx.get::<Product, _>(&KETTLE)?;
                     Ok(kettle.unwrap().stock)
                 })
                 .unwrap();
@@ -104,7 +105,7 @@ async fn one_node_down_is_fine_but_two_stop_changes() {
     let stock =
         LiveClient::connect(cluster.addr(0), "/admin/stock", Some(&staff));
     let mut page = stock.await.unwrap();
-    let more = [("code", "brown-betty-4"), ("by", "1")];
+    let more = [("product", "1"), ("by", "1")];
     let seven = |html: &str| html.contains("7 in stock");
     let soon = Duration::from_secs(5);
 

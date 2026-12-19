@@ -6,6 +6,6 @@ haplak::routes! {
     home = "/",
     about = "/about",
     products = "/products",
-    product = "/products/{code}",
+    product = "/products/{id}",
 }
 // ANCHOR_END: routes

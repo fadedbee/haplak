@@ -20,10 +20,11 @@ fn new_app() -> haplak::App {
     shop::app().expect("the shop's models")
 }
 
-fn v1(code: &str, stock: u32) -> ProductV1 {
+fn v1(id: u64, code: &str, stock: u32) -> ProductV1 {
     let (code, name) = (code.to_string(), code.to_uppercase());
     let description = String::new();
     ProductV1 {
+        id,
         code,
         name,
         price_pence: 100,
@@ -64,7 +65,7 @@ async fn a_rolling_upgrade_migrates_once_every_node_can() {
         .db
         .write(|tx| {
             for (code, stock) in [("kettle", 5), ("mug", 1), ("pot", 3)] {
-                tx.insert(v1(code, stock))?;
+                tx.insert_serial(|id| v1(id, code, stock))?;
             }
             Ok(())
         })
@@ -82,7 +83,7 @@ async fn a_rolling_upgrade_migrates_once_every_node_can() {
     // So a node on version 1 can still write.
     let n1 = &cluster.nodes[1].context.db;
     n1.write(|tx| {
-        let mut mug: ProductV1 = tx.get("mug")?.unwrap();
+        let mut mug: ProductV1 = tx.get(&2)?.unwrap();
         mug.stock += 1;
         tx.update(mug)
     })
@@ -97,7 +98,7 @@ async fn a_rolling_upgrade_migrates_once_every_node_can() {
         .map(|p| (p.code.as_str(), p.stock))
         .collect();
     assert_eq!(order, [("mug", 2), ("pot", 3), ("kettle", 5)]);
-    assert!(products.iter().all(|p| p.added_ms == 0));
+    assert!(products.iter().all(|p| p.added_at.is_none()));
     cluster.stop().await;
 }
 // ANCHOR_END: rolling

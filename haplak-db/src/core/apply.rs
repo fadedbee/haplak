@@ -14,7 +14,9 @@
 //! - defined with an older version: the newer one is recorded. An index it adds starts
 //!   **building** if the table has rows (queries on it are refused until the migration
 //!   finishes), an index it drops is deleted, and an index cannot change whether it is
-//!   unique (drop it in one version and add it, renamed, in the next);
+//!   unique, nor what its keys are made from (drop it, and add it under another name). If the
+//!   table has rows, the definition also records the oldest version they may be of: a
+//!   migration is in progress until it finishes, whether or not it adds an index;
 //! - defined with a newer version: a no-op (the schema never goes back; code that only knows
 //!   the older version still applies, byte for byte, but cannot read newer rows).
 //!
@@ -26,7 +28,8 @@
 //! doesn't check them).
 //!
 //! For each model it **finishes**: if every row has been rewritten as the recorded version
-//! (see `Database::migrate`), its building indexes are ready; otherwise the command is
+//! (see `Database::migrate`), its building indexes are ready, and no older version is
+//! recorded; otherwise the command is
 //! `Invalid` (some node wrote an older row meanwhile), and the migration carries on. A
 //! building index that is a checked reference must then name only rows that exist, or the
 //! command is `Dangling`.
@@ -37,8 +40,11 @@
 //! can no longer write that model. During a migration, an older write's keys for indexes the
 //! new version dropped are ignored.
 //!
-//! For any other command at global index `i`:
+//! For any other command at global index `i`, in a slot whose agreed time is `t`:
 //!
+//! 0. **Fill in its agreed times** (`core/stamp.rs`): each place a write names takes `t`.
+//!    A place that holds no placeholder, or is in the key of a unique index or a checked
+//!    reference, makes the command `Invalid`.
 //! 1. **Check the writes** against the recorded schema: a write to a model, or a secondary key in an
 //!    index, that the schema does not have makes the command `Invalid`, as does a row giving
 //!    the same entry of an index twice. (A row may have several entries in one index: a
@@ -46,7 +52,8 @@
 //! 2. **Validate the reads** against the current state: a `Get` holds if the row's version
 //!    is still the one recorded (or there is still no row); a `Scan` holds if nothing in
 //!    its model (and, for an index scan, the index) has been written at or after its
-//!    snapshot's `since`. The first that fails makes the command a `Conflict`.
+//!    snapshot's `since`; a `Count` holds if the number of rows is still the one seen. The
+//!    first that fails makes the command a `Conflict`.
 //! 3. **Check unique indexes** against the state the writes would leave: a key may belong to
 //!    at most one row, counting rows this command rewrites or removes as it leaves them
 //!    (so two rows may swap a unique key in one transaction).
@@ -65,7 +72,7 @@
 //!
 //! Pure: everything goes through the [`Store`] trait.
 
-use super::envelope::{DecodeError, Envelope, IndexKey, KeyRange, TableId, Read, Write};
+use super::envelope::{DecodeError, Envelope, IndexKey, KeyRange, TableId, Read, Write, FORMAT};
 use super::key::Key;
 use super::schema::{ModelDef, Schema};
 use super::store::{Row, Store, Table};
@@ -108,18 +115,29 @@ pub struct Change {
 /// A command this node cannot apply without guessing: it must stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Halt {
+    /// A transaction format this code doesn't apply: newer, or haplak 0.1's.
     UnknownFormat(u32),
 }
 
-/// Decodes and applies the command at global index `index`.
-pub fn apply_command<S: Store>(store: &mut S, index: u64, text: &str) -> Result<Outcome, Halt> {
-    apply_command_with(store, index, text, None)
+impl std::fmt::Display for Halt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Halt::UnknownFormat(v) if *v < FORMAT => write!(f, "transaction format {v}: {}", crate::STARTS_AFRESH),
+            Halt::UnknownFormat(v) => write!(f, "transaction format {v} is newer than this code (format {FORMAT})"),
+        }
+    }
+}
+
+/// Decodes and applies the command at global index `index`, in a slot whose agreed time is
+/// `time` (ms since 1970).
+pub fn apply_command<S: Store>(store: &mut S, index: u64, time: u64, text: &str) -> Result<Outcome, Halt> {
+    apply_command_with(store, index, time, text, None)
 }
 
 /// As [`apply_command`], adding the rows a committed transaction changed to `changes`.
-pub fn apply_command_with<S: Store>(store: &mut S, index: u64, text: &str, changes: Option<&mut Vec<Change>>) -> Result<Outcome, Halt> {
+pub fn apply_command_with<S: Store>(store: &mut S, index: u64, time: u64, text: &str, changes: Option<&mut Vec<Change>>) -> Result<Outcome, Halt> {
     match Envelope::decode(text) {
-        Ok(e) => Ok(apply_with(store, index, &e, changes)),
+        Ok(e) => Ok(apply_with(store, index, time, &e, changes)),
         Err(DecodeError::UnknownFormat(f)) => Err(Halt::UnknownFormat(f)),
         Err(DecodeError::Malformed(reason)) => {
             store.set_applied_index(index + 1);
@@ -133,13 +151,27 @@ pub fn skip<S: Store>(store: &mut S, index: u64) {
     store.set_applied_index(index + 1);
 }
 
-/// Validates and applies one decoded transaction at global index `index`.
-pub fn apply<S: Store>(store: &mut S, index: u64, e: &Envelope) -> Outcome {
-    apply_with(store, index, e, None)
+/// Validates and applies one decoded transaction at global index `index`, in a slot whose
+/// agreed time is `time` (ms since 1970).
+pub fn apply<S: Store>(store: &mut S, index: u64, time: u64, e: &Envelope) -> Outcome {
+    apply_with(store, index, time, e, None)
 }
 
 /// As [`apply`], adding the rows a committed transaction changed to `changes`.
-pub fn apply_with<S: Store>(store: &mut S, index: u64, e: &Envelope, changes: Option<&mut Vec<Change>>) -> Outcome {
+pub fn apply_with<S: Store>(store: &mut S, index: u64, time: u64, e: &Envelope, changes: Option<&mut Vec<Change>>) -> Outcome {
+    if !e.has_stamps() {
+        return apply_stamped(store, index, e, changes);
+    }
+    match e.clone().stamped(time) {
+        Ok(e) => apply_stamped(store, index, &e, changes),
+        Err(reason) => {
+            store.set_applied_index(index + 1);
+            Outcome::Invalid { reason }
+        }
+    }
+}
+
+fn apply_stamped<S: Store>(store: &mut S, index: u64, e: &Envelope, changes: Option<&mut Vec<Change>>) -> Outcome {
     let declared = e.writes.iter().flat_map(|w| match w {
         Write::Put { items, .. } => items.as_slice(),
         Write::Remove { .. } => &[],
@@ -149,7 +181,7 @@ pub fn apply_with<S: Store>(store: &mut S, index: u64, e: &Envelope, changes: Op
     } else if !e.is_schema() {
         let outcome = decide(store, e);
         if outcome == Outcome::Committed {
-            write(store, index, &finals(e), e.format, changes);
+            write(store, index, &finals(e), changes);
         }
         outcome
     } else {
@@ -177,6 +209,7 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
         for i in def.indexes.values_mut() {
             i.building = false;
         }
+        def.rows_from = None;
         match store.model(model) {
             None => record.push((model, def)),
             Some(old) if old.version == def.version => {
@@ -190,16 +223,16 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
                 }
             }
             Some(old) if old.version < def.version => {
-                let has_rows = !store.rows_in(model, &KeyRange::all()).is_empty();
-                for (name, index) in def.indexes.iter_mut() {
-                    match old.indexes.get(name) {
-                        Some(o) if o.unique != index.unique => {
-                            return Outcome::Invalid { reason: format!("model {model}: index {name:?} cannot change whether it is unique") };
-                        }
-                        Some(o) => index.building = o.building,
-                        None => index.building = has_rows,
-                    }
+                if let Some(why) = old.cannot_become(&def) {
+                    return Outcome::Invalid { reason: format!("model {model}: {why}") };
                 }
+                let has_rows = store.row_count(model) > 0;
+                for (name, index) in def.indexes.iter_mut() {
+                    index.building = old.indexes.get(name).map_or(has_rows, |o| o.building);
+                }
+                // Until a migration finishes, older code may go on writing the model, and code
+                // that can't read the older rows is refused.
+                def.rows_from = has_rows.then(|| old.rows_from.unwrap_or(old.version));
                 drop.extend(old.indexes.keys().filter(|n| !def.indexes.contains_key(*n)).map(|n| (model, n.clone())));
                 record.push((model, def));
             }
@@ -246,6 +279,7 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
         for i in done.indexes.values_mut() {
             i.building = false;
         }
+        done.rows_from = None;
         record.push((model, done));
     }
     for (model, index) in drop {
@@ -324,7 +358,7 @@ fn invalid<S: Store>(store: &S, e: &Envelope) -> Option<String> {
         let Some(def) = store.model(w.model()) else {
             return Some(format!("no model {}", w.model()));
         };
-        if let Write::Put { indexes, model_version, .. } = w {
+        if let Write::Put { indexes, model_version, stamps, .. } = w {
             let v = *model_version;
             if v > def.version {
                 return Some(format!("model {} is written as version {v}, newer than its recorded version {}", w.model(), def.version));
@@ -350,6 +384,13 @@ fn invalid<S: Store>(store: &S, e: &Envelope) -> Option<String> {
                     return Some(format!("index {:?} given the same key twice", ik.index));
                 }
             }
+            // Two writes in one slot have one time, so it can't be a key that must be unique
+            // (nor name a row).
+            for ik in stamps.keys.iter().filter_map(|&(entry, _)| indexes.get(entry as usize)) {
+                if def.indexes.get(&ik.index).is_some_and(|i| i.unique || i.references.is_some()) {
+                    return Some(format!("index {:?} can't hold an agreed time that isn't known yet", ik.index));
+                }
+            }
         }
     }
     None
@@ -366,6 +407,8 @@ fn holds<S: Store>(store: &S, read: &Read) -> bool {
             }
             tables.iter().all(|t| store.table_version(t).is_none_or(|v| v < *since))
         }
+        Read::Count { model, of: None, seen } => store.row_count(*model) == *seen,
+        Read::Count { model, of: Some(ik), seen } => store.key_count(*model, &ik.index, &ik.key) == *seen,
     }
 }
 
@@ -398,14 +441,10 @@ fn unique_violation<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Writ
     None
 }
 
-/// The blobs rows hold: each row's, and how many rows hold each item. A format-1
-/// write declares none, so after one the references are incomplete.
-fn note_items<S: Store>(store: &mut S, model: TableId, key: &Key, existed: bool, w: &Write, format: u32) {
+/// The blobs rows hold: each row's, and how many rows hold each item.
+fn note_items<S: Store>(store: &mut S, model: TableId, key: &Key, existed: bool, w: &Write) {
     let new: Vec<String> = match w {
         Write::Put { items, .. } => {
-            if format < 2 {
-                store.set_items_incomplete();
-            }
             let mut v = items.clone();
             v.sort();
             v.dedup();
@@ -429,12 +468,12 @@ fn note_items<S: Store>(store: &mut S, model: TableId, key: &Key, existed: bool,
 }
 
 /// Step 5.
-fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), &Write>, format: u32, mut changes: Option<&mut Vec<Change>>) {
+fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), &Write>, mut changes: Option<&mut Vec<Change>>) {
     for ((model, key), w) in finals {
         let (model, key) = (*model, key.clone());
         let old = store.get(model, &key);
         if old.is_some() || matches!(w, Write::Put { .. }) {
-            note_items(store, model, &key, old.is_some(), w, format);
+            note_items(store, model, &key, old.is_some(), w);
         }
         if let Some(old) = &old {
             for ik in &old.indexes {
@@ -474,7 +513,7 @@ fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::envelope::{KeyRange, Value};
+    use crate::core::envelope::{KeyRange, Stamps, Value};
     use crate::core::key::ToKey;
     use crate::core::memstore::MemStore;
     use crate::core::schema::Schema;
@@ -493,7 +532,7 @@ mod tests {
 
     fn put(model: TableId, k: u32, v: &str, idx: &[(&str, &str)]) -> Write {
         let indexes = idx.iter().map(|(i, sk)| IndexKey { index: i.to_string(), key: sk.to_key() }).collect();
-        Write::Put { model, key: k.to_key(), value: json(v), indexes, model_version: 0, items: vec![] }
+        Write::Put { model, key: k.to_key(), value: json(v), indexes, model_version: 0, items: vec![], stamps: Stamps::default() }
     }
 
     fn user(k: u32, email: &str) -> Write {
@@ -504,7 +543,7 @@ mod tests {
     fn a_write_applies_and_versions_follow_the_command_index() {
         let mut s = MemStore::with_schema(&schema());
         let e = Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("tag", "a")])]);
-        assert_eq!(apply(&mut s, 0, &e), Outcome::Committed);
+        assert_eq!(apply(&mut s, 0, 0, &e), Outcome::Committed);
         assert_eq!(Snapshot::get(&s, ITEM, &1u32.to_key()).unwrap().version, 0);
         assert_eq!(s.applied_index(), 1);
         assert_eq!(s.index_scan(ITEM, "tag", &KeyRange::all()), vec![("a".to_key(), 1u32.to_key())]);
@@ -514,55 +553,55 @@ mod tests {
     #[test]
     fn a_changed_row_is_a_conflict_and_nothing_is_applied() {
         let mut s = MemStore::with_schema(&schema());
-        apply(&mut s, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[])]));
+        apply(&mut s, 0, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[])]));
         // Read at version 0, but someone else wrote it at 1 first.
         let mine = Envelope::new(vec![Read::Get { model: ITEM, key: 1u32.to_key(), version: Some(0) }], vec![put(ITEM, 1, "2", &[])]);
-        apply(&mut s, 1, &Envelope::new(vec![], vec![put(ITEM, 1, "9", &[])]));
+        apply(&mut s, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "9", &[])]));
         let before = s.clone();
-        assert!(matches!(apply(&mut s, 2, &mine), Outcome::Conflict { .. }));
+        assert!(matches!(apply(&mut s, 2, 0, &mine), Outcome::Conflict { .. }));
         assert_eq!(Snapshot::get(&s, ITEM, &1u32.to_key()), Snapshot::get(&before, ITEM, &1u32.to_key()));
         assert_eq!(s.applied_index(), 3, "the index moves on whatever the outcome");
         // Reading "absent" conflicts once the row exists.
         let insert = Envelope::new(vec![Read::Get { model: ITEM, key: 1u32.to_key(), version: None }], vec![put(ITEM, 1, "3", &[])]);
-        assert!(matches!(apply(&mut s, 3, &insert), Outcome::Conflict { .. }));
+        assert!(matches!(apply(&mut s, 3, 0, &insert), Outcome::Conflict { .. }));
     }
 
     #[test]
     fn a_scan_conflicts_with_any_later_write_to_its_table() {
         let mut s = MemStore::with_schema(&schema());
-        apply(&mut s, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("tag", "a")])]));
+        apply(&mut s, 0, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("tag", "a")])]));
         let scan = |since| Read::Scan { model: ITEM, index: Some("tag".into()), range: KeyRange::all(), since };
         let e = Envelope::new(vec![scan(1)], vec![put(ITEM, 5, "0", &[])]);
-        assert_eq!(apply(&mut s, 1, &e), Outcome::Committed, "nothing written since the snapshot");
+        assert_eq!(apply(&mut s, 1, 0, &e), Outcome::Committed, "nothing written since the snapshot");
         let stale = Envelope::new(vec![scan(1)], vec![put(ITEM, 6, "0", &[])]);
-        assert!(matches!(apply(&mut s, 2, &stale), Outcome::Conflict { .. }), "row 5 was written at 1");
+        assert!(matches!(apply(&mut s, 2, 0, &stale), Outcome::Conflict { .. }), "row 5 was written at 1");
     }
 
     #[test]
     fn unique_keys_are_checked_against_the_state_the_writes_leave() {
         let mut s = MemStore::with_schema(&schema());
-        assert_eq!(apply(&mut s, 0, &Envelope::new(vec![], vec![user(1, "ann@x"), user(2, "bob@x")])), Outcome::Committed);
+        assert_eq!(apply(&mut s, 0, 0, &Envelope::new(vec![], vec![user(1, "ann@x"), user(2, "bob@x")])), Outcome::Committed);
         let clash = Envelope::new(vec![], vec![user(3, "ann@x")]);
-        assert_eq!(apply(&mut s, 1, &clash), Outcome::UniqueViolation { model: USER, index: "email".into() });
+        assert_eq!(apply(&mut s, 1, 0, &clash), Outcome::UniqueViolation { model: USER, index: "email".into() });
         let twice = Envelope::new(vec![], vec![user(4, "cy@x"), user(5, "cy@x")]);
-        assert!(matches!(apply(&mut s, 2, &twice), Outcome::UniqueViolation { .. }));
+        assert!(matches!(apply(&mut s, 2, 0, &twice), Outcome::UniqueViolation { .. }));
         // Two rows swap their addresses in one transaction.
         let swap = Envelope::new(vec![], vec![user(1, "bob@x"), user(2, "ann@x")]);
-        assert_eq!(apply(&mut s, 3, &swap), Outcome::Committed);
+        assert_eq!(apply(&mut s, 3, 0, &swap), Outcome::Committed);
         assert_eq!(Store::index_owners(&s, USER, "email", &"ann@x".to_key()), vec![2u32.to_key()]);
         // A removed row's key is free again in the same transaction.
         let mv = Envelope::new(vec![], vec![Write::Remove { model: USER, key: 2u32.to_key() }, user(6, "ann@x")]);
-        assert_eq!(apply(&mut s, 4, &mv), Outcome::Committed);
+        assert_eq!(apply(&mut s, 4, 0, &mv), Outcome::Committed);
         assert_eq!(Store::index_owners(&s, USER, "email", &"ann@x".to_key()), vec![6u32.to_key()]);
     }
 
     #[test]
     fn updates_and_removals_keep_indexes_exact() {
         let mut s = MemStore::with_schema(&schema());
-        apply(&mut s, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("tag", "a")])]));
-        apply(&mut s, 1, &Envelope::new(vec![], vec![put(ITEM, 1, "2", &[("tag", "b")])]));
+        apply(&mut s, 0, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("tag", "a")])]));
+        apply(&mut s, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "2", &[("tag", "b")])]));
         assert_eq!(s.index_scan(ITEM, "tag", &KeyRange::all()), vec![("b".to_key(), 1u32.to_key())]);
-        apply(&mut s, 2, &Envelope::new(vec![], vec![Write::Remove { model: ITEM, key: 1u32.to_key() }]));
+        apply(&mut s, 2, 0, &Envelope::new(vec![], vec![Write::Remove { model: ITEM, key: 1u32.to_key() }]));
         assert!(s.index_scan(ITEM, "tag", &KeyRange::all()).is_empty() && Snapshot::get(&s, ITEM, &1u32.to_key()).is_none());
         assert!(s.check_indexes().is_ok());
     }
@@ -572,19 +611,19 @@ mod tests {
         let mut s = MemStore::default();
         let old = Schema::new().model(ITEM, "Item", 1, &[("tag", false)]);
         let define = |sc: &Schema| Envelope::define(sc.models.clone());
-        assert_eq!(apply(&mut s, 0, &define(&old)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 0, 0, &define(&old)), Outcome::Committed);
         // Code that describes its fields opens it: the same version gains the fingerprint.
         let mut with = old.clone();
         with.models.get_mut(&ITEM).unwrap().fields_hash = Some("aa".into());
-        assert_eq!(apply(&mut s, 1, &define(&with)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 1, 0, &define(&with)), Outcome::Committed);
         assert_eq!(Store::model(&s, ITEM).unwrap().fields_hash.as_deref(), Some("aa"));
         // Code without one (byte-level) still matches it.
-        assert_eq!(apply(&mut s, 2, &define(&old)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 2, 0, &define(&old)), Outcome::Committed);
         assert_eq!(Store::model(&s, ITEM).unwrap().fields_hash.as_deref(), Some("aa"));
         // Different fields at the same version are two releases disagreeing.
         let mut other = old.clone();
         other.models.get_mut(&ITEM).unwrap().fields_hash = Some("bb".into());
-        assert_eq!(apply(&mut s, 3, &define(&other)), Outcome::SchemaMismatch { model: ITEM });
+        assert_eq!(apply(&mut s, 3, 0, &define(&other)), Outcome::SchemaMismatch { model: ITEM });
     }
 
     #[test]
@@ -593,30 +632,30 @@ mod tests {
         let v1 = Schema::new().model(ITEM, "Item", 1, &[("tag", false)]);
         let define = |sc: &Schema| Envelope::define(sc.models.clone());
         // Writing to a model before it is defined is invalid, the same everywhere.
-        assert!(matches!(apply(&mut s, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[])])), Outcome::Invalid { .. }));
-        assert_eq!(apply(&mut s, 1, &define(&v1)), Outcome::Committed);
+        assert!(matches!(apply(&mut s, 0, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "1", &[])])), Outcome::Invalid { .. }));
+        assert_eq!(apply(&mut s, 1, 0, &define(&v1)), Outcome::Committed);
         assert_eq!(Snapshot::schema(&s), v1);
         // The same definition again (another node opening at the same time) is a no-op.
-        assert_eq!(apply(&mut s, 2, &define(&v1)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 2, 0, &define(&v1)), Outcome::Committed);
         // A different definition at the same version is refused, and nothing is recorded,
         // not even the other models in the same transaction.
         let clash = Schema::new().model(ITEM, "Item", 1, &[("tag", true)]).model(USER, "User", 1, &[]);
-        assert_eq!(apply(&mut s, 3, &define(&clash)), Outcome::SchemaMismatch { model: ITEM });
+        assert_eq!(apply(&mut s, 3, 0, &define(&clash)), Outcome::SchemaMismatch { model: ITEM });
         assert_eq!(Snapshot::schema(&s), v1);
         // A newer version with the same indexes is recorded; one that makes an index unique is
         // refused (drop it, and add it renamed).
         let v2 = Schema::new().model(ITEM, "Item", 2, &[("tag", false)]);
-        assert_eq!(apply(&mut s, 4, &define(&v2)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 4, 0, &define(&v2)), Outcome::Committed);
         assert_eq!(Store::model(&s, ITEM).unwrap().version, 2);
         let v3 = Schema::new().model(ITEM, "Item", 3, &[("tag", true)]);
-        assert!(matches!(apply(&mut s, 5, &define(&v3)), Outcome::Invalid { .. }));
+        assert!(matches!(apply(&mut s, 5, 0, &define(&v3)), Outcome::Invalid { .. }));
         // An older version never goes back.
-        assert_eq!(apply(&mut s, 6, &define(&v1)), Outcome::Committed);
+        assert_eq!(apply(&mut s, 6, 0, &define(&v1)), Outcome::Committed);
         assert_eq!(Store::model(&s, ITEM).unwrap().version, 2);
         // A schema transaction carries nothing else.
         let mut mixed = define(&v2);
         mixed.writes.push(put(ITEM, 1, "1", &[]));
-        assert!(matches!(apply(&mut s, 7, &mixed), Outcome::Invalid { .. }));
+        assert!(matches!(apply(&mut s, 7, 0, &mixed), Outcome::Invalid { .. }));
         assert_eq!(s.applied_index(), 8);
     }
 
@@ -625,32 +664,32 @@ mod tests {
         let v1 = Schema::new().model(ITEM, "Item", 1, &[("tag", false)]);
         let v2 = Schema::new().model(ITEM, "Item", 2, &[("colour", false)]);
         let mut s = MemStore::default();
-        apply(&mut s, 0, &Envelope::define(v1.models.clone()));
-        let at = |v: u32, k: u32, tag: &str| Write::Put { model: ITEM, key: k.to_key(), value: json("1"), indexes: vec![IndexKey { index: "tag".into(), key: tag.to_key() }], model_version: v, items: vec![] };
-        apply(&mut s, 1, &Envelope::new(vec![], vec![at(1, 1, "a"), at(1, 2, "b")]));
+        apply(&mut s, 0, 0, &Envelope::define(v1.models.clone()));
+        let at = |v: u32, k: u32, tag: &str| Write::Put { model: ITEM, key: k.to_key(), value: json("1"), indexes: vec![IndexKey { index: "tag".into(), key: tag.to_key() }], model_version: v, items: vec![], stamps: Stamps::default() };
+        apply(&mut s, 1, 0, &Envelope::new(vec![], vec![at(1, 1, "a"), at(1, 2, "b")]));
         // Version 2 drops "tag" (its entries go) and adds "colour", building: there are rows.
-        assert_eq!(apply(&mut s, 2, &Envelope::define(v2.models.clone())), Outcome::Committed);
+        assert_eq!(apply(&mut s, 2, 0, &Envelope::define(v2.models.clone())), Outcome::Committed);
         let def = Store::model(&s, ITEM).unwrap();
         assert!(def.indexes["colour"].building && !def.indexes.contains_key("tag"));
         assert!(s.index_scan(ITEM, "tag", &KeyRange::all()).is_empty());
         // While it builds, older code may still write; newer code than the schema may not.
-        assert_eq!(apply(&mut s, 3, &Envelope::new(vec![], vec![at(1, 3, "c")])), Outcome::Committed);
-        assert!(matches!(apply(&mut s, 4, &Envelope::new(vec![], vec![at(3, 4, "c")])), Outcome::Invalid { .. }));
+        assert_eq!(apply(&mut s, 3, 0, &Envelope::new(vec![], vec![at(1, 3, "c")])), Outcome::Committed);
+        assert!(matches!(apply(&mut s, 4, 0, &Envelope::new(vec![], vec![at(3, 4, "c")])), Outcome::Invalid { .. }));
         // Finishing is refused while version 1 rows remain.
-        assert!(matches!(apply(&mut s, 5, &Envelope::finish(vec![ITEM])), Outcome::Invalid { .. }));
-        let v2row = |k: u32| Write::Put { model: ITEM, key: k.to_key(), value: json("2"), indexes: vec![IndexKey { index: "colour".into(), key: "red".to_key() }], model_version: 2, items: vec![] };
-        apply(&mut s, 6, &Envelope::new(vec![], vec![v2row(1), v2row(2), v2row(3)]));
-        assert_eq!(apply(&mut s, 7, &Envelope::finish(vec![ITEM])), Outcome::Committed);
+        assert!(matches!(apply(&mut s, 5, 0, &Envelope::finish(vec![ITEM])), Outcome::Invalid { .. }));
+        let v2row = |k: u32| Write::Put { model: ITEM, key: k.to_key(), value: json("2"), indexes: vec![IndexKey { index: "colour".into(), key: "red".to_key() }], model_version: 2, items: vec![], stamps: Stamps::default() };
+        apply(&mut s, 6, 0, &Envelope::new(vec![], vec![v2row(1), v2row(2), v2row(3)]));
+        assert_eq!(apply(&mut s, 7, 0, &Envelope::finish(vec![ITEM])), Outcome::Committed);
         assert!(!Store::model(&s, ITEM).unwrap().migrating());
         assert_eq!(s.index_scan(ITEM, "colour", &KeyRange::all()).len(), 3);
         // Afterwards, code older than the schema can no longer write; byte-level code (version
         // 0) still can.
-        assert!(matches!(apply(&mut s, 8, &Envelope::new(vec![], vec![at(1, 9, "z")])), Outcome::Invalid { .. }));
-        assert_eq!(apply(&mut s, 9, &Envelope::new(vec![], vec![put(ITEM, 9, "0", &[])])), Outcome::Committed);
+        assert!(matches!(apply(&mut s, 8, 0, &Envelope::new(vec![], vec![at(1, 9, "z")])), Outcome::Invalid { .. }));
+        assert_eq!(apply(&mut s, 9, 0, &Envelope::new(vec![], vec![put(ITEM, 9, "0", &[])])), Outcome::Committed);
         // An index added to an empty table is ready at once.
         let mut e = MemStore::default();
-        apply(&mut e, 0, &Envelope::define(v1.models.clone()));
-        apply(&mut e, 1, &Envelope::define(v2.models.clone()));
+        apply(&mut e, 0, 0, &Envelope::define(v1.models.clone()));
+        apply(&mut e, 1, 0, &Envelope::define(v2.models.clone()));
         assert!(!Store::model(&e, ITEM).unwrap().migrating());
         assert!(s.check_indexes().is_ok());
     }
@@ -659,11 +698,11 @@ mod tests {
     fn invalid_commands_change_nothing_and_new_formats_halt() {
         let mut s = MemStore::with_schema(&schema());
         let unknown_model = Envelope::new(vec![], vec![put(9, 1, "1", &[])]);
-        assert!(matches!(apply(&mut s, 0, &unknown_model), Outcome::Invalid { .. }));
+        assert!(matches!(apply(&mut s, 0, 0, &unknown_model), Outcome::Invalid { .. }));
         let unknown_index = Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("colour", "red")])]);
-        assert!(matches!(apply(&mut s, 1, &unknown_index), Outcome::Invalid { .. }));
-        assert!(matches!(apply_command(&mut s, 2, "not json"), Ok(Outcome::Invalid { .. })));
-        assert_eq!(apply_command(&mut s, 3, r#"{"format":3,"writes":[]}"#), Err(Halt::UnknownFormat(3)));
+        assert!(matches!(apply(&mut s, 1, 0, &unknown_index), Outcome::Invalid { .. }));
+        assert!(matches!(apply_command(&mut s, 2, 0, "not json"), Ok(Outcome::Invalid { .. })));
+        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":6,"writes":[]}"#), Err(Halt::UnknownFormat(6)));
         assert_eq!(s.applied_index(), 3, "a halt does not count as applied");
         assert!(s.scan(ITEM, &KeyRange::all()).is_empty());
     }
@@ -689,7 +728,7 @@ mod tests {
         /// A row whose secondary keys are other rows' primary keys.
         fn row(model: TableId, k: u32, refs: &[(&str, u32)]) -> Write {
             let indexes = refs.iter().map(|(i, to)| IndexKey { index: i.to_string(), key: to.to_key() }).collect();
-            Write::Put { model, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![] }
+            Write::Put { model, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![], stamps: Stamps::default() }
         }
 
         fn gone(model: TableId, k: u32) -> Write {
@@ -704,7 +743,7 @@ mod tests {
         fn shop() -> MemStore {
             let mut s = MemStore::with_schema(&schema());
             let e = Envelope::new(vec![], vec![row(ITEM, 1, &[]), row(USER, 1, &[]), row(USER, 2, &[]), row(ORDER, 1, &[("customer", 1), ("item", 1)])]);
-            assert_eq!(apply(&mut s, 0, &e), Outcome::Committed);
+            assert_eq!(apply(&mut s, 0, 0, &e), Outcome::Committed);
             s
         }
 
@@ -712,12 +751,12 @@ mod tests {
         fn a_reference_must_name_a_row_that_exists() {
             let mut s = shop();
             let e = Envelope::new(vec![], vec![row(ORDER, 2, &[("customer", 9)])]);
-            assert_eq!(apply(&mut s, 1, &e), dangling(ORDER, "customer", 9));
+            assert_eq!(apply(&mut s, 1, 0, &e), dangling(ORDER, "customer", 9));
             // A row written in the same transaction counts; one removed in it doesn't.
             let e = Envelope::new(vec![], vec![row(USER, 9, &[]), row(ORDER, 2, &[("customer", 9)])]);
-            assert_eq!(apply(&mut s, 2, &e), Outcome::Committed);
+            assert_eq!(apply(&mut s, 2, 0, &e), Outcome::Committed);
             let e = Envelope::new(vec![], vec![gone(USER, 2), row(ORDER, 3, &[("customer", 2)])]);
-            assert_eq!(apply(&mut s, 3, &e), dangling(ORDER, "customer", 2));
+            assert_eq!(apply(&mut s, 3, 0, &e), dangling(ORDER, "customer", 2));
             assert!(Snapshot::get(&s, USER, &2u32.to_key()).is_some(), "nothing was applied");
         }
 
@@ -725,13 +764,13 @@ mod tests {
         fn a_row_still_referred_to_cannot_be_removed() {
             let mut s = shop();
             // The applier refuses both kinds: clearing is the transaction's job.
-            assert_eq!(apply(&mut s, 1, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
-            assert_eq!(apply(&mut s, 2, &Envelope::new(vec![], vec![gone(ITEM, 1)])), dangling(ORDER, "item", 1));
+            assert_eq!(apply(&mut s, 1, 0, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
+            assert_eq!(apply(&mut s, 2, 0, &Envelope::new(vec![], vec![gone(ITEM, 1)])), dangling(ORDER, "item", 1));
             // Cleared in the same transaction, or removed with it: fine.
             let cleared = Envelope::new(vec![], vec![gone(USER, 1), row(ORDER, 1, &[("item", 1)])]);
-            assert_eq!(apply(&mut s, 3, &cleared), Outcome::Committed);
+            assert_eq!(apply(&mut s, 3, 0, &cleared), Outcome::Committed);
             let both = Envelope::new(vec![], vec![gone(ITEM, 1), gone(ORDER, 1)]);
-            assert_eq!(apply(&mut s, 4, &both), Outcome::Committed);
+            assert_eq!(apply(&mut s, 4, 0, &both), Outcome::Committed);
             assert!(s.check_indexes().is_ok());
         }
 
@@ -739,7 +778,7 @@ mod tests {
         fn a_reference_can_move_while_its_old_row_goes() {
             let mut s = shop();
             let e = Envelope::new(vec![], vec![row(ORDER, 1, &[("customer", 2), ("item", 1)]), gone(USER, 1)]);
-            assert_eq!(apply(&mut s, 1, &e), Outcome::Committed);
+            assert_eq!(apply(&mut s, 1, 0, &e), Outcome::Committed);
             assert_eq!(Store::index_owners(&s, ORDER, "customer", &2u32.to_key()), vec![1u32.to_key()]);
         }
 
@@ -747,12 +786,12 @@ mod tests {
         fn rows_referring_to_each_other_come_and_go_together() {
             let mut s = shop();
             let pair = vec![row(USER, 5, &[("invited_by", 6)]), row(USER, 6, &[("invited_by", 5)])];
-            assert_eq!(apply(&mut s, 1, &Envelope::new(vec![], pair)), Outcome::Committed);
-            assert_eq!(apply(&mut s, 2, &Envelope::new(vec![], vec![gone(USER, 5)])), dangling(USER, "invited_by", 5));
-            assert_eq!(apply(&mut s, 3, &Envelope::new(vec![], vec![gone(USER, 6), gone(USER, 5)])), Outcome::Committed);
+            assert_eq!(apply(&mut s, 1, 0, &Envelope::new(vec![], pair)), Outcome::Committed);
+            assert_eq!(apply(&mut s, 2, 0, &Envelope::new(vec![], vec![gone(USER, 5)])), dangling(USER, "invited_by", 5));
+            assert_eq!(apply(&mut s, 3, 0, &Envelope::new(vec![], vec![gone(USER, 6), gone(USER, 5)])), Outcome::Committed);
             // A row may name itself, and go with that reference.
-            assert_eq!(apply(&mut s, 4, &Envelope::new(vec![], vec![row(USER, 7, &[("invited_by", 7)])])), Outcome::Committed);
-            assert_eq!(apply(&mut s, 5, &Envelope::new(vec![], vec![gone(USER, 7)])), Outcome::Committed);
+            assert_eq!(apply(&mut s, 4, 0, &Envelope::new(vec![], vec![row(USER, 7, &[("invited_by", 7)])])), Outcome::Committed);
+            assert_eq!(apply(&mut s, 5, 0, &Envelope::new(vec![], vec![gone(USER, 7)])), Outcome::Committed);
         }
 
         #[test]
@@ -765,7 +804,7 @@ mod tests {
                 w.rotate_left(i);
                 for w in [w.clone(), w.into_iter().rev().collect()] {
                     let mut s = shop();
-                    outcomes.insert(format!("{:?}", apply(&mut s, 1, &Envelope::new(vec![], w))));
+                    outcomes.insert(format!("{:?}", apply(&mut s, 1, 0, &Envelope::new(vec![], w))));
                 }
             }
             assert_eq!(outcomes.len(), 1, "{outcomes:?}");
@@ -777,18 +816,18 @@ mod tests {
             let mut v2 = schema_v(&unchecked, 2);
             v2 = v2.reference(ORDER, "customer", USER, OnDelete::SetNull);
             let mut s = MemStore::default();
-            apply(&mut s, 0, &Envelope::define(unchecked.models.clone()));
-            apply(&mut s, 1, &Envelope::new(vec![], vec![row(USER, 1, &[]), row(ORDER, 1, &[("customer", 1)]), row(ORDER, 2, &[("customer", 9)])]));
+            apply(&mut s, 0, 0, &Envelope::define(unchecked.models.clone()));
+            apply(&mut s, 1, 0, &Envelope::new(vec![], vec![row(USER, 1, &[]), row(ORDER, 1, &[("customer", 1)]), row(ORDER, 2, &[("customer", 9)])]));
             // Order 2 names user 9, who doesn't exist: refused, and nothing recorded.
-            assert_eq!(apply(&mut s, 2, &Envelope::define(v2.models.clone())), dangling(ORDER, "customer", 9));
+            assert_eq!(apply(&mut s, 2, 0, &Envelope::define(v2.models.clone())), dangling(ORDER, "customer", 9));
             assert_eq!(Store::model(&s, ORDER).unwrap().version, 1);
             // Cleaned up (by code that doesn't check), it's in force from then on.
-            apply(&mut s, 3, &Envelope::new(vec![], vec![row(ORDER, 2, &[])]));
-            assert_eq!(apply(&mut s, 4, &Envelope::define(v2.models.clone())), Outcome::Committed);
-            assert_eq!(apply(&mut s, 5, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
+            apply(&mut s, 3, 0, &Envelope::new(vec![], vec![row(ORDER, 2, &[])]));
+            assert_eq!(apply(&mut s, 4, 0, &Envelope::define(v2.models.clone())), Outcome::Committed);
+            assert_eq!(apply(&mut s, 5, 0, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
             // A reference to a model the schema doesn't have is invalid.
             let nowhere = schema_v(&unchecked, 3).reference(ORDER, "customer", 42, OnDelete::Restrict);
-            assert!(matches!(apply(&mut s, 6, &Envelope::define(nowhere.models.clone())), Outcome::Invalid { .. }));
+            assert!(matches!(apply(&mut s, 6, 0, &Envelope::define(nowhere.models.clone())), Outcome::Invalid { .. }));
         }
 
         #[test]
@@ -796,20 +835,20 @@ mod tests {
             let v1 = Schema::new().model(USER, "User", 1, &[]).model(ORDER, "Order", 1, &[]);
             let v2 = Schema::new().model(USER, "User", 1, &[]).model(ORDER, "Order", 2, &[("customer", false)]).reference(ORDER, "customer", USER, OnDelete::Restrict);
             let mut s = MemStore::default();
-            apply(&mut s, 0, &Envelope::define(v1.models.clone()));
-            apply(&mut s, 1, &Envelope::new(vec![], vec![row(USER, 1, &[]), row(ORDER, 1, &[])]));
-            assert_eq!(apply(&mut s, 2, &Envelope::define(v2.models.clone())), Outcome::Committed);
+            apply(&mut s, 0, 0, &Envelope::define(v1.models.clone()));
+            apply(&mut s, 1, 0, &Envelope::new(vec![], vec![row(USER, 1, &[]), row(ORDER, 1, &[])]));
+            assert_eq!(apply(&mut s, 2, 0, &Envelope::define(v2.models.clone())), Outcome::Committed);
             assert!(Store::model(&s, ORDER).unwrap().migrating());
             // While the index builds, the check isn't in force: version 2 rows may dangle.
             let v2row = |k: u32, to: u32| {
                 let Write::Put { model, key, value, indexes, .. } = row(ORDER, k, &[("customer", to)]) else { unreachable!() };
-                Write::Put { model, key, value, indexes, model_version: 2, items: vec![] }
+                Write::Put { model, key, value, indexes, model_version: 2, items: vec![], stamps: Stamps::default() }
             };
-            assert_eq!(apply(&mut s, 3, &Envelope::new(vec![], vec![v2row(1, 9)])), Outcome::Committed);
-            assert_eq!(apply(&mut s, 4, &Envelope::finish(vec![ORDER])), dangling(ORDER, "customer", 9));
-            apply(&mut s, 5, &Envelope::new(vec![], vec![v2row(1, 1)]));
-            assert_eq!(apply(&mut s, 6, &Envelope::finish(vec![ORDER])), Outcome::Committed);
-            assert_eq!(apply(&mut s, 7, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
+            assert_eq!(apply(&mut s, 3, 0, &Envelope::new(vec![], vec![v2row(1, 9)])), Outcome::Committed);
+            assert_eq!(apply(&mut s, 4, 0, &Envelope::finish(vec![ORDER])), dangling(ORDER, "customer", 9));
+            apply(&mut s, 5, 0, &Envelope::new(vec![], vec![v2row(1, 1)]));
+            assert_eq!(apply(&mut s, 6, 0, &Envelope::finish(vec![ORDER])), Outcome::Committed);
+            assert_eq!(apply(&mut s, 7, 0, &Envelope::new(vec![], vec![gone(USER, 1)])), dangling(ORDER, "customer", 1));
         }
 
         /// `schema` with every model at version `v`.
@@ -828,31 +867,58 @@ mod tests {
         let c = |k: u8| format!("{k:02x}").repeat(32);
         let holding = |k: u32, items: &[u8]| {
             let Write::Put { model, key, value, indexes, model_version, .. } = put(ITEM, k, "1", &[]) else { unreachable!() };
-            Write::Put { model, key, value, indexes, model_version, items: items.iter().map(|&i| c(i)).collect() }
+            Write::Put { model, key, value, indexes, model_version, items: items.iter().map(|&i| c(i)).collect(), stamps: Stamps::default() }
         };
         let refs = |s: &MemStore| s.item_refs().iter().map(|(k, n)| (k[..2].to_string(), *n)).collect::<Vec<_>>();
         // Two rows hold item 1; one holds item 2 too.
-        assert_eq!(apply(&mut s, 0, &Envelope::new(vec![], vec![holding(1, &[1, 2]), holding(2, &[1])])), Outcome::Committed);
+        assert_eq!(apply(&mut s, 0, 0, &Envelope::new(vec![], vec![holding(1, &[1, 2]), holding(2, &[1])])), Outcome::Committed);
         assert_eq!(refs(&s), [("01".into(), 2), ("02".into(), 1)]);
         // Rewriting a row with item 3 instead of 2, and removing the other.
         let e = Envelope::new(vec![], vec![holding(1, &[3, 1]), Write::Remove { model: ITEM, key: 2u32.to_key() }]);
-        assert_eq!(apply(&mut s, 1, &e), Outcome::Committed);
+        assert_eq!(apply(&mut s, 1, 0, &e), Outcome::Committed);
         assert_eq!(refs(&s), [("01".into(), 1), ("03".into(), 1)]);
         // A command that doesn't commit changes nothing; a bad commitment is invalid.
         let stale = Envelope::new(vec![Read::Get { model: ITEM, key: 1u32.to_key(), version: Some(0) }], vec![holding(1, &[])]);
-        assert_eq!(apply(&mut s, 2, &stale), Outcome::Conflict { read: stale.reads[0].clone() });
+        assert_eq!(apply(&mut s, 2, 0, &stale), Outcome::Conflict { read: stale.reads[0].clone() });
         let mut bad = holding(5, &[]);
         if let Write::Put { items, .. } = &mut bad {
             items.push("xyz".into());
         }
-        assert!(matches!(apply(&mut s, 3, &Envelope::new(vec![], vec![bad])), Outcome::Invalid { .. }));
+        assert!(matches!(apply(&mut s, 3, 0, &Envelope::new(vec![], vec![bad])), Outcome::Invalid { .. }));
         assert_eq!(refs(&s), [("01".into(), 1), ("03".into(), 1)]);
-        assert!(!s.items_incomplete);
-        // A format-1 write declares nothing: the references are incomplete from then on.
-        let mut old = Envelope::new(vec![], vec![holding(1, &[])]);
-        old.format = 1;
-        assert_eq!(apply(&mut s, 4, &old), Outcome::Committed);
-        assert!(s.items_incomplete);
-        assert!(refs(&s).is_empty());
+    }
+    #[test]
+    fn agreed_times_are_filled_in_with_the_slots() {
+        const T: u64 = 1_764_000_000_000;
+        let pending = crate::core::time::PENDING_MS;
+        let at = |index: &str, stamps: Stamps| Write::Put {
+            model: if index == "email" { USER } else { ITEM },
+            key: 1u32.to_key(),
+            value: json(&format!("{{\"at\":{pending}}}")),
+            indexes: vec![IndexKey { index: index.into(), key: pending.to_key() }],
+            model_version: 0,
+            items: vec![],
+            stamps,
+        };
+        let both = || Stamps { value: vec![6], keys: vec![(0, 0)] };
+        let mut s = MemStore::with_schema(&schema());
+        let mut changes = Vec::new();
+        let e = Envelope::new(vec![], vec![at("tag", both())]);
+        assert_eq!(apply_with(&mut s, 0, T, &e, Some(&mut changes)), Outcome::Committed);
+        let row = Snapshot::get(&s, ITEM, &1u32.to_key()).unwrap();
+        assert_eq!(row.value, json(&format!("{{\"at\":{T}}}")));
+        assert_eq!(s.index_scan(ITEM, "tag", &KeyRange::all()), vec![(T.to_key(), 1u32.to_key())]);
+        assert_eq!(changes[0].new.as_ref(), Some(&row), "watchers see the time too");
+        // Replacing it removes the entry under the time it was filled in with.
+        assert_eq!(apply(&mut s, 1, T + 5, &e), Outcome::Committed);
+        assert_eq!(s.index_scan(ITEM, "tag", &KeyRange::all()), vec![((T + 5).to_key(), 1u32.to_key())]);
+        // Never in a unique index, nor where there is no placeholder: nothing is applied.
+        for bad in [at("email", both()), at("tag", Stamps { value: vec![7], keys: vec![] }), at("tag", Stamps { value: vec![], keys: vec![(3, 0)] })] {
+            let before = s.clone();
+            let outcome = apply(&mut s, 2, T, &Envelope::new(vec![], vec![bad]));
+            assert!(matches!(outcome, Outcome::Invalid { .. }), "{outcome:?}");
+            assert_eq!(Snapshot::get(&s, ITEM, &1u32.to_key()), Snapshot::get(&before, ITEM, &1u32.to_key()));
+            assert_eq!(s.applied_index(), 3, "but the log moves on");
+        }
     }
 }

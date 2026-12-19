@@ -7,10 +7,10 @@ mod product;
 mod task;
 mod word;
 
-pub use basket::{Basket, Line};
+pub use basket::{Basket, BasketIndex, Line};
 pub use order::{Address, Order, OrderIndex, OrderLine};
 pub use product::{Product, ProductIndex};
-pub use task::Task;
+pub use task::{Task, TaskIndex};
 pub use word::Word;
 
 // haplak: models

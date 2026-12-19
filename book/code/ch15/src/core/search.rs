@@ -13,7 +13,7 @@ pub fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The keys that start with `prefix`: from `(prefix, "")` up to the next
+/// The keys that start with `prefix`: from `(prefix, 0)` up to the next
 /// prefix in order (`tea` to `teb`), since keys sort as their strings do.
 pub fn prefix_range(prefix: &str) -> (String, String) {
     let mut end: Vec<char> = prefix.chars().collect();

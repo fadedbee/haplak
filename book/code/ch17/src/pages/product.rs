@@ -1,4 +1,4 @@
-//! One product, found by its code, kept up to date as it changes on any
+//! One product, found by its id, kept up to date as it changes on any
 //! node.
 
 use super::unavailable;
@@ -32,14 +32,14 @@ impl LiveView<App> for ProductPage {
         ctx: &mut LiveContext<App>,
         params: &Params,
     ) -> Result<Self, Refusal> {
-        let code = params.value("code").to_string();
+        let id: u64 = params.value("id").parse().unwrap_or(0);
         let db = ctx.state().db.clone();
         let mailbox = ctx.mailbox(); // <1>
-        let watch = db.watch::<Product>(code.clone()..=code.clone()); // <2>
+        let watch = db.watch::<Product>(id..=id); // <2>
         if let (Some(mailbox), Ok(watch)) = (mailbox, watch) {
             watch.forward(move |_| mailbox.send(Changed).is_ok()); // <3>
         }
-        let Some(product) = read(&db, code).await? else {
+        let Some(product) = read(&db, id).await? else {
             let missing = msg!("app-no-such-product");
             return Err(Refusal::not_found(missing));
         };
@@ -68,8 +68,8 @@ impl LiveView<App> for ProductPage {
     ) {
         if message.is::<Changed>() {
             let db = ctx.state().db.clone();
-            let code = self.product.code.clone();
-            if let Ok(Some(product)) = read(&db, code).await {
+            let id = self.product.id;
+            if let Ok(Some(product)) = read(&db, id).await {
                 self.product = product;
             }
         }
@@ -81,13 +81,12 @@ impl LiveView<App> for ProductPage {
     }
 }
 
-/// The product with this code, as this node has it.
+/// The product with this id, as this node has it.
 async fn read(
     db: &std::sync::Arc<haplak::db::Database>,
-    code: String,
+    id: u64,
 ) -> Result<Option<Product>, Refusal> {
-    let read = db.read_async(Freshness::Local, move |tx| {
-        tx.get::<Product, _>(&code)
-    });
+    let read = db
+        .read_async(Freshness::Local, move |tx| tx.get::<Product, _>(&id));
     read.await.map_err(unavailable)
 }

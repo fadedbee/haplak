@@ -32,11 +32,19 @@ Here is version 2:
 
 1. Version 2.
 2. An index on `stock`: the new index.
-3. A new field. Rows written by version 1 don't have it, so it has a default (`#[serde(default)]`),
-   and version 2 code can read them. `#[sql(timestamp_ms)]` tells exports it's a time.
+3. A new field. Rows written by version 1 don't have it, and an `Option` that isn't there is
+   `None`, so version 2 code can read them. (A field of any other type needs a default, with
+   `#[serde(default)]`, as `discontinued` has.) `#[index(optional)]` indexes the products that
+   have one, and leaves out the rest.
+
+One thing a new version can't change is a row's primary key: a migration that tries is
+refused, since every reference to the row would be left naming nothing. It's one more reason
+for a key that means nothing, like a product's `id` (Chapter 3), which you'll never want to
+change.
 
 Version 1 isn't thrown away: it's kept, under another name, in `src/models/old/`, so the code
-can still read rows that version 1 wrote:
+can still read rows that version 1 wrote. It keeps its indexes too, with the function that
+`on_sale` is made by (Chapter 11):
 
 ```{.rust include="ch14/src/models/old/product_v1.rs" anchor="v1"}
 ```
@@ -61,8 +69,9 @@ falls back to what it did before:
 2. Still building: every product, sorted here, as in Chapter 8.
 3. Either way, each with how many have been sold (Chapter 11).
 
-The daily report does the same with `..=LOW`, reading only the products running low once the
-index is built.
+The daily report reads only the products running low, with `..=LOW`, and needs no fallback. If
+the index isn't built yet, its transaction fails, and its deadline is tried again until it is
+(Chapter 10).
 
 ### Turning On a Check
 
@@ -93,9 +102,9 @@ version 1 product becomes a version 2 one is a function, and a pure one:
 ```{.rust include="ch14/src/models/product.rs" anchor="upgrade"}
 ```
 
-Products that existed before version 2 get `added_ms: 0`: added before the shop recorded
-when. (A migration can't ask the clock: like a transaction's closure, it may run more than
-once, and every node must agree on what it wrote.)
+Products that existed before version 2 get `added_at: None`, since nobody knows when they were
+added. (`AgreedTime::on_commit()` would be wrong, and is refused: it would say they were added
+as they were migrated.)
 
 The app says which migrations to run:
 
@@ -112,6 +121,26 @@ and another pass follows.
 
 The same function serves exports (Chapter 15), which write every row in the current version,
 converting any not yet migrated.
+
+Leave that line out, and the shop refuses to start on a database with version 1 products in
+it, before anything is written, on your laptop as on a server:
+
+```text
+Product has rows of version 1, and this code (version 2) doesn't say how to
+read them. Add to the App:
+    .migrate_from::<ProductV1, Product>(..)?   with version 1's struct, and a
+                             function from it to version 2; or
+    .migrate::<Product>()   if version 2 can read them as they are (its new
+                             fields have #[serde(default)], or only its
+                             indexes changed)
+```
+
+The second is the shorter way for a simple change. Had version 2 only added `added_at`, which
+is an `Option`, and an index, version 2 could read every older row as it is, and
+`.migrate::<Product>()` would do, with no older struct to keep.
+
+Keep the line for as long as a database may still have older rows. Once a migration has
+finished everywhere, it does nothing, and can go, with the older struct.
 
 ## Rolling Upgrades Across a Cluster
 
@@ -153,12 +182,13 @@ at a time:
 3. So node 1, still on version 1, can still write.
 4. Once all three run version 2, the migration finishes, the version 1 write included.
 
-The procedure for a real cluster is the same, and Chapter 20's deploy script follows it:
+The procedure for a real cluster is the same, and Chapter 20's deploy script follows it,
+after asking every node what the new code would do with its data:
 
 1. Deploy code that *can read* the new version everywhere, one node at a time.
 2. The migration runs once the last node has it.
-3. Only then do older binaries become unusable. Keep the previous binary until then, and
-   don't roll back past a finished migration.
+3. Only then do older binaries become unusable. Until then, a node whose new binary won't
+   run can go back to its old one, and the script puts it back; after, it can't.
 
 ::: note
 A node that never comes back holds a migration up for ever, since it never records the new
@@ -168,8 +198,8 @@ version. The waiting message says why; Chapter 20 covers replacing a node.
 ## Summary
 
 Every change to a model's fields is a new version, recorded by the database, and code must
-say so. Older rows stay readable through `#[serde(default)]`, and the previous version's type
-is kept to read them as they were. A new index builds while rows are rewritten, and code
+say so. Older rows stay readable through a new field's default, and the previous version's type
+is kept to read them as they were. Code that doesn't say how to read them is refused. A new index builds while rows are rewritten, and code
 using it falls back meanwhile. A migration is a pure function from old to new, run in
 batches of ordinary transactions, and finished by a transaction every node checks. During a
 rolling upgrade, haplak waits until every node runs code that knows the new version before

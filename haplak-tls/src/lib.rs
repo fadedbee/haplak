@@ -51,13 +51,13 @@ pub use config::{TlsConfig, LETS_ENCRYPT, LETS_ENCRYPT_STAGING};
 pub use rustls;
 pub use tls::{Acceptor, CertResolver, TlsStream};
 
-use manager::{Manager, Stop};
+use manager::{Manager, Signal};
 use haplak_consensus::{NodeConfig, NodeHandle};
 use rustls::ServerConfig;
 use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -68,10 +68,64 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Tls {
     resolver: Arc<CertResolver>,
     config: Arc<ServerConfig>,
-    stop: Arc<Stop>,
+    stop: Arc<Signal>,
     thread: Option<JoinHandle<()>>,
     state_dir: PathBuf,
-    names: Vec<String>,
+    handle: TlsHandle,
+}
+
+/// A cheap, cloneable view of a [`Tls`], for the rest of a program: its certificate and
+/// names.  It doesn't keep the renewal thread running.
+#[derive(Clone)]
+pub struct TlsHandle {
+    resolver: Arc<CertResolver>,
+    stream: Arc<ServerConfig>,
+    signal: Arc<Signal>,
+    base: Arc<Vec<String>>,
+    names: Arc<RwLock<Vec<String>>>,
+    delay: Duration,
+}
+
+impl TlsHandle {
+    /// A rustls config for a protocol other than HTTP, or a connection that starts in plain
+    /// text (STARTTLS), always using the current certificate.
+    pub fn stream_config(&self) -> Arc<ServerConfig> {
+        self.stream.clone()
+    }
+
+    pub fn has_certificate(&self) -> bool {
+        self.resolver.has_certificate()
+    }
+
+    /// As [`Tls::not_after`].
+    pub fn not_after(&self) -> Option<i64> {
+        self.resolver.not_after()
+    }
+
+    /// The names this node's certificate carries, or will once it's ordered.
+    pub fn names(&self) -> Vec<String> {
+        self.names.read().expect("names lock").clone()
+    }
+
+    /// Sets the names the certificate carries besides the config's, replacing those set
+    /// before: for names that come and go while the app runs.  A certificate with them is
+    /// ordered after `names_delay_ms`, so that several changes make one order.  They're kept
+    /// over a restart.
+    ///
+    /// One name that can't be validated fails the whole order, and so stops renewal too.  So
+    /// give a name outside the zone only once its CNAME (see the README) is in place.
+    pub fn set_extra_names(&self, extra: &[String]) -> Result<(), String> {
+        for n in extra {
+            names::check(n)?;
+        }
+        let wanted = names::with_extra(&self.base, extra);
+        if wanted.len() > config::MAX_NAMES {
+            return Err(format!("a certificate may carry at most {} names, not {}", config::MAX_NAMES, wanted.len()));
+        }
+        let unchanged = names::same_names(&wanted, &self.names());
+        self.signal.change_names((!unchanged).then(|| wanted[self.base.len()..].to_vec()), self.delay);
+        Ok(())
+    }
 }
 
 /// Starts keeping a certificate for the node `node`, whose (normalised)
@@ -80,9 +134,10 @@ pub struct Tls {
 pub fn start(cfg: TlsConfig, node_cfg: &NodeConfig, node: &NodeHandle) -> io::Result<Tls> {
     let cfg = cfg.normalise(node_cfg).map_err(io::Error::other)?;
     let dns = node_cfg.dns.as_ref().expect("normalise checks for dns");
-    let names = cfg.identifiers(node_cfg);
     let state_dir = cfg.state_dir.clone().expect("normalise sets state_dir");
     let store = store::Store::open(&state_dir)?;
+    let base = cfg.identifiers(node_cfg);
+    let names = names::with_extra(&base, &store.extra_names());
     let key = acme::AccountIndex::from_pkcs8(&store.account_key()?)?;
     let client = acme::Client::new(https::Https::new(cfg.ca_file.as_deref())?, key);
     let resolver = Arc::new(CertResolver::default());
@@ -99,9 +154,19 @@ pub fn start(cfg: TlsConfig, node_cfg: &NodeConfig, node: &NodeHandle) -> io::Re
             println!("{tag} {n} is outside the zone {}: its DNS needs  {cname}", dns.zone);
         }
     }
-    let stop = Arc::new(Stop::default());
+    let stop = Arc::new(Signal::default());
+    let handle = TlsHandle {
+        resolver: resolver.clone(),
+        stream: tls::stream_config(resolver.clone()),
+        signal: stop.clone(),
+        base: Arc::new(base.clone()),
+        names: Arc::new(RwLock::new(names.clone())),
+        delay: Duration::from_millis(cfg.names_delay_ms),
+    };
     let manager = Manager {
-        names: names.clone(),
+        base,
+        names,
+        shown: handle.names.clone(),
         zone: dns.zone.clone(),
         tag,
         quiet: node_cfg.quiet,
@@ -114,7 +179,7 @@ pub fn start(cfg: TlsConfig, node_cfg: &NodeConfig, node: &NodeHandle) -> io::Re
         cfg,
     };
     let thread = std::thread::Builder::new().name("acme".into()).spawn(move || manager.run())?;
-    Ok(Tls { config: tls::server_config(resolver.clone()), resolver, stop, thread: Some(thread), state_dir, names })
+    Ok(Tls { config: tls::server_config(resolver.clone()), resolver, stop, thread: Some(thread), state_dir, handle })
 }
 
 use crate::core::names;
@@ -140,9 +205,14 @@ impl Tls {
         self.resolver.not_after()
     }
 
-    /// The names this node's certificate carries.
-    pub fn names(&self) -> &[String] {
-        &self.names
+    /// The names this node's certificate carries, or will once it's ordered.
+    pub fn names(&self) -> Vec<String> {
+        self.handle.names()
+    }
+
+    /// For the rest of the program: the certificate, and changing its names.
+    pub fn handle(&self) -> TlsHandle {
+        self.handle.clone()
     }
 
     /// Where the account key, `privkey.pem` and `fullchain.pem` are kept.

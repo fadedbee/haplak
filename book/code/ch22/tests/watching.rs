@@ -1,5 +1,5 @@
 //! Watching the shop run: the status page, for admins only, kept up to
-//! date; and `/metrics`, for monitoring on the node's own machine.
+//! date; the data pages, which show no one's personal data; and `/metrics`, for monitoring on the node's own machine.
 
 mod common;
 
@@ -23,7 +23,10 @@ async fn admins_see_the_cluster_as_a_node_sees_it() {
     let html = page.html();
     assert!(html.contains("The cluster, as node 0 sees it"), "{html}");
     assert!(html.contains("node1") && html.contains("node2"));
+    assert!(html.contains("Serving: "), "{html}");
     assert!(html.contains("agrees with the other nodes"));
+    assert!(html.contains("nodes functioning (a quorum is 2)"));
+    assert!(html.contains("127.0.0.1:"), "each node's address");
     // The page looks again every second: a new change appears in it.
     let applied = |html: &str| {
         let at = html.find("Applied ").unwrap() + "Applied ".len();
@@ -44,6 +47,30 @@ async fn admins_see_the_cluster_as_a_node_sees_it() {
     cluster.stop().await;
 }
 // ANCHOR_END: status
+
+// ANCHOR: data
+#[tokio::test(flavor = "multi_thread")]
+async fn admins_see_the_data_but_not_what_is_hidden() {
+    let cluster =
+        haplak::testing::cluster("ch22-data", 1, app, shop::router).await;
+    let staff = common::admin(&cluster, 0, "staff").await;
+    let look = async |path: &str| {
+        let page = http(cluster.addr(0), "GET", path, Some(&staff), &[]);
+        page.await.unwrap().body
+    };
+    let tables = look("/admin/data").await;
+    assert!(tables.contains("/admin/data/Product"), "{tables}");
+    let dear = "/admin/data/Product?by=on_sale&range=2400..";
+    let products = look(dear).await;
+    assert!(products.contains("brown-betty-4"), "{products}");
+    assert!(!products.contains("tea-towel"), "{products}");
+    let users = look("/admin/data/User").await;
+    assert!(users.contains("staff") && users.contains("(secret)"));
+    assert!(users.contains("(hidden)"), "an email address: {users}");
+    assert!(!users.contains("argon2id"), "{users}");
+    cluster.stop().await;
+}
+// ANCHOR_END: data
 
 // ANCHOR: metrics
 #[tokio::test(flavor = "multi_thread")]

@@ -17,6 +17,8 @@ pub enum State {
     NoQuorum,
     /// It is still applying slots the cluster decided while it was away.
     CatchingUp,
+    /// It has stopped applying the log: nothing can be saved here, and what it shows is old.
+    Stopped,
 }
 
 /// A node's health, and the figures it was judged from.
@@ -45,9 +47,30 @@ impl Health {
         Health { state, node, functioning, nodes, next_slot, known_decided }
     }
 
+    /// The same node, once its database has stopped: that outranks the rest.
+    pub fn stopped(self) -> Health {
+        Health { state: State::Stopped, ..self }
+    }
+
     /// `/up` answers 200 for this, and 503 otherwise.
     pub fn is_up(&self) -> bool {
         self.state == State::Serving
+    }
+
+    /// What a node that doesn't serve yet is waiting for, in words for its log (`None` once it
+    /// serves).
+    pub fn waiting_for(&self) -> Option<String> {
+        match self.state {
+            State::Serving => None,
+            State::NoQuorum => Some(format!(
+                "waiting for a quorum: {} of the {} nodes heard from, {} needed",
+                self.functioning,
+                self.nodes,
+                self.nodes / 2 + 1
+            )),
+            State::Stopped => Some("stopped".into()),
+            State::CatchingUp => Some(format!("catching up: applied {} of the {} changes decided", self.next_slot, self.known_decided)),
+        }
     }
 }
 
@@ -64,6 +87,14 @@ mod tests {
         assert_eq!(Health::judge(0, 2, 4, 0, 0).state, State::NoQuorum, "half isn't a quorum");
         assert_eq!(Health::judge(0, 1, 1, 0, 0).state, State::Serving, "a single node is its own quorum");
         assert!(Health::judge(0, 3, 3, 1, 1).is_up());
+        assert!(!Health::judge(0, 3, 3, 1, 1).stopped().is_up(), "however little it has missed");
+    }
+
+    #[test]
+    fn a_starting_node_says_what_it_waits_for() {
+        assert_eq!(Health::judge(0, 3, 3, 10, 10).waiting_for(), None);
+        assert_eq!(Health::judge(0, 2, 5, 0, 0).waiting_for().as_deref(), Some("waiting for a quorum: 2 of the 5 nodes heard from, 3 needed"));
+        assert_eq!(Health::judge(0, 3, 5, 10, 500).waiting_for().as_deref(), Some("catching up: applied 10 of the 500 changes decided"));
     }
 
     #[test]

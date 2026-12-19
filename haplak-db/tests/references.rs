@@ -227,6 +227,95 @@ fn a_reference_added_meanwhile_makes_clearing_run_again() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A comment goes with the user who wrote it, and with the comment it answers.
+#[haplak_db::model(table_id = 7, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Comment {
+    #[primary_key]
+    id: u64,
+    #[reference(on_delete = "cascade")]
+    author: Ref<User>,
+    #[reference(on_delete = "cascade")]
+    answers: Option<Ref<Comment>>,
+}
+
+/// A report keeps its comment; a pin loses it.
+#[haplak_db::model(table_id = 8, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Report {
+    #[primary_key]
+    id: u64,
+    comment: Ref<Comment>,
+    /// Who is looking into it: their reports go with them.
+    #[reference(on_delete = "cascade")]
+    moderator: Option<Ref<User>>,
+}
+
+#[haplak_db::model(table_id = 9, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Pin {
+    #[primary_key]
+    place: u64,
+    comment: Option<Ref<Comment>>,
+}
+
+#[test]
+fn deleting_a_row_deletes_the_rows_that_cascade_from_it() {
+    let dir = temp_dir("refs-cascade");
+    let models = Models::new().define::<User>().unwrap().define::<Comment>().unwrap().define::<Report>().unwrap().define::<Pin>().unwrap();
+    assert_eq!(models.schema().index(7, "answers").unwrap().references, Some(Reference { model: 7, on_delete: OnDelete::Cascade }));
+    let db = Database::open(single_node(&dir, free_port()), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap();
+    let to = |id: u64| -> Ref<Comment> { serde_json::from_value(id.into()).unwrap() };
+    let comment = |id: u64, author: &str, answers: Option<u64>| Comment { id, author: reference(author), answers: answers.map(to) };
+    db.write(|tx| {
+        for name in ["ann", "bob", "mod"] {
+            tx.insert(user(name, None))?;
+        }
+        // 1 (ann) <- 2 (bob) <- 3 (bob) <- 4 (ann), and 5 (bob) apart. 6 and 7 answer each other.
+        for (id, author, answers) in [(1, "ann", None), (2, "bob", Some(1)), (3, "bob", Some(2)), (4, "ann", Some(3)), (5, "bob", None), (6, "bob", Some(7)), (7, "bob", Some(6))] {
+            tx.insert(comment(id, author, answers))?;
+        }
+        tx.insert(Report { id: 1, comment: to(3), moderator: Some(reference("mod")) })?;
+        tx.insert(Pin { place: 1, comment: Some(to(4)) })?;
+        tx.insert(Pin { place: 2, comment: Some(to(5)) })
+    })
+    .unwrap();
+    let left = |db: &Database| db.read(Freshness::Latest, |tx| Ok(tx.all::<Comment>()?.iter().map(|c| c.id).collect::<Vec<_>>())).unwrap();
+
+    // The report restricts: nothing at all is deleted.
+    let e = db.write(|tx| tx.delete::<Comment, _>(&1u64)).unwrap_err();
+    assert_eq!(e, Error::Referenced { model: "Comment".into(), by: "Report".into(), count: 1 });
+    assert_eq!(left(&db), [1, 2, 3, 4, 5, 6, 7]);
+    // A cycle ends.
+    db.write(|tx| tx.delete::<Comment, _>(&6u64)).unwrap();
+    assert_eq!(left(&db), [1, 2, 3, 4, 5]);
+    // The report goes first, in the same transaction; then the whole thread does, and the pin
+    // to its last comment is cleared.
+    let gone = db
+        .write(|tx| {
+            tx.delete::<User, _>("mod")?;
+            tx.delete::<Comment, _>(&1u64)
+        })
+        .unwrap()
+        .value;
+    assert_eq!(gone.id, 1);
+    assert_eq!(left(&db), [5]);
+    db.read(Freshness::Latest, |tx| {
+        assert_eq!((tx.count::<Report>()?, tx.count::<User>()?), (0, 2));
+        assert_eq!(tx.all::<Pin>()?, [Pin { place: 1, comment: None }, Pin { place: 2, comment: Some(to(5)) }]);
+        Ok(())
+    })
+    .unwrap();
+    // A report of a comment that goes too doesn't stop it, if it goes as well: bob moderates
+    // the report of his own comment.
+    db.write(|tx| tx.insert(Report { id: 2, comment: to(5), moderator: Some(reference("bob")) })).unwrap();
+    db.write(|tx| tx.delete::<User, _>("bob")).unwrap();
+    assert_eq!(left(&db), [] as [u64; 0]);
+    assert!(db.read(Freshness::Latest, |tx| tx.is_empty::<Report>()).unwrap());
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Version 1 of a note: its author unchecked, and not a secondary key.
 mod v1 {
     use haplak_db::Id;
@@ -266,7 +355,7 @@ fn a_migration_clears_references_to_rows_already_gone() {
     .unwrap();
     db.shutdown().unwrap();
 
-    let db = Database::open(single_node(&dir, port), Models::new().define::<User>().unwrap().define::<Note>().unwrap(), config()).unwrap();
+    let db = Database::open(single_node(&dir, port), Models::new().define::<User>().unwrap().define::<Note>().unwrap().reads_older::<Note>(), config()).unwrap();
     db.migrate::<Note>().unwrap();
     let notes = db.read(Freshness::Latest, |tx| tx.all::<Note>()).unwrap();
     assert_eq!(notes, [Note { id: 1, author: Some(reference("ann")) }, Note { id: 2, author: None }]);

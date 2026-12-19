@@ -4,7 +4,7 @@
 mod common;
 
 use haplak_db::core::store::Snapshot;
-use haplak_db::{Blob, Database, DbConfig, FieldsDef, Model, Models, Shape, TimeRepr};
+use haplak_db::{Blob, Database, DbConfig, FieldsDef, Model, Models, Shape, TimeSource};
 use common::{free_port, single_node, temp_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,8 +26,7 @@ struct Customer {
     email_address: String,
     #[serde(rename = "nick")]
     nickname: Option<String>,
-    #[sql(timestamp_ms)]
-    joined_at_ms: u64,
+    joined_at: haplak_db::AgreedTime,
     #[sql(postgres_type = "SMALLINT")]
     stars: u8,
     tags: Vec<String>,
@@ -38,7 +37,8 @@ struct Customer {
     photo: Option<Blob>,
     #[serde(skip)]
     cache: u32,
-    when: std::time::SystemTime,
+    when: Option<haplak_db::ExternalTime>,
+    birthday: haplak_db::Date,
 }
 
 #[haplak_db::model(table_id = 2, version = 1, encoding = "postcard")]
@@ -53,19 +53,20 @@ struct Pair {
 fn the_macro_describes_each_field_by_its_serde_name() {
     let f = Customer::fields();
     let names: Vec<&str> = f.fields.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["customerId", "emailAddress", "nick", "joinedAtMs", "stars", "tags", "scores", "address", "photo", "when"], "skipped fields are left out");
+    assert_eq!(names, ["customerId", "emailAddress", "nick", "joinedAt", "stars", "tags", "scores", "address", "photo", "when", "birthday"], "skipped fields are left out");
     let shape = |n: &str| f.fields.iter().find(|d| d.name == n).unwrap().clone();
     assert!(shape("customerId").primary);
     assert_eq!(shape("customerId").shape, Shape::U64);
     assert_eq!(shape("emailAddress").index.as_deref(), Some("email_address"), "an index keeps its Rust name");
     assert_eq!(shape("nick").shape, Shape::Option(Box::new(Shape::String)));
-    assert_eq!(shape("joinedAtMs").shape, Shape::Time(TimeRepr::EpochMs));
+    assert_eq!(shape("joinedAt").shape, Shape::Time(TimeSource::Agreed));
     assert_eq!(shape("stars").postgres_type.as_deref(), Some("SMALLINT"));
     assert_eq!(shape("tags").shape, Shape::Seq(Box::new(Shape::String)));
     assert_eq!(shape("scores").shape, Shape::Map(Box::new(Shape::String), Box::new(Shape::F64)));
     assert_eq!(shape("address").shape, Shape::Json, "an undescribed type is JSON");
     assert_eq!(shape("photo").shape, Shape::Option(Box::new(Shape::Blob)));
-    assert_eq!(shape("when").shape, Shape::Time(TimeRepr::SystemTime));
+    assert_eq!(shape("when").shape, Shape::Option(Box::new(Shape::Time(TimeSource::External))));
+    assert_eq!(shape("birthday").shape, Shape::Date);
     assert_eq!(Pair::fields().fields[0].shape, Shape::Tuple(vec![Shape::String, Shape::U32]));
 }
 
@@ -87,14 +88,15 @@ fn descriptions_match_what_serde_writes() {
         customer_id: 7,
         email_address: "ann@example.org".into(),
         nickname: None,
-        joined_at_ms: 1_700_000_000_000,
+        joined_at: haplak_db::AgreedTime::on_commit(),
         stars: 4,
         tags: vec!["a".into()],
         scores: BTreeMap::from([("x".into(), 1.5)]),
         address: Address { street: "1 High St".into(), town: "Bath".into() },
         photo: None,
         cache: 99,
-        when: std::time::UNIX_EPOCH,
+        when: None,
+        birthday: haplak_db::Date::new(1990, 2, 28).unwrap(),
     };
     keys_match(&Customer::fields(), &serde_json::to_value(&c).unwrap());
 }

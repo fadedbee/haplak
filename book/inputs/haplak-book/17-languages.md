@@ -122,7 +122,7 @@ later pages' first render; a time in a message or a template is then shown in th
 customer in Paris sees their order placed at 15:04; the same order on an admin's screen in
 London says 14:04. Nothing in the shop's code mentions zones.
 
-The daily report (Chapter 10) runs at seven, UTC: background work has no viewer, so it uses the
+The daily report (Chapter 10) is sent at seven, UTC: background work has no viewer, so it uses the
 default locale and UTC. A shop whose staff are elsewhere would keep their zone in a setting.
 
 ## Emails in the Reader's Language

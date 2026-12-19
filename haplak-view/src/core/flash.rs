@@ -32,6 +32,11 @@ impl Flash {
         self.get(ERROR)
     }
 
+    /// Those of other kinds, each with its kind.
+    pub fn others(&self) -> impl DoubleEndedIterator<Item = (&str, &Message)> {
+        self.0.iter().filter(|(kind, _)| *kind != INFO && *kind != ERROR).map(|(kind, m)| (kind.as_str(), m))
+    }
+
     pub fn clear(&mut self, kind: &str) {
         self.0.remove(kind);
     }

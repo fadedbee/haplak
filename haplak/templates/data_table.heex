@@ -1,0 +1,56 @@
+<h1>{@model}</h1>
+<p>
+  <.navigate to={PATH}>{t("haplak-data-all-tables")}</.navigate>
+  <.patch :if={@one} to={&@back}>{t("haplak-data-back", model = @model)}</.patch>
+  <span :if={!@one} class="muted">{t("haplak-data-count", count = @count)}</span>
+</p>
+<p :if={@problem.is_some()} class="error" role="alert">{t("haplak-data-problem", error = @problem.unwrap_or(""))}</p>
+<p :if={@missing.is_some()} class="error" role="alert">{t("haplak-data-no-row", key = @missing.unwrap_or(""))}</p>
+<table :if={!@fields.is_empty()} class="data">
+  <tbody>
+    <tr :for={f <- &@fields} :key={f.name.clone()}>
+      <th scope="row">{&f.name}</th>
+      <td class={if f.cell.withheld { "muted" } else { "" }}>
+        <.navigate :if={f.cell.to.is_some()} to={f.cell.to.as_deref().unwrap_or("")}>{&f.cell.text}</.navigate>
+        <span :if={f.cell.to.is_none()}>{&f.cell.text}</span>
+      </td>
+    </tr>
+  </tbody>
+</table>
+<section :if={!@referring.is_empty() && !@fields.is_empty()}>
+  <h2>{t("haplak-data-referring")}</h2>
+  <ul>
+    <li :for={l <- &@referring}><.navigate to={&l.to}>{&l.text}</.navigate></li>
+  </ul>
+</section>
+<form :if={!@one} method="get" action={&@back} class="find">
+  <label for="by">{t("haplak-data-by")}</label>
+  <select id="by" name="by">
+    <option value="" selected={@by.is_empty()}>{t("haplak-data-key")}</option>
+    <option :for={i <- @indexes} value={i} selected={i == @by}>{i}</option>
+  </select>
+  <label for="range">{t("haplak-data-range")}</label>
+  <input id="range" name="range" value={@range} autocomplete="off">
+  <label for="from">{t("haplak-data-from")}</label>
+  <select id="from" name="from">
+    <option value="last" selected={!@first}>{t("haplak-data-last")}</option>
+    <option value="first" selected={@first}>{t("haplak-data-first")}</option>
+  </select>
+  <button>{t("haplak-data-find")}</button>
+  <p class="muted">{t("haplak-data-range-help")}</p>
+</form>
+<p :if={!@one && @problem.is_none() && @rows.is_empty()}>{t("haplak-data-none")}</p>
+<table :if={!@rows.is_empty()} class="data">
+  <thead>
+    <tr><th :for={h <- &@heads}>{h}</th></tr>
+  </thead>
+  <tbody>
+    <tr :for={r <- &@rows}>
+      <td :for={c <- r} class={if c.withheld { "muted" } else { "" }}>
+        <.navigate :if={c.to.is_some()} to={c.to.as_deref().unwrap_or("")}>{&c.text}</.navigate>
+        <span :if={c.to.is_none()}>{&c.text}</span>
+      </td>
+    </tr>
+  </tbody>
+</table>
+<p :if={@more.is_some()}><.patch to={@more.as_deref().unwrap_or("")}>{t("haplak-data-more")}</.patch></p>

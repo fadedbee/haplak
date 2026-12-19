@@ -6,10 +6,10 @@ haplak::routes! {
     home = "/",
     about = "/about",
     products = "/products",
-    product = "/products/{code}",
+    product = "/products/{id}",
     basket = "/basket",
     search = "/search",
-    picture = "/pictures/{code}/{version}",
+    picture = "/pictures/{id}/{version}",
     // ANCHOR: orders
     checkout = "/checkout",
     orders = "/orders",
@@ -20,9 +20,9 @@ haplak::routes! {
     // ANCHOR_END: basket
     // ANCHOR: admin
     stock = "/admin/stock",
-    edit_picture = "/admin/products/{code}/picture",
+    edit_picture = "/admin/products/{id}/picture",
     new_product = "/admin/products/new",
-    edit_product = "/admin/products/{code}/edit",
+    edit_product = "/admin/products/{id}/edit",
     // ANCHOR_END: admin
 }
 // ANCHOR_END: routes

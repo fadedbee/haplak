@@ -56,6 +56,17 @@ pub fn node_name(template: &str, id: u16, zone: &str) -> String {
     format!("{}.{}", template.replace("{id}", &id.to_string()), normalise(zone)).to_ascii_lowercase()
 }
 
+/// The config's names, then the app's, without repeats.
+pub fn with_extra(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = base.to_vec();
+    for n in extra.iter().map(|n| normalise(n)) {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 /// Whether two sets of names are the same, ignoring case and order.
 pub fn same_names(a: &[String], b: &[String]) -> bool {
     let set = |v: &[String]| v.iter().map(|n| normalise(n)).collect::<std::collections::BTreeSet<_>>();

@@ -39,6 +39,7 @@ impl LiveView<Demo> for Counter {
             ctx.state().counters.lock().unwrap().push(m);
         }
         ctx.set_title("Count 0");
+        ctx.push_event("counted", serde_json::json!({ "count": 0 }));
         Ok(Counter { count: 0 })
     }
 
@@ -53,6 +54,8 @@ impl LiveView<Demo> for Counter {
                 ctx.push_navigate("/form");
             }
             "boom" => panic!("the counter blew up at {}", self.count),
+            // From a hook, which hears back without the page changing.
+            "edited" => ctx.push_event("saved", serde_json::json!({ "length": params.value("html").len() })),
             _ => {}
         }
     }
@@ -109,6 +112,9 @@ impl LiveView<Demo> for FormView {
             let name = self.form.trimmed("name").to_string();
             self.form.reset();
             ctx.push_patch(format!("/form?saved={name}"));
+        }
+        if event == "draft" {
+            ctx.replace_patch(format!("/form?saved={}", params.value("name")));
         }
     }
 
@@ -264,6 +270,17 @@ async fn events_change_the_page_and_only_the_change_is_sent() {
 }
 
 #[tokio::test]
+async fn hooks_send_events_and_hear_them_pushed_back() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert_eq!(c.take_events(), [("counted".to_string(), serde_json::json!({ "count": 0 }))], "pushed while mounting, in the join's reply");
+    assert_eq!(c.hook("edited", serde_json::json!({ "html": "<b>Hi</b>" })).await.unwrap(), Outcome::Stayed);
+    assert_eq!(c.take_events(), [("saved".to_string(), serde_json::json!({ "length": 9 }))]);
+    assert!(c.html().contains("Count: <b>0</b>"), "{}", c.html());
+    assert!(c.take_events().is_empty());
+}
+
+#[tokio::test]
 async fn the_server_pushes_changes_from_elsewhere() {
     let (addr, state) = serve().await;
     let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
@@ -294,6 +311,13 @@ async fn navigation_carries_flash_and_forms_validate_as_you_type() {
     assert!(c.html().contains("Saved Bob") && !c.html().contains("class=\"error\""), "{}", c.html());
     assert_eq!(c.patch("/form?saved=Cy").await.unwrap(), Outcome::Patched("/form?saved=Cy".into()));
     assert!(c.html().contains("Saved Cy"));
+
+    // A URL that follows what is typed isn't visited again by "back".
+    for name in ["D", "Di"] {
+        assert_eq!(c.click("draft", &[("name", name)]).await.unwrap(), Outcome::Patched(format!("/form?saved={name}")));
+    }
+    assert!(c.html().contains("Saved Di") && c.url() == "/form?saved=Di", "{}", c.html());
+    assert_eq!(c.history().collect::<Vec<_>>(), ["/form?saved=Bob", "/form", "/counter"]);
 }
 
 #[tokio::test]

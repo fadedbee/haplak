@@ -7,7 +7,6 @@ pub mod card;
 pub mod catalogue;
 pub mod checkout;
 pub mod daily;
-pub mod idle;
 pub mod pages;
 pub mod paths;
 pub mod picture;

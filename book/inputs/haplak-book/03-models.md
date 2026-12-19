@@ -20,10 +20,13 @@ instance. Make a module for the shop's models, `src/models/`, and put the first 
    may use it. `version` is the shape of its fields; Chapter 14 changes it.
 2. The database stores each row as JSON, for now, through `serde`, so add it to
    `Cargo.toml`: `serde = { version = "1", features = ["derive"] }`.
-3. The *primary key*\index{primary key} identifies a row: no two products have the same
-   code.
-4. An *index*\index{index} on a field: the products can be found and listed by price, as
-   well as by code. (Some databases call it a *secondary key*.)
+3. The *primary key*\index{primary key} identifies a row, for as long as the row exists. This
+   one is a number the database gives each product as it's added (`serial`). "Natural Keys
+   and Surrogate Keys", below, explains why it isn't the code.
+4. A *unique index*\index{unique index}: no two products have the same code, and a product
+   can be found by it.
+5. An ordinary *index*\index{index}: the products can be found and listed by price too, and
+   any number may share one. (Some databases call an index a *secondary key*.)
 
 A model is told to the database when it opens, in the list that `models()` in `lib.rs`
 returns:
@@ -89,36 +92,71 @@ guide's minutes were:
 ```
 
 A product's own page finds its row by the primary key, taken from the page's URL,
-`/products/{code}`:
+`/products/{id}`:
 
 ```{.rust include="ch03/src/pages/product.rs" anchor="product"}
 ```
 
-1. The `{code}` part of the address.
+1. The `{id}` part of the address, as a number. Anything that isn't a number becomes 0, which
+   is no product's id, since they start at 1.
 2. `get` finds the row with that primary key, or `None`.
 3. No such product: the page answers 404, with a message.
 
-A product's code is a *natural* key: the shop already has it, it's unique, and it reads well
-in a URL. Rows with no such key (orders, support tickets) can be numbered by the database
-instead, as `AUTO_INCREMENT` and `SERIAL` columns are:\index{serial key}
+## Natural Keys and Surrogate Keys
 
-```rust
-#[haplak::model(table_id = 7, version = 1)]
-pub struct Ticket {
-    #[primary_key(serial)]
-    pub id: u64,
-    pub subject: String,
-}
+Every product already has a code that no other product shares, printed on its label. So why
+give it an id as well?
 
-let ticket = db.write(|tx| tx.insert_serial(|id| Ticket { id, subject }))?;
-```
+The code is a *natural key*:\index{natural key} it identifies the product, and it means
+something outside the database. The id is a *surrogate key*:\index{surrogate key} a key made
+up only to identify the row, standing in for the natural one (a surrogate is a
+substitute). Product 7 isn't the seventh of anything that matters. Its id means "this row",
+and nothing else, and that's what makes it a good key:
 
-`insert_serial` gives the new row the next number, 1, 2, 3, inside the transaction, so the
-same transaction can use it (Chapter 9 names it in the order's confirmation email). A number
-is never given twice, even after its row is removed. Use a natural key where there is one,
-and a serial key where there isn't; but never where the key must be secret, since the next
-number is easy to guess (a basket's id, which is its owner's cookie, is random, for that
-reason).
+- **It never has to change.** Someone will notice one day that a label should have said
+  `brown-betty-4`, not `brown-bety-4`. Correcting a product's code is an ordinary change to
+  one field. But a row's primary key can't change, even in a migration (Chapter 14): were the
+  code the key, correcting it would mean a new row, and changing every basket and order that
+  names the old one.
+- **Everything that names the row stays right.** Baskets, orders and the search index will
+  all hold a product's id, and so does its address, so a link someone has shared goes on
+  working after the code is corrected.
+- **It's small and simple.** It's one number, even where the natural key is a long email
+  address, or three fields together, and everything that names the row holds that number.
+
+If you've used Rails, Django or Phoenix, you've used surrogate keys all along: each gives a
+model an `id` column unless you tell it not to. Haplak never adds a field you didn't write,
+so here you declare the `id` yourself.
+
+**The natural key still needs to be unique.** When it was the primary key, that came free.
+Now nothing would stop two products having the same code but the line that says so,
+`#[index(unique)]`. Forgetting it is the classic mistake with surrogate keys, so make it a
+habit: whatever would have been the primary key gets a unique index. The index also finds a
+product by its code, with `tx.get_by(ProductIndex::code, "glass-teapot")`. (A shop that
+wanted the code in its addresses, `/products/glass-teapot`, could use that in `mount`. It
+would be giving up links that outlive a correction.)
+
+`serial`\index{serial key} numbers the rows 1, 2, 3, as MariaDB's `AUTO_INCREMENT` and
+PostgreSQL's `SERIAL` do. `tx.insert_serial` gives a new row the next number inside the
+transaction that inserts it, so the same transaction can use the number (you'll see it below,
+as the catalogue is seeded). A number is never given twice, even after its row is removed.
+It has two costs to know about:
+
+- **The next number is easy to guess,** and the latest says how many there are. That's fine
+  for a catalogue anyone can read. A page that isn't for everyone must check who's asking, as
+  an order's does (Chapter 9). And where knowing the key is what lets you in, a number won't
+  do: a basket's id, which its owner's cookie carries, is 16 random bytes (Chapter 6). That's
+  the other common kind of surrogate key, and UUIDs are its best-known form.
+- **Inserts into one serial table take turns,** since each takes the next number (Chapter 9).
+  No shop adds products fast enough to notice.
+
+::: tip
+**A natural key is sometimes still better.** Chapter 10 keeps a row for each scheduled task,
+whose key is the name the shop's own code calls it by, `low-stock-report`. Nobody will
+correct it and no other row names it, so an id would only be a second name for the same row.
+:::
+
+## The Pages' Routes
 
 Add both pages to the routes, and their URLs to `paths.rs`:
 
@@ -143,8 +181,10 @@ versions, for pages):
     transaction has been applied on this node, so a read here afterwards sees it.
 
 Inside both, `tx` offers the same reads: `get`, `get_by` (by a unique index),
-`range`, `range_by`, `all`, `count` and `is_empty`. Writes are `insert` (which fails if the key
-is taken), `update` (which fails if it isn't), `put` (either) and `delete`.
+`range`, `range_by`, `all`, `count`, `is_empty`, and `first` and `last` (the rows with the
+smallest and the largest key). Writes are `insert` (which fails if the key
+is taken), `insert_serial` (an insert that gives the row its number), `update` (which fails
+if the key isn't there), `put` (either) and `delete`.
 
 A read asks for a *freshness*:\index{freshness}
 
@@ -177,7 +217,8 @@ Writing them is the shop's first transaction:
 
 1. Is the products table empty? This is a read, and the transaction remembers it.
 2. Only if it is, the first products...
-3. ...are inserted, each in this same transaction.
+3. ...are inserted, each in this same transaction. `insert_serial` calls the closure with the
+   row's new id, and `..product` takes every other field from the product.
 4. `write` returns once the transaction has been decided and applied. Its `value` is what
    the closure returned.
 
@@ -203,6 +244,47 @@ closure returns 0 without writing.
 `router` is not the natural home for start-up work: `haplak::App` should offer a hook that
 runs once the database is open (an `on_start`, say). Until it does, seeding happens here.
 :::
+
+## Looking at the Data
+
+The products are on the page, but what's in the database? With another framework you'd open
+the database server's prompt and type some SQL. There's no server here, so the shop's own
+binary has a prompt instead, the *console*.\index{console} It reads a stopped node's
+database, so stop the shop with Ctrl-C, and ask it something:
+
+```console
+$ cargo run -q -- console --config .haplak/dev/n0.json
+Reading only. Type help for the commands.
+shop> tables
+table     version  rows
+--------  -------  ----
+NodeCode  1        1
+Product   1        8
+Sequence  1        1
+shop> last 2 Product
+id  code             name             price_pence  stock  description
+--  ---------------  ---------------  -----------  -----  ------------...
+8   linen-tea-towel  Linen tea towel  900          20     Dries a teap...
+7   the-bread-book   The Bread Book   2200         3      Sourdough fr...
+
+2 rows, and more
+shop> first 1 Product price_pence 1000..
+id  code            name            price_pence  stock  description
+--  --------------  --------------  -----------  -----  --------------...
+6   baking-at-home  Baking at Home  1800         1      Breads, cakes ...
+
+1 row, and more
+```
+
+(The descriptions are cut shorter here, to fit the page.) `Product` is yours, and the other two are Haplak's own (`Sequence` holds the counters that
+serial keys come from). The commands ask what your code can: `get Product 1` finds a row by its
+key, `first` and `last` read from either end of the table, or of an index if you name one,
+`count` counts, and `describe Product` lists a model's fields and indexes. A range is written
+as in Rust, so `1000..` is every price from £10 up.
+
+It only reads, so you can't break anything with it. To ask one thing, put it after
+`console`, as in `console --config .haplak/dev/n0.json count Product`. Chapter 22 adds the same
+to the shop's own pages, for a node that's running.
 
 ## Optimistic Transactions: What the Log Carries
 
@@ -233,36 +315,43 @@ $ jq '.cmds[].text |= fromjson' .haplak/dev/n0/log/0.jsonl
 ```
 
 The first entry (slot 0) records the definition of `Product`, which the database adds to
-the log before the model is first used. The second is the seeding transaction, shortened
-here to its first read, its first get and its first write (the real entry has all eight):
+the log before the model is first used, and the second records which models this node's code
+knows (Chapter 14 uses it). The third is the seeding transaction, shortened here to three of
+its reads and two of its writes (the real entry has all eight products):
 
 ```json
 {
-  "slot": 1,
+  "slot": 2,
   "by": 0,
-  "at": 1796575436181,
+  "at": 1797492144954,
   "cmds": [
     {
       "id": {
         "node": 0,
         "inc": 1,
-        "seq": 1
+        "seq": 2
       },
-      "key": "0-6b27db769e028d980bc5dfb9.1",
+      "key": "0-c585ab44cf7ebb2cdea13e02.1",
       "text": {
-        "format": 2,
+        "format": 5,
         "reads": [
           {
-            "scan": {
+            "count": {
               "model": 1,
-              "range": {},
-              "since": 1
+              "seen": 0
+            }
+          },
+          {
+            "get": {
+              "model": 65500,
+              "key": "00000001",
+              "version": null
             }
           },
           {
             "get": {
               "model": 1,
-              "key": "62726f776e2d62657474792d340000",
+              "key": "0000000000000001",
               "version": null
             }
           }
@@ -271,16 +360,30 @@ here to its first read, its first get and its first write (the real entry has al
           {
             "put": {
               "model": 1,
-              "key": "62616b696e672d61742d686f6d650000",
+              "key": "0000000000000001",
               "value": {
-                "json": "{\"code\":\"baking-at-home\",\"name\":\"Baking at Home\",\"price_pence\":1800,\"stock\":1,\"description\":\"Breads, cakes and biscuits for every week of the year.\"}"
+                "json": "{\"id\":1,\"code\":\"brown-betty-4\",\"name\":\"Brown Betty teapot, four cups\",\"price_pence\":2400,\"stock\":6,\"description\":\"The classic round teapot, in red clay with a brown glaze.\"}"
               },
               "indexes": [
                 {
+                  "index": "code",
+                  "key": "62726f776e2d62657474792d340000"
+                },
+                {
                   "index": "price_pence",
-                  "key": "0000000000000708"
+                  "key": "0000000000000960"
                 }
               ],
+              "model_version": 1
+            }
+          },
+          {
+            "put": {
+              "model": 65500,
+              "key": "00000001",
+              "value": {
+                "json": "{\"model\":1,\"next\":9}"
+              },
               "model_version": 1
             }
           }
@@ -292,14 +395,18 @@ here to its first read, its first get and its first write (the real entry has al
 ```
 
 - `by` is the node that proposed the entry, and `at` the time it did, in milliseconds.
-- The first read is the `is_empty` call: a *scan* of model 1, the products, on a snapshot
-  that had applied one entry (`since`). It holds only if nothing has been written to the
-  table since.
-- Each `insert` reads too: a `get` of the new key, with `version` `null`, meaning "there is
-  no such row". An insert of a code that another transaction took first fails here.
-- The write is the row, its key (`baking-at-home`, in the order-keeping encoding, as hex),
-  and its index entries: `0000000000000708` is 1800, the price in pence, as eight bytes,
-  which is how numbers come to sort as numbers.
+- The first read is the `is_empty` call: a *count* of model 1, the products, which saw none.
+  It holds only if there are still none when the entry is checked.
+- Model 65500 is the database's own: the table of counters that serial keys come from. The
+  transaction read the products' counter (`version` `null` means "there is no such row",
+  since no product had been numbered yet), and its last write leaves the counter at 9, the
+  next product's id.
+- Each insert reads too: a `get` of the new key, which must not be there.
+- The other write is a product's row, its key (the id, 1, as eight bytes in hex) and its index
+  entries. `62726f...` is `brown-betty-4`, in the order-keeping encoding, and
+  `0000000000000960` is 2400, the price in pence, which is how numbers come to sort as
+  numbers. As each node applies the entry, it checks that no other row has the same key in a
+  unique index, so a code that another transaction took first is refused here.
 
 ::: {.note title="Draft"}
 The transaction is JSON held in a JSON string, so the row's JSON is escaped twice, and
@@ -365,11 +472,14 @@ The test does the same, and checks that seeding a second time writes nothing:
 
 ## Summary
 
-The shop has a model, `Product`, with a primary key and an index on its price; a
-catalogue page that reads that index in order; a page per product found by its key; and a first
-catalogue seeded in one transaction. A transaction runs on one node's snapshot, and sends
-its reads and writes to every node as one entry in the log, which every node checks in the
-same order. That's why its closure may run more than once, and must have no side effects.
+The shop has a model, `Product`, and a catalogue page that lists the products in the order
+of an index on their price. Each product has a surrogate key, a number that means nothing but
+"this row" and never changes, by which its own page finds it; and its natural key, the code
+on its label, has a unique index. A first catalogue is seeded in one transaction. A
+transaction runs on one node's snapshot, and sends its reads and writes to every node as one
+entry in the log, which every node checks in the same order. That's why its closure may run
+more than once, and must have no side effects. The console shows what's in a stopped node's
+database, without code.
 
 So far the shop runs on one node. In the next chapter, you'll run three, stop them one by
 one, and see stock change on every open page as it changes anywhere.

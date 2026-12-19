@@ -25,10 +25,11 @@ async fn the_stock_page_counts_what_has_been_sold() {
 
     // Ann buys two teapots, in one order.
     let ann = common::customer(&cluster, 0, "ann").await;
-    let code = [("code", "brown-betty-4")];
-    let added = common::post(addr, "/basket/add", Some(&ann), &code).await;
+    let teapot = [("product", "1")];
+    let added =
+        common::post(addr, "/basket/add", Some(&ann), &teapot).await;
     let ann = common::cookie(&added);
-    common::post(addr, "/basket/add", Some(&ann), &code).await;
+    common::post(addr, "/basket/add", Some(&ann), &teapot).await;
     let form = [
         ("email", "ann@example.com"),
         ("card", "4242 4242 4242 4242"),

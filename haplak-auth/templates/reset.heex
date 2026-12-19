@@ -1,6 +1,7 @@
 <h1>{t("auth-title-reset")}</h1>
 <p :if={@link_problem.is_some()} class="error" role="alert">{@link_problem.as_deref().unwrap_or("")}</p>
-<p :if={@link_problem.is_some()}><.navigate to={&paths::forgot()}>{t("auth-forgot-link")}</.navigate></p>
+<p :if={@link_problem.is_some() && @mail}><.navigate to={&paths::forgot()}>{t("auth-forgot-link")}</.navigate></p>
+<p :if={@link_problem.is_none()}>{t("auth-reset-who", who = @who.as_str())}</p>
 <p :if={@link_problem.is_none()} class="muted">{t("auth-reset-help")}</p>
 <form :if={@link_problem.is_none()} method="post" action={paths::reset()} phx-change="validate" phx-submit="reset" phx-trigger-action={@trigger}>
   <input type="hidden" name="_csrf_token" value={&@csrf}>

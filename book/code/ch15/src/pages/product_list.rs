@@ -7,7 +7,7 @@ use crate::admin::is_admin;
 use crate::core::pages::{Cursor, PAGE};
 use crate::core::paths;
 use crate::models::{Product, ProductIndex};
-use haplak::db::{Database, Error, Tx};
+use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;
 use std::sync::Arc;
@@ -56,8 +56,8 @@ impl LiveView<App> for ProductList {
         params: &Params,
     ) {
         let price = params.get("after").and_then(|p| p.parse().ok());
-        let skip = params.value("skip").parse().unwrap_or(0);
-        self.cursor = price.map(|price| Cursor { price, skip });
+        let id = params.value("id").parse().unwrap_or(0);
+        self.cursor = price.map(|price| Cursor { price, id });
         self.reload(&ctx.state().db).await;
     }
     // ANCHOR_END: params
@@ -81,11 +81,10 @@ impl ProductList {
     // ANCHOR: page
     /// Reads this page of products, and whether there's another after it.
     async fn reload(&mut self, db: &Arc<Database>) {
-        let Cursor { price, skip } = self.cursor.unwrap_or_default();
+        let Cursor { price, id } = self.cursor.unwrap_or_default();
         let read = db.read_async(Freshness::Local, move |tx| {
-            let want = skip + PAGE + 1; // <1>
-            let mut rows = still_sold(tx, price.., want)?;
-            Ok(rows.split_off(skip.min(rows.len()))) // <2>
+            let rest = ProductIndex::on_sale.after(&price, &id); // <1>
+            tx.first_n_by(rest, .., PAGE + 1) // <2>
         });
         if let Ok(mut rows) = read.await.map_err(unavailable) {
             self.more = rows.len() > PAGE; // <3>
@@ -97,32 +96,8 @@ impl ProductList {
 
     /// The address of the page after this one.
     fn next_page(&self) -> String {
-        let prices: Vec<u64> =
-            self.products.iter().map(|p| p.price_pence).collect();
-        let next = self.cursor.unwrap_or_default().next(&prices);
-        let (after, skip) = (next.price, next.skip);
-        format!("{}?after={after}&skip={skip}", paths::products())
-    }
-}
-
-/// The first `want` products still sold (or more) whose price is in
-/// `prices`, cheapest first: it reads on past discontinued ones until it
-/// has enough, or there are no more.
-pub(crate) fn still_sold(
-    tx: &mut Tx,
-    prices: impl std::ops::RangeBounds<u64> + Clone,
-    want: usize,
-) -> Result<Vec<Product>, Error> {
-    let mut ask = want;
-    loop {
-        let index = ProductIndex::price_pence;
-        let rows = tx.first_n_by(index, prices.clone(), ask)?;
-        let ended = rows.len() < ask;
-        let sold: Vec<Product> =
-            rows.into_iter().filter(|p| !p.discontinued).collect();
-        if ended || sold.len() >= want {
-            return Ok(sold);
-        }
-        ask = ask.saturating_mul(2);
+        let last = self.products.last();
+        let (after, id) = last.map_or((0, 0), |p| (p.price_pence, p.id));
+        format!("{}?after={after}&id={id}", paths::products())
     }
 }

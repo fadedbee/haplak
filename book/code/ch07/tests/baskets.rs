@@ -12,18 +12,23 @@ fn app() -> haplak::App {
     shop::app().expect("the shop's models")
 }
 
+/// Two products' ids: the first catalogue's first and sixth.
+const TEAPOT: u64 = 1;
+const BOOK: u64 = 6;
+
 /// Posts "put one in the basket" for a product, as its page's form does.
 async fn put_in(
     addr: SocketAddr,
-    code: &str,
+    product: u64,
     cookie: Option<&str>,
 ) -> haplak::testing::HttpReply {
-    let page = format!("/products/{code}");
+    let page = format!("/products/{product}");
     let html = http(addr, "GET", &page, cookie, &[]).await.unwrap().body;
     let token =
         html.split("name=\"csrf-token\" content=\"").nth(1).unwrap();
     let token = token.split('"').next().unwrap();
-    let form = [("_csrf_token", token), ("code", code)];
+    let product = product.to_string();
+    let form = [("_csrf_token", token), ("product", &product)];
     http(addr, "POST", "/basket/add", cookie, &form)
         .await
         .unwrap()
@@ -31,9 +36,9 @@ async fn put_in(
 
 /// How many of a product the shop has on its shelves, as node `db` reads
 /// it, up to date.
-fn stock(db: &haplak::db::Database, code: &str) -> u32 {
+fn stock(db: &haplak::db::Database, product: u64) -> u32 {
     db.read(Freshness::Latest, |tx| {
-        Ok(tx.get::<Product, _>(code)?.unwrap().stock)
+        Ok(tx.get::<Product, _>(&product)?.unwrap().stock)
     })
     .unwrap()
 }
@@ -44,10 +49,10 @@ async fn a_basket_holds_its_products_until_they_are_put_back() {
         haplak::testing::cluster("ch06-basket", 1, app, shop::router).await;
     let (addr, db) = (cluster.addr(0), &cluster.nodes[0].context.db);
 
-    let added = put_in(addr, "brown-betty-4", None).await;
+    let added = put_in(addr, TEAPOT, None).await;
     assert_eq!(added.location(), Some("/basket"));
     let cookie = format!("session={}", added.cookie("session").unwrap());
-    assert_eq!(stock(db, "brown-betty-4"), 5);
+    assert_eq!(stock(db, TEAPOT), 5);
 
     let mut basket = LiveClient::connect(addr, "/basket", Some(&cookie))
         .await
@@ -56,17 +61,14 @@ async fn a_basket_holds_its_products_until_they_are_put_back() {
     assert!(html.contains("1 × Brown Betty teapot, four cups"), "{html}");
     assert!(html.contains("Total: £24.00"), "{html}");
 
-    basket
-        .click("remove", &[("code", "brown-betty-4")])
-        .await
-        .unwrap();
+    basket.click("remove", &[("product", "1")]).await.unwrap();
     basket
         .wait_until(std::time::Duration::from_secs(5), |html| {
             html.contains("Your basket is empty.")
         })
         .await
         .unwrap();
-    assert_eq!(stock(db, "brown-betty-4"), 6);
+    assert_eq!(stock(db, TEAPOT), 6);
     cluster.stop().await;
 }
 
@@ -76,13 +78,10 @@ async fn a_sold_out_product_is_refused() {
         haplak::testing::cluster("ch06-sold-out", 1, app, shop::router)
             .await;
     let addr = cluster.addr(0);
-    assert_eq!(
-        put_in(addr, "baking-at-home", None).await.location(),
-        Some("/basket")
-    );
+    assert_eq!(put_in(addr, BOOK, None).await.location(), Some("/basket"));
 
-    let late = put_in(addr, "baking-at-home", None).await;
-    let back = "/products/baking-at-home?problem=sold-out";
+    let late = put_in(addr, BOOK, None).await;
+    let back = "/products/6?problem=sold-out";
     assert_eq!(late.location(), Some(back));
     let page = http(addr, "GET", back, None, &[]).await.unwrap().body;
     assert!(
@@ -100,12 +99,11 @@ async fn two_baskets_race_for_the_last_book_and_one_wins() {
         haplak::testing::cluster("ch06-race", 3, app, shop::router).await;
     let (n0, n1) =
         (&cluster.nodes[0].context.db, &cluster.nodes[1].context.db);
-    let book = "baking-at-home"; // one in stock
-
+    // The shop has one copy.
     let (ann, bob) = tokio::join!(
         // <1>
-        shop::baskets::add(n0, "ann".into(), book.into()),
-        shop::baskets::add(n1, "bob".into(), book.into()),
+        shop::baskets::add(n0, "ann".into(), BOOK),
+        shop::baskets::add(n1, "bob".into(), BOOK),
     );
 
     let refused =
@@ -114,7 +112,7 @@ async fn two_baskets_race_for_the_last_book_and_one_wins() {
     let other_refused = refused(&ann) || refused(&bob);
     assert!(one_won && other_refused, "{ann:?} {bob:?}");
     let n2 = &cluster.nodes[2].context.db;
-    assert_eq!(stock(n2, book), 0); // <3>
+    assert_eq!(stock(n2, BOOK), 0); // <3>
     let baskets = n2
         .read(Freshness::Latest, |tx| tx.all::<Basket>())
         .unwrap();
@@ -129,13 +127,10 @@ async fn every_node_checks_a_baskets_references() {
     let cluster =
         haplak::testing::cluster("ch06-refs", 1, app, shop::router).await;
     let db = &cluster.nodes[0].context.db;
-    let teapot = "brown-betty-4";
-    shop::baskets::add(db, "ann".into(), teapot.into())
-        .await
-        .unwrap();
+    shop::baskets::add(db, "ann".into(), TEAPOT).await.unwrap();
 
     // A product in a basket can't be deleted.
-    let removed = db.write(|tx| tx.delete::<Product, _>(teapot));
+    let removed = db.write(|tx| tx.delete::<Product, _>(&TEAPOT));
     let refused = Error::Referenced {
         model: "Product".into(),
         by: "Basket".into(),
@@ -145,7 +140,7 @@ async fn every_node_checks_a_baskets_references() {
 
     // A line naming a product that was never written: a bug, refused.
     let mut ghost = shop::core::catalogue::first_products().remove(0);
-    ghost.code = "no-such-teapot".into(); // <2>
+    ghost.id = 99; // <2>
     let written = db.write(|tx| {
         let mut basket = tx.get::<Basket, _>("ann")?.unwrap();
         let line = Line {

@@ -1,6 +1,6 @@
 <h1>{t("app-products-heading")}</h1>
 <ul class="products">
-  <li :for={p <- &@products} :key={p.code.clone()}>
+  <li :for={p <- &@products} :key={p.id}>
     <.product_card product={p}/>
   </li>
 </ul>

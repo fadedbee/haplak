@@ -83,8 +83,9 @@ Every event goes to `handle_event`:
 1. The form takes the event's values, and marks the changed field as touched (or every
    field, when the admin saves).
 2. Every rule runs, and each failing field gets its message.
-3. Some rules need the database: a new product's code mustn't belong to another. That's a
-   read, as the admin types:
+3. Some rules need the database: a product's code mustn't belong to another product. That's
+   a read of the code's unique index, as the admin types. A product being changed may keep
+   the code it has, so finding the product itself doesn't count:
 
    ```{.rust include="ch05/src/pages/product_form.rs" anchor="taken"}
    ```
@@ -93,11 +94,10 @@ Every event goes to `handle_event`:
 
 A code that's free as the admin types might not be free a moment later: another admin, on
 another node, might take it first. So checking as you type is a courtesy, not a guarantee.
-The guarantee comes from the transaction that saves the product, which uses `insert` (you'll
-see it in the next section). An insert reads its key as it writes it (Chapter 3 showed the
-`get` it records, with `version: null`). If another transaction took the code first, every node rejects this one,
-and `insert` reports `Error::AlreadyExists` when it runs again. The rule is checked against the
-log's order, where there are no races.
+The guarantee is the unique index itself. As each node applies a transaction, it checks that
+no other row has the same code (Chapter 3). If another transaction took the code first,
+every node rejects this one, and `write` fails with `Error::UniqueViolation`, which the next
+section handles. The rule is checked in the log's order, where there are no races.
 
 ## Saving, in the Live Page
 
@@ -107,17 +107,17 @@ live page:
 ```{.rust include="ch05/src/pages/product_form.rs" anchor="save"}
 ```
 
-1. A product's code is its primary key, so it can't change. The form shows it `readonly`,
-   but anything can arrive in an event, so a changed product keeps the code it was opened
-   with.
-2. The transaction: insert a new product, or update a changed one. It's `FnMut`, so it
-   clones the product for each time it runs. `update` fails if the product has gone
-   meanwhile.
-3. Saved: the page moves to the product's page, over the WebSocket that's already open,
-   without loading a new HTML page. It's Chapter 2's live navigation, started by the
-   server.
+1. A changed product: the id of the one the form was opened with, and every other field from
+   the form. Its code may be one of the changes, since the id is what identifies it
+   (Chapter 3). `update` fails if the product has gone meanwhile.
+2. A new product gets the next id as it's inserted. Either way, the closure returns the id.
+   It's `FnMut`, so it clones the product for each time it runs.
+3. Saved: the page moves to the product's page, whose address has the id the transaction
+   returned. It moves over the WebSocket that's already open, without loading a new HTML
+   page. It's Chapter 2's live navigation, started by the server.
 4. Another product took the code first, on another node, between the check as the admin
-   typed and the transaction. The form shows the same message as before, beside the code.
+   typed and the transaction, so the unique index refused this one. The form shows the same
+   message as before, beside the code.
 
 Any other failure (no majority, as in Chapter 4) leaves the form as it was, with a problem
 saying that nothing changed, so the admin can send it again.
@@ -156,7 +156,7 @@ was made.
 
 ## Testing the Form
 
-Two tests cover the form. The first types into the live form, through the test client, and
+Three tests cover the form. The first types into the live form, through the test client, and
 saves it:
 
 ```{.rust include="ch05/tests/forms.rs" anchor="live"}
@@ -171,15 +171,21 @@ The second sends forms with problems, and checks that nothing was saved:
 ```
 
 1. `Stayed`: the page didn't move, and shows the problem.
-2. And no product was made.
+2. And no product was made: the next one would have been number 9.
+
+The third corrects a product's code. A code another product has is refused, and after the
+correction the product is where it always was, at `/products/8`:
+
+```{.rust include="ch05/tests/forms.rs" anchor="corrected"}
+```
 
 ## Summary
 
 The product form reads its fields into a struct with `#[derive(FormData)]`, whose rules
 are pure functions in `core`. The live page runs them as the admin types and shows each
 problem beside its field. A form with no problems is saved by the page itself, in
-`handle_event`, after the same rules have checked every field again, and a transaction's
-`insert` makes the one rule that needs the whole cluster, a free code, hold even when two
+`handle_event`, after the same rules have checked every field again, and the code's
+unique index makes the one rule that needs the whole cluster, a free code, hold even when two
 admins race for it.
 
 In the next chapter, customers start buying: baskets, stock held for them, and two

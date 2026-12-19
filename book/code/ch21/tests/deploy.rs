@@ -59,7 +59,7 @@ fn staging_is_a_cluster_of_its_own() {
 // ANCHOR_END: staging
 
 // ANCHOR: firewall
-/// `firewall.nft`: the firewall haplak-mux makes (`haplak-mux firewall`) for a host
+/// `firewall.ufw`: the firewall rules haplak-mux makes (`haplak-mux firewall`) for a host
 /// running both the shop and its staging cluster, from their routes.
 #[test]
 fn the_hosts_firewall_is_made_from_the_routes() {
@@ -69,7 +69,7 @@ fn the_hosts_firewall_is_made_from_the_routes() {
     };
     let routes = [route("production"), route("staging")];
     let made = haplak::cluster_config::core::firewall::ruleset(&routes, 22);
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/firewall.nft");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/firewall.ufw");
     if std::env::var_os("BLESS").is_some() {
         std::fs::write(path, &made).unwrap();
     }

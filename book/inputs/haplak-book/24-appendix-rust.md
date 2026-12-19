@@ -95,7 +95,7 @@ meanwhile. *Tokio*, the runtime haplak uses, runs the futures on a few threads.
 
 The rule that matters: never block inside `async` code. Haplak's database calls come in two
 kinds for that reason. `db.read` and `db.write` block their thread until the cluster answers,
-which is right in a test or a background thread (Chapter 10). In a page or a handler, use
+which is right in a test, or as the router fills the catalogue (Chapter 3). In a page or a handler, use
 `db.read_async` and `db.write_async`, which run the blocking work elsewhere and give back a
 future. A live view's callbacks are `async fn`s, behind the `#[haplak::async_trait]` macro,
 because Rust's traits couldn't always have async methods.
@@ -141,7 +141,7 @@ makes a transaction safe to run twice and a rule cheap to test.
 | `Option`, `Result`, `?` | Chapter 3 (reading and writing) |
 | Closures, `FnOnce` and `FnMut` | Chapter 3 (transactions), Chapter 6 (retries) |
 | `Arc`, shared state | Chapter 3 (the shop's state) |
-| `async`, `.await`, blocking | Chapter 2 (a live view's callbacks), Chapter 10 (a background thread) |
+| `async`, `.await`, blocking | Chapter 2 (a live view's callbacks), Chapter 3 (filling the catalogue) |
 | Traits and generics | Chapter 7 (`HasAuth`) |
 | Modules, `pub`, features | Chapter 2, Chapter 15 |
 | Enums | Chapter 3 (`Freshness`), Chapter 6 (a page's `Refusal`) |

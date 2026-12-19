@@ -7,6 +7,7 @@
 //! | `privkey.pem` | the certificate's key (PKCS#8, mode 0600) |
 //! | `fullchain.pem` | the certificate, then its issuers |
 //! | `directory` | the ACME directory URL the certificate came from |
+//! | `extra-names.json` | the names the app added at run time, if any |
 //!
 //! Each file is replaced atomically (written aside, synced, renamed).  The
 //! key is written before the chain, so a crash between the two leaves a
@@ -28,6 +29,7 @@ pub const ACCOUNT_KEY: &str = "account.pem";
 pub const PRIVKEY: &str = "privkey.pem";
 pub const FULLCHAIN: &str = "fullchain.pem";
 pub const DIRECTORY: &str = "directory";
+pub const EXTRA_NAMES: &str = "extra-names.json";
 
 /// A key and certificate chain that belong together.
 #[derive(Debug)]
@@ -103,6 +105,16 @@ impl Store {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The names the app added at run time, as last taken up. Kept so that a restarted node
+    /// doesn't order a certificate without them before the app has named them again.
+    pub fn extra_names(&self) -> Vec<String> {
+        fs::read(self.dir.join(EXTRA_NAMES)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save_extra_names(&self, names: &[String]) -> io::Result<()> {
+        write_atomic(&self.dir.join(EXTRA_NAMES), &serde_json::to_vec(names).map_err(io::Error::other)?, 0o644)
     }
 
     /// Replaces the key and chain, from the ACME server at `directory`.

@@ -14,8 +14,8 @@ An order records what the customer bought, at the prices they paid:
 ```{.rust include="ch09/src/models/order.rs" anchor="order"}
 ```
 
-Its key is a number the database gives it as it's placed, 1, 2, 3 (a serial key, Chapter
-3), which the customer sees as `#1042`.
+Its key is a number the database gives it as it's placed, 1, 2, 3 (a serial key, like a
+product's id in Chapter 3), which the customer sees as `#1042`.
 
 Its lines copy each product's name and price, rather than only pointing at the products,
 since a product's price may change tomorrow and the order must still say what was paid. A
@@ -25,6 +25,9 @@ its product, as a `Ref<Product>` in a `#[haplak::embedded]` struct, like a baske
 `User` is a model like the shop's own, so the compiler knows which table each one refers
 to, and every node checks both. So a product someone has bought can't be deleted (the shop
 never deletes one anyway), and an order's page can always reach its products.
+
+`placed_at` is an `AgreedTime`, which no code of the shop's fills in. The database does, with
+the time the cluster agreed to the order, as it's placed. Chapter 10 has more to say on times.
 
 `payment` is a key too: the card processor's reference for the payment. But it names
 something in the processor's system, which no node can see, let alone check, so it's a
@@ -36,11 +39,14 @@ Every top-level reference is indexed, so `customer` finds a customer's orders, f
 ```{.rust include="ch09/src/pages/order.rs" anchor="orders"}
 ```
 
-1. Every order whose `customer` is this user: `all_by` reads an index that isn't
-   unique, and returns all its rows. `OrderIndex::customer` is made for the reference with no
-   attribute. It's searched with an `Id<User>`, which `signed_in` gives: the session's
-   user's id (a number the database gave them as they registered). A bare number, or a
-   reference to another table, wouldn't compile.
+1. The orders whose `customer` is this user. `OrderIndex::customer` is made for the reference
+   with no attribute, and `only` narrows it to one key. The key is an `Id<User>`, which
+   `signed_in` gives: the session's user's id (a number the database gave them as they
+   registered). A bare number, or a reference to another table, wouldn't compile.
+2. The last hundred of them, the last first. Rows with the same key in an index are in order of
+   their primary key, and an order's is a serial number, so the last are the newest. Only
+   those rows are read, so the page costs the same for a customer with a thousand orders.
+   (`tx.all_by(OrderIndex::customer, &me)` would return every one, oldest first.)
 
 Placing an order is one transaction, which reads the basket, writes the order, removes the
 basket, and queues the confirmation:
@@ -51,11 +57,12 @@ basket, and queues the confirmation:
 1. The basket's lines, at the products' prices now.
 2. Not what the customer agreed to: refused (next section).
 3. The order's number, the next one, given by `insert_serial` as the row is inserted.
-4. The basket goes, but its products don't go back on the shelf: they were taken off it when
+4. When it was placed: filled in as the transaction commits, the same on every node.
+5. The basket goes, but its products don't go back on the shelf: they were taken off it when
    they went in the basket (Chapter 6), and now they're sold.
-5. The confirmation's text, which names the order's number, so it's made here (the last
+6. The confirmation's text, which names the order's number, so it's made here (the last
    section).
-6. The confirmation email, queued in the same transaction.
+7. The confirmation email, queued in the same transaction.
 
 Either all of it happens, on every node, or none of it does. There's no moment at which the
 order exists and the basket does too, or the email is queued for an order that didn't
@@ -83,7 +90,8 @@ So the checkout page keeps the total it showed in its own state, and when the fo
 
 1. The basket's total isn't the total the page showed. The page takes the basket as it is
    now, shows it, and says why it didn't place the order.
-2. The time, read here, outside the transaction (Chapter 10 has more to say on clocks).
+2. Today's date, for the card's expiry: `db.now()` is the time by the cluster's clocks, and
+   it's read here, outside the transaction (Chapter 10 says why, for both).
 3. Placed: on to the order's page.
 
 The page's check happens on this node's snapshot, a moment before the transaction. The
@@ -122,10 +130,7 @@ always declines:
 ```
 
 Its "today" is an argument, not a call to the clock, so it's pure, and tested without
-waiting for a card to expire. The month and year come from the moment `place` read:
-
-```{.rust include="ch09/src/core/checkout.rs" anchor="today"}
-```
+waiting for a card to expire.
 
 ::: warning
 **Don't keep card numbers.** The order keeps only the payment's reference. A card number in
@@ -159,7 +164,7 @@ decided before the transaction, and the number:
 ```
 
 That's still pure (the same number always makes the same text), and `Mail::text` gives the
-same email, with its id and time, that text, so a retry queues it once.
+same email, with its id, that text, so a retry queues it once.
 
 With no mail server configured, each node writes what it sends to its log, which is where
 `run.sh` shows it. Here, the order was placed on node 0, and node 2 sent the confirmation:

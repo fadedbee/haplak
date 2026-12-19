@@ -5,7 +5,7 @@ use super::unavailable;
 use crate::App;
 use crate::core::basket::SESSION_KEY;
 use crate::core::card;
-use crate::core::checkout::{CheckoutFields, month_and_year, total};
+use crate::core::checkout::{CheckoutFields, total};
 use crate::core::paths;
 use crate::models::OrderLine;
 use crate::orders::{self, OrderMail, Placing};
@@ -107,8 +107,7 @@ impl Checkout {
 
         // The card, before the transaction: it's a call to the outside
         // world.
-        let now_ms = crate::clock::now_ms(); // <2>
-        let today = month_and_year(now_ms);
+        let today = app.db.now().date(); // <2>
         let shown = self.total_pence;
         let paid =
             card::authorise(&fields.card, fields.expiry, today, shown);
@@ -148,7 +147,6 @@ impl Checkout {
             lines,
             total_pence: shown,
             payment: approved.reference,
-            placed_ms: now_ms,
             delivery: fields.address(),
             confirmation: mail,
             text,

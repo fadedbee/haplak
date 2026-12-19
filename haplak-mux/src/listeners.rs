@@ -15,11 +15,15 @@ pub struct Listeners {
     pub http: Vec<std::net::TcpListener>,
     pub dns_tcp: Vec<std::net::TcpListener>,
     pub dns_udp: Vec<std::net::UdpSocket>,
+    /// The public ports apps claim, each with its socket.
+    pub ports: Vec<(u16, std::net::TcpListener)>,
 }
 
 impl Listeners {
     /// The sockets systemd passed (`LISTEN_FDS`), told apart by kind and port (the ports of
-    /// `listen_https`, `listen_http` and `listen_dns`); else bound at those addresses.
+    /// `listen_https`, `listen_http` and `listen_dns`; any other TCP port is one an app
+    /// claims, from `haplak-mux-ports.socket`); else bound at those addresses, and
+    /// `listen_ports`.
     pub fn open(config: &MuxConfig) -> Result<Listeners, String> {
         match passed()? {
             Some(sockets) => Listeners::classify(sockets, config),
@@ -34,7 +38,8 @@ impl Listeners {
         let udp = |a: SocketAddr| std::net::UdpSocket::bind(a).map_err(|e| format!("listening on {a} (UDP): {e}"));
         let dns_tcp = tcp(config.listen_dns)?;
         let dns_udp = udp(dns_tcp.local_addr().map_err(|e| e.to_string())?)?;
-        Ok(Listeners { https: vec![tcp(config.listen_https)?], http: vec![tcp(config.listen_http)?], dns_tcp: vec![dns_tcp], dns_udp: vec![dns_udp] })
+        let ports = config.listen_ports.iter().map(|(p, a)| Ok((*p, tcp(*a)?))).collect::<Result<_, String>>()?;
+        Ok(Listeners { https: vec![tcp(config.listen_https)?], http: vec![tcp(config.listen_http)?], dns_tcp: vec![dns_tcp], dns_udp: vec![dns_udp], ports })
     }
 
     fn classify(sockets: Vec<socket2::Socket>, config: &MuxConfig) -> Result<Listeners, String> {
@@ -51,8 +56,10 @@ impl Listeners {
                 out.http.push(s.into());
             } else if kind == socket2::Type::STREAM && port == config.listen_dns.port() {
                 out.dns_tcp.push(s.into());
+            } else if kind == socket2::Type::STREAM {
+                out.ports.push((port, s.into()));
             } else {
-                return Err(format!("systemd passed a socket on {addr} ({kind:?}), which isn't for HTTPS, HTTP or DNS"));
+                return Err(format!("systemd passed a socket on {addr} ({kind:?}), which isn't for HTTPS, HTTP, DNS or a claimed port"));
             }
         }
         Ok(out)
@@ -65,6 +72,9 @@ impl Listeners {
         all.extend(addrs("http", self.http.iter().map(|l| l.local_addr().ok()).collect()));
         all.extend(addrs("dns/tcp", self.dns_tcp.iter().map(|l| l.local_addr().ok()).collect()));
         all.extend(addrs("dns/udp", self.dns_udp.iter().map(|l| l.local_addr().ok()).collect()));
+        for (port, l) in &self.ports {
+            all.extend(addrs(&format!("port {port}"), vec![l.local_addr().ok()]));
+        }
         all.join(", ")
     }
 }

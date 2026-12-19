@@ -21,13 +21,13 @@
 //! committing, and abandon the transaction if there is one: decisions taken after an error
 //! are never committed.
 
-use crate::core::envelope::{KeyRange, TableId};
+use crate::core::envelope::{EntryRange, KeyRange, TableId};
 use crate::core::key::Key;
 use crate::core::rowcodec;
 use crate::core::schema::{ModelDef, Schema};
 use crate::core::store::{Row, Snapshot, Store, Table};
 use redb::{
-    MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable, TableDefinition, TableError,
+    MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata, TableDefinition, TableError,
     WriteTransaction,
 };
 use std::cell::RefCell;
@@ -49,16 +49,17 @@ pub(crate) const BLOB_REFS: TableDefinition<&[u8], &[u8]> = TableDefinition::new
 pub(crate) const ROW_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:row_items");
 
 pub const FORMAT_KEY: &str = "format";
+/// The log's format ([`crate::core::envelope::FORMAT`]), as the code that made the file writes
+/// it: code that writes another must not join the nodes that read this one.
+pub const LOG_FORMAT_KEY: &str = "log_format";
 pub(crate) const NEXT_SLOT: &str = "next_slot";
 pub(crate) const NEXT_INDEX: &str = "next_index";
 pub(crate) const LAST_TIME: &str = "last_time";
 pub(crate) const ABORTED_FROM: &str = "aborted_from";
-/// 1 once some row may hold blobs that no write declared (see `BLOB_REFS`).
-pub(crate) const ITEMS_INCOMPLETE: &str = "items_incomplete";
 
-/// The on-disk format of the database file (its tables and row layout). Format 3 added the
-/// blobs rows hold (`blob_refs`, `row_items`).
-pub const DB_FORMAT: u64 = 3;
+/// The on-disk format of the database file (its tables and row layout). Earlier formats
+/// were earlier versions' (see [`crate::STARTS_AFRESH`]).
+pub const DB_FORMAT: u64 = 5;
 
 /// A commitment's 32 bytes, from its hex (which `apply` has checked).
 fn commitment_bytes(hex: &str) -> [u8; 32] {
@@ -175,6 +176,27 @@ impl Store for RedbStore<'_> {
         let r = (|| -> Result<Vec<Key>, redb::Error> {
             let t = self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?;
             t.get(key.as_bytes())?.map(|v| Ok(Key(v?.value().to_vec()))).collect()
+        })();
+        self.error.keep(r)
+    }
+
+    fn row_count(&self, model: TableId) -> u64 {
+        if self.error.failed() {
+            return 0;
+        }
+        let name = rows_name(model);
+        let r = self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)).map_err(redb::Error::from).and_then(|t| Ok(t.len()?));
+        self.error.keep(r)
+    }
+
+    fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64 {
+        if self.error.failed() {
+            return 0;
+        }
+        let name = index_name(model, index);
+        let r = (|| -> Result<u64, redb::Error> {
+            let t = self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?;
+            Ok(t.get(key.as_bytes())?.len())
         })();
         self.error.keep(r)
     }
@@ -322,12 +344,6 @@ impl Store for RedbStore<'_> {
             Ok(())
         })();
         self.error.keep(r)
-    }
-
-    fn set_items_incomplete(&mut self) {
-        if self.meta(ITEMS_INCOMPLETE) != Some(1) {
-            self.set_meta(ITEMS_INCOMPLETE, 1);
-        }
     }
 
     fn model(&self, model: TableId) -> Option<ModelDef> {
@@ -522,10 +538,13 @@ impl Snapshot for RedbSnapshot {
     }
 
     fn index_scan(&self, model: TableId, index: &str, range: &KeyRange) -> Vec<(Key, Key)> {
-        self.index_scan_first(model, index, range, usize::MAX)
+        self.index_scan_first(model, index, &range.clone().into(), usize::MAX)
     }
 
-    fn index_scan_last(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+    fn index_scan_last(&self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key)> {
+        if range.keys().is_empty() {
+            return Vec::new();
+        }
         let name = index_name(model, index);
         let t = match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
             Ok(t) => t,
@@ -534,13 +553,17 @@ impl Snapshot for RedbSnapshot {
         };
         let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
             let mut out = Vec::new();
-            for item in t.range(bounds(range))?.rev() {
+            for item in t.range(bounds(range.keys()))?.rev() {
                 let (k, values) = item?;
                 for v in values.rev() {
-                    if out.len() == limit {
+                    let v = v?;
+                    if range.ends_before(k.value(), v.value()) {
+                        continue;
+                    }
+                    if out.len() == limit || range.starts_after(k.value(), v.value()) {
                         return Ok(out);
                     }
-                    out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
+                    out.push((Key(k.value().to_vec()), Key(v.value().to_vec())));
                 }
             }
             Ok(out)
@@ -548,7 +571,10 @@ impl Snapshot for RedbSnapshot {
         self.error.keep(r)
     }
 
-    fn index_scan_first(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Key)> {
+    fn index_scan_first(&self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key)> {
+        if range.keys().is_empty() {
+            return Vec::new();
+        }
         let name = index_name(model, index);
         let t = match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
             Ok(t) => t,
@@ -557,18 +583,39 @@ impl Snapshot for RedbSnapshot {
         };
         let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
             let mut out = Vec::new();
-            for item in t.range(bounds(range))? {
+            for item in t.range(bounds(range.keys()))? {
                 let (k, values) = item?;
+                // redb can't start part of the way through a key's values, so those before the
+                // range are stepped over (their rows aren't read).
                 for v in values {
-                    if out.len() == limit {
+                    let v = v?;
+                    if range.starts_after(k.value(), v.value()) {
+                        continue;
+                    }
+                    if out.len() == limit || range.ends_before(k.value(), v.value()) {
                         return Ok(out);
                     }
-                    out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
+                    out.push((Key(k.value().to_vec()), Key(v.value().to_vec())));
                 }
             }
             Ok(out)
         })();
         self.error.keep(r)
+    }
+
+    /// redb keeps each table's length in its header, so no row is read.
+    fn row_count(&self, model: TableId) -> u64 {
+        self.rows(model).map_or(0, |t| self.error.keep(t.len()))
+    }
+
+    /// Nor here: redb keeps how many values each key of a multimap has.
+    fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64 {
+        let name = index_name(model, index);
+        match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
+            Ok(t) => self.error.keep(t.get(key.as_bytes()).map(|v| v.len())),
+            Err(TableError::TableDoesNotExist(_)) => 0,
+            Err(e) => self.error.keep::<u64, _>(Err(e)),
+        }
     }
 
     fn schema(&self) -> Schema {

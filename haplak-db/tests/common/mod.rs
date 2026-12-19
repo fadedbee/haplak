@@ -4,15 +4,19 @@
 
 use haplak_db::core::memstore::MemStore;
 use haplak_db::core::store::Snapshot;
-use haplak_db::{apply, Envelope, IndexKey, KeyRange, Outcome, Schema, ToKey, RawTx, RawTxError, Value};
+use haplak_db::{apply, Envelope, Stamps, IndexKey, KeyRange, Outcome, Schema, ToKey, RawTx, RawTxError, Value};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const ITEM: u32 = 1;
 pub const USER: u32 = 2;
+/// Rows holding only when they were written: an agreed time, with an index.
+pub const EVENT: u32 = 3;
+/// Slot times in these tests start here (an agreed time is from 2001 or later).
+pub const EPOCH_MS: u64 = 1_700_000_000_000;
 
 pub fn schema() -> Schema {
-    Schema::new().model(ITEM, "Item", 1, &[("tag", false)]).model(USER, "User", 1, &[("email", true)])
+    Schema::new().model(ITEM, "Item", 1, &[("tag", false)]).model(USER, "User", 1, &[("email", true)]).model(EVENT, "Event", 1, &[("at", false)])
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -31,11 +35,15 @@ pub enum Op {
     Incr(u32),
     Copy(u32, u32),
     CountTag(u8, u32),
+    /// Counts the items, or those with a tag, without reading them; writes the number.
+    Count(Option<u8>, u32),
     Sum(u32),
     Delete(u32),
     Insert(u32, u8),
     Blind(u32, i64),
     SetEmail(u32, u8),
+    /// Writes an event, whose time is filled in on commit.
+    Happen(u32),
 }
 
 /// A tiny deterministic generator (splitmix64), so every seed replays exactly.
@@ -56,7 +64,7 @@ impl Rng {
 
     pub fn op(&mut self) -> Op {
         let k = |r: &mut Rng| r.below(6) as u32;
-        match self.below(8) {
+        match self.below(11) {
             0 => Op::Incr(k(self)),
             1 => Op::Copy(k(self), k(self)),
             2 => Op::CountTag(self.below(3) as u8, k(self)),
@@ -64,7 +72,10 @@ impl Rng {
             4 => Op::Delete(k(self)),
             5 => Op::Insert(k(self), self.below(3) as u8),
             6 => Op::Blind(k(self), self.below(100) as i64),
-            _ => Op::SetEmail(self.below(4) as u32, self.below(4) as u8),
+            7 => Op::SetEmail(self.below(4) as u32, self.below(4) as u8),
+            8 => Op::Count(None, k(self)),
+            9 => Op::Count(Some(self.below(3) as u8), k(self)),
+            _ => Op::Happen(k(self)),
         }
     }
 }
@@ -104,6 +115,12 @@ pub fn run<S: Snapshot>(program: &[Op], snap: &S) -> Result<Option<Envelope>, Ra
                 let (v, ix) = item_value(Item { n, tag });
                 t.upsert(ITEM, dst.to_key(), v, ix);
             }
+            Op::Count(tag, dst) => {
+                let of = tag.map(|t| IndexKey { index: "tag".into(), key: t.to_key() });
+                let n = t.count(ITEM, of.as_ref()) as i64;
+                let (v, ix) = item_value(Item { n, tag: tag.unwrap_or(1) });
+                t.put(ITEM, dst.to_key(), v, ix);
+            }
             Op::Sum(dst) => {
                 let n = t
                     .scan(ITEM, &KeyRange::all())
@@ -133,6 +150,12 @@ pub fn run<S: Snapshot>(program: &[Op], snap: &S) -> Result<Option<Envelope>, Ra
                 let v = Value::Json(serde_json::to_string(&User { email: e }).unwrap());
                 t.upsert(USER, u.to_key(), v, vec![IndexKey { index: "email".into(), key: e.to_key() }]);
             }
+            Op::Happen(k) => {
+                let pending = 9_999_999_999_999u64;
+                let v = Value::Json(format!("{{\"at\":{pending}}}"));
+                t.put(EVENT, k.to_key(), v, vec![IndexKey { index: "at".into(), key: pending.to_key() }]);
+                t.declare_stamps(EVENT, k.to_key(), Stamps { value: vec![6], keys: vec![(0, 0)] });
+            }
         }
     }
     Ok(t.finish())
@@ -141,13 +164,19 @@ pub fn run<S: Snapshot>(program: &[Op], snap: &S) -> Result<Option<Envelope>, Ra
 /// Everything a node holds, but the applied index.
 pub fn contents<S: Snapshot>(s: &S) -> Vec<String> {
     let mut out = Vec::new();
-    for m in [ITEM, USER] {
-        for (k, r) in s.scan(m, &KeyRange::all()) {
+    for m in [ITEM, USER, EVENT] {
+        let rows = s.scan(m, &KeyRange::all());
+        assert_eq!(s.row_count(m), rows.len() as u64, "model {m}");
+        for (k, r) in rows {
             out.push(format!("{m} {k:?} {r:?}"));
         }
     }
-    for (m, i) in [(ITEM, "tag"), (USER, "email")] {
-        out.push(format!("{m} {i} {:?}", s.index_scan(m, i, &KeyRange::all())));
+    for (m, i) in [(ITEM, "tag"), (USER, "email"), (EVENT, "at")] {
+        let entries = s.index_scan(m, i, &KeyRange::all());
+        for (key, _) in &entries {
+            assert_eq!(s.key_count(m, i, key), entries.iter().filter(|(k, _)| k == key).count() as u64, "{m} {i} {key:?}");
+        }
+        out.push(format!("{m} {i} {entries:?}"));
     }
     out
 }
@@ -158,6 +187,11 @@ pub fn contents<S: Snapshot>(s: &S) -> Vec<String> {
 /// each command (`history[0]` is empty), and how many programs refused before submitting.
 /// Each decided command, with the program that built it and its outcome.
 pub type Log = Vec<(Envelope, Vec<Op>, Outcome)>;
+
+/// The time of the slot command `i` of a random log is in: several share one.
+pub fn slot_time(i: usize) -> u64 {
+    EPOCH_MS + i as u64 / 3
+}
 
 pub fn random_log(seed: u64, steps: u64) -> (Log, Vec<MemStore>, usize) {
     let mut rng = Rng(seed);
@@ -180,12 +214,32 @@ pub fn random_log(seed: u64, steps: u64) -> (Log, Vec<MemStore>, usize) {
             }
         } else if !pending.is_empty() {
             let (e, program) = pending.swap_remove(rng.below(pending.len() as u64) as usize);
-            let outcome = apply(&mut store, log.len() as u64, &e);
+            let outcome = apply(&mut store, log.len() as u64, slot_time(log.len()), &e);
             log.push((e, program, outcome));
             history.push(store.clone());
         }
     }
     (log, history, refused)
+}
+
+/// Every event's time, as its row and its index entry both have it, in the order they were
+/// written. An error if a row and its entry differ, or a later write has an earlier time.
+pub fn event_times<S: Snapshot>(s: &S) -> Result<Vec<u64>, String> {
+    let mut rows: Vec<(u64, u64, haplak_db::Key)> = Vec::new();
+    for (k, r) in s.scan(EVENT, &KeyRange::all()) {
+        let Value::Json(text) = &r.value else { return Err("an event isn't JSON".into()) };
+        let at = serde_json::from_str::<serde_json::Value>(text).unwrap()["at"].as_u64().unwrap();
+        if !s.index_scan(EVENT, "at", &KeyRange::only(&at.to_key())).iter().any(|(_, pk)| *pk == k) {
+            return Err(format!("{k:?} happened at {at}, but its index entry says otherwise"));
+        }
+        rows.push((r.version, at, k));
+    }
+    rows.sort();
+    let times: Vec<u64> = rows.iter().map(|(_, at, _)| *at).collect();
+    if !times.is_sorted() {
+        return Err(format!("a later event has an earlier time: {times:?}"));
+    }
+    Ok(times)
 }
 
 /// A fresh temporary directory for one test.
@@ -219,6 +273,44 @@ pub fn single_node(dir: &std::path::Path, port: u16) -> haplak_consensus::NodeHa
     .expect("the node starts")
 }
 
+/// Where node `i` of a [`three`] keeps its database.
+pub fn db_config(dir: &std::path::Path, i: u16) -> haplak_db::DbConfig {
+    haplak_db::DbConfig { path: dir.join(format!("n{i}.redb")), ..haplak_db::DbConfig::default() }
+}
+
+/// Node `i` of a [`three`].
+pub fn start_node(dir: &std::path::Path, i: u16, peers: &[haplak_consensus::Peer], models: &haplak_db::Models) -> haplak_db::Database {
+    let config = haplak_consensus::NodeConfig { id: i, peers: peers.to_vec(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..haplak_consensus::NodeConfig::default() };
+    let node = haplak_consensus::spawn(config).expect("the node starts");
+    haplak_db::Database::open(node, models.clone(), db_config(dir, i)).expect("the database opens")
+}
+
+/// Three nodes of a cluster in this process, in a directory of their own.
+pub fn three(name: &str, models: haplak_db::Models) -> (PathBuf, Vec<haplak_consensus::Peer>, Vec<std::sync::Arc<haplak_db::Database>>) {
+    let dir = temp_dir(name);
+    let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
+    let dbs = std::thread::scope(|s| {
+        let starting: Vec<_> = (0..3u16).map(|i| { let (dir, peers, models) = (&dir, &peers, &models); s.spawn(move || start_node(dir, i, peers, models)) }).collect();
+        starting.into_iter().map(|h| std::sync::Arc::new(h.join().unwrap())).collect()
+    });
+    (dir, peers, dbs)
+}
+
+/// Stops a node, whoever else holds its database.
+pub fn stop_node(db: &haplak_db::Database) {
+    db.stop().expect("the database stops");
+    db.node().stop().unwrap();
+}
+
+/// Waits (up to `secs`) until `done` says so.
+pub fn wait_until(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed().as_secs() < secs, "still waiting, after {secs} s: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Every decided slot of `node`'s log, as a subscription delivers it, applied to a fresh
 /// in-memory store: what any correct database following that log must hold.
 pub fn replay_log(node: &haplak_consensus::NodeHandle) -> MemStore {
@@ -233,7 +325,7 @@ pub fn replay_log(node: &haplak_consensus::NodeHandle) -> MemStore {
             if ev.duplicates.get(i).copied().unwrap_or(false) {
                 haplak_db::skip(&mut store, index);
             } else {
-                haplak_db::apply_command(&mut store, index, &cmd.text).expect("format 1");
+                haplak_db::apply_command(&mut store, index, ev.time, &cmd.text).expect("our format");
             }
         }
         next = ev.slot + 1;

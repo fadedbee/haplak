@@ -44,8 +44,9 @@ a botched deployment on one node, or a data centre's power cut, run by one perso
 
 ## Getting started
 
-Haplak needs a recent stable Rust (it's developed on 1.97, with edition 2024). It isn't
-published to crates.io yet, so create an app from a checkout:
+Haplak needs a recent stable Rust (it's developed on 1.97, with edition 2024). Version 0.1.0
+is on crates.io, but this repository is ahead of it until the next release, so create an app
+from a checkout:
 
 ```console
 $ git clone https://github.com/fadedbee/haplak
@@ -90,7 +91,8 @@ fresh data directory).
 A book, *Building Fault-Tolerant Web Applications with Haplak*, builds a whole shop on it,
 from its first page to a cluster on the internet. It's a draft, free to read:
 [the PDF](book/haplak-book.pdf) (A4), built from [`book/`](book/), where each chapter's code
-is a complete, tested app.
+is a complete, tested app. [deploying.md](deploying.md) runs the finished shop on your
+machine, then deploys it to servers of your own.
 
 ## Licence
 

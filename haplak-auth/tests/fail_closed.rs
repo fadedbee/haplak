@@ -19,7 +19,7 @@ async fn a_build_that_cant_check_codes_refuses() {
         .db
         .write(move |tx| {
             let bob = tx.get::<haplak_auth::User, _>(&id)?.unwrap();
-            tx.insert(TwoFactor { user: id, account: Ref::of(&bob), secret: "00".into(), confirmed: true, last_step: 0, failures: 0, locked_until_ms: 0, recovery: vec![], enabled_at_ms: 1 })
+            tx.insert(TwoFactor { user: id, account: Ref::of(&bob), secret: "00".into(), confirmed: true, last_step: 0, failures: 0, locked_until: None, recovery: vec![], enabled_at: Some(haplak_db::AgreedTime::on_commit()) })
         })
         .unwrap();
     let r = post(n[1], "/login", &[("username", "bob"), ("password", "correct horse")]).await;

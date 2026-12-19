@@ -42,10 +42,11 @@ async fn add_to_basket(
 ) -> Response {
     let field =
         |name| posted.iter().find(|(n, _)| n == name).map(|(_, v)| v);
-    let code = field("code").cloned().unwrap_or_default();
+    let product = field("product").and_then(|id| id.parse().ok());
+    let product: u64 = product.unwrap_or(0);
     let token = field("_csrf_token").map_or("", String::as_str);
     if !csrf_valid(&app.secret, token) {
-        return back(&paths::product(&code), "expired");
+        return back(&paths::product(product), "expired");
     }
     let session = app.sessions.read(&headers); // <1>
     let (basket, new) = match session.get(SESSION_KEY) {
@@ -57,18 +58,16 @@ async fn add_to_basket(
             }
         },
     };
-    let now = crate::clock::now_ms();
-    let added =
-        baskets::add(&app.db, basket.clone(), code.clone(), now).await;
+    let added = baskets::add(&app.db, basket.clone(), product).await;
     let to = match added {
         Ok(()) => Redirect::to(&paths::basket()),
         Err(Error::Refused(_)) => Redirect::to(&format!(
             "{}?problem=sold-out",
-            paths::product(&code)
+            paths::product(product)
         )),
         Err(_) => Redirect::to(&format!(
             "{}?problem=unavailable",
-            paths::product(&code)
+            paths::product(product)
         )),
     };
     if new {
@@ -87,10 +86,10 @@ async fn add_to_basket(
 /// kind its bytes are, and kept by browsers for a year.
 async fn picture(
     State(app): State<Arc<App>>,
-    Path((code, version)): Path<(String, String)>,
+    Path((id, version)): Path<(u64, String)>,
 ) -> Response {
     let read = app.db.read_async(Freshness::Local, move |tx| {
-        tx.get::<crate::models::Product, _>(&code)
+        tx.get::<crate::models::Product, _>(&id)
     });
     let Ok(Some(product)) = read.await else {
         return StatusCode::NOT_FOUND.into_response();

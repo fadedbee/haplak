@@ -8,6 +8,10 @@ FORM={{form}}
 ETC=/etc/haplak/$P
 [ "$1" = configure ] || exit 0
 
+# The ports a route claims whole, such as a mail server's 25 (route.json is
+# pretty-printed JSON, a key per line).
+claimed() { sed -n '/"ports": {/,/}/s/^ *"\([0-9][0-9]*\)": .*/\1/p' "$1"; }
+
 # A user of its own, with no shell, owning only its data. A user of that
 # name that this package didn't make is someone else's: refuse.
 if getent passwd "$P" >/dev/null; then
@@ -34,7 +38,8 @@ if [ "$FORM" = direct ]; then
 fi
 
 install -d -m 0755 /etc/haplak
-install -d -m 0750 -g "$P" "$ETC"
+# (haplak-mux, another user, passes through it to read the route.)
+install -d -m 0751 -g "$P" "$ETC"
 missing=""
 for f in config.json secret node-secret; do
     [ -f "$ETC/$f" ] || missing="$missing $ETC/$f"
@@ -52,18 +57,55 @@ if [ "$FORM" = mux ] && ! haplak-mux check "$ETC/route.json.new"; then
     rm -f "$ETC/route.json.new"
     exit 1
 fi
+# A port it claims must be free, or held for haplak-mux (by systemd), or by
+# this app itself (an upgrade, in direct form): an exim4 or Postfix left on
+# the image would take its mail.
+if command -v ss >/dev/null; then
+    me=$(printf %s "$P" | cut -c1-15)
+    for port in $(claimed "$ETC/route.json.new"); do
+        for who in $(ss -Hltnp "sport = :$port" | grep -o '"[^"]*",pid=' | cut -d'"' -f2 | sort -u); do
+            case "$who" in
+            systemd | haplak-mux | "$me") ;;
+            *)
+                echo "$P: port $port is held by $who, so $P can't have it (stop and remove $who first)" >&2
+                rm -f "$ETC/route.json.new"
+                exit 1
+                ;;
+            esac
+        done
+    done
+fi
 chmod 0644 "$ETC/route.json.new"
 mv "$ETC/route.json.new" "$ETC/route.json"
 
-# The firewall, once it's been turned on (deploy.sh --firewall), kept up to
-# date with every install.
-if [ "$FORM" = mux ] && [ -f /etc/haplak/haplak-mux/firewall.nft ]; then
+# The ports routes claim are held by haplak-mux-ports.socket, written again
+# from the routes (and haplak-mux restarted to take them) only if they changed.
+if [ "$FORM" = mux ] && [ -d /run/systemd/system ]; then
+    haplak-mux ports --apply
+fi
+
+# The firewall, once it's been turned on (deploy.sh --firewall): ufw's rules,
+# kept up to date with every install. The app's own rules, for its peer port
+# and the ports it claims (marked haplak:<package>), are replaced; ssh, DNS, HTTP and HTTPS are added if
+# missing, and never deleted.
+if [ "$FORM" = mux ] && [ -f /etc/haplak/haplak-mux/firewall.ufw ]; then
     haplak-mux firewall --apply
-elif [ "$FORM" = direct ] && [ -f "$ETC/firewall.nft" ]; then
-    nft -f "$ETC/firewall.nft"
-    grep -qs "$ETC/firewall.nft" /etc/nftables.conf ||
-        echo "include \"$ETC/firewall.nft\"" >>/etc/nftables.conf
-    systemctl enable --quiet nftables || true
+elif [ "$FORM" = direct ] && [ -f "$ETC/firewall.ufw" ]; then
+    if command -v ufw >/dev/null; then
+        # Earlier versions' nftables table, which would drop what ufw lets in.
+        if command -v nft >/dev/null; then nft delete table inet haplak 2>/dev/null || true; fi
+        sed -i '\#/etc/haplak/.*/firewall.nft#d' /etc/nftables.conf 2>/dev/null || true
+        # Its earlier rules, the last first (deleting one renumbers those after it).
+        ufw status numbered | sed -n "s/^\[ *\([0-9][0-9]*\)\].*# haplak:$P *\$/\1/p" | sort -rn |
+            while read -r n; do ufw --force delete "$n" >/dev/null; done
+        grep -v '^#' "$ETC/firewall.ufw" | while read -r rule; do
+            [ -z "$rule" ] || ufw $rule >/dev/null
+        done
+        ufw default deny incoming >/dev/null
+        ufw --force enable >/dev/null
+    else
+        echo "$P: ufw isn't installed, so the firewall is left as it was (apt install ufw)" >&2
+    fi
 fi
 
 if [ -d /run/systemd/system ]; then

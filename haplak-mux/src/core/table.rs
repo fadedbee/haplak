@@ -1,16 +1,19 @@
-//! The routing table: which app node each name goes to, built from the host's
-//! `route.json` files, and refused as a whole if they conflict.
+//! The routing table: which app node each name, and each claimed port, goes to, built from
+//! the host's `route.json` files, and refused as a whole if they conflict.
 
 use haplak_config::{Form, RouteConfig};
 use std::collections::BTreeMap;
 
-/// The host's routes, checked: no name claimed twice, no zone inside another, no port
-/// blocks overlapping, and no direct-form app (which owns the public ports itself).
+/// The host's routes, checked: no name claimed twice, no zone inside another, no public
+/// port claimed twice, no port blocks overlapping, and no direct-form app (which owns the
+/// public ports itself).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Table {
     routes: Vec<RouteConfig>,
     /// Each name outside a zone, to its route.
     exact: BTreeMap<String, usize>,
+    /// Each claimed public port, to its route.
+    ports: BTreeMap<u16, usize>,
 }
 
 impl Table {
@@ -39,6 +42,9 @@ impl Table {
                         problems.push(format!("{} claims {n}, which is {}'s", x.package, y.package));
                     }
                 }
+                for port in a.ports.keys().filter(|p| b.ports.contains_key(p)) {
+                    problems.push(format!("{} claims port {port}, which {} holds: one package per port on a host", a.package, b.package));
+                }
                 if a.block().start < b.block().end && b.block().start < a.block().end {
                     let show = |r: &RouteConfig| format!("{} ({} to {})", r.package, r.block().start, r.block().end - 1);
                     problems.push(format!("the port blocks of {} and {} overlap", show(b), show(a)));
@@ -49,13 +55,27 @@ impl Table {
             problems.dedup();
             return Err(problems.join("; "));
         }
-        let mut exact = BTreeMap::new();
+        let (mut exact, mut ports) = (BTreeMap::new(), BTreeMap::new());
         for (i, r) in routes.iter().enumerate() {
             for n in &r.names {
                 exact.insert(n.clone(), i);
             }
+            for p in r.ports.keys() {
+                ports.insert(*p, i);
+            }
         }
-        Ok(Table { routes, exact })
+        Ok(Table { routes, exact, ports })
+    }
+
+    /// The route that claims public port `port`, and where it serves it.
+    pub fn port(&self, port: u16) -> Option<(&RouteConfig, std::net::SocketAddr)> {
+        let r = &self.routes[*self.ports.get(&port)?];
+        Some((r, r.ports[&port]))
+    }
+
+    /// Every claimed public port, in order.
+    pub fn claimed_ports(&self) -> Vec<u16> {
+        self.ports.keys().copied().collect()
     }
 
     /// The route for `name` (lower case, no final dot): a name outside a zone exactly, else
@@ -88,7 +108,15 @@ pub(crate) mod tests {
             https: Some(local(2)),
             dns: Some(local(3)),
             peers: vec!["192.0.2.10".parse().unwrap()],
+            ports: BTreeMap::new(),
         }
+    }
+
+    /// A route that also claims `ports`, served from the fifth of its block on.
+    pub fn claiming(package: &str, zone: &str, port_base: u16, ports: &[u16]) -> RouteConfig {
+        let mut r = route(package, zone, &[], port_base);
+        r.ports = ports.iter().enumerate().map(|(i, p)| (*p, format!("127.0.0.1:{}", port_base + 4 + i as u16).parse().unwrap())).collect();
+        r
     }
 
     #[test]
@@ -120,5 +148,19 @@ pub(crate) mod tests {
         assert!(err(vec![direct]).contains("direct-form"));
         assert!(Table::build(vec![shop(), route("blog", "blog.example.org", &[], 21480)]).is_ok(), "adjacent blocks are fine");
         assert_eq!(Table::build(vec![]), Ok(Table::default()));
+    }
+
+    #[test]
+    fn each_claimed_port_has_one_package() {
+        let mail = claiming("mailcluster", "mail.example.com", 30000, &[25, 587, 993]);
+        let t = Table::build(vec![route("shop", "shop.example.com", &[], 21470), mail.clone()]).unwrap();
+        let (r, at) = t.port(587).unwrap();
+        assert_eq!((r.package.as_str(), at.port()), ("mailcluster", 30005));
+        assert_eq!((t.port(143), t.claimed_ports()), (None, vec![25, 587, 993]));
+        let staging = claiming("staging-mailcluster", "staging-mail.example.com", 40000, &[25]);
+        let err = Table::build(vec![mail.clone(), staging]).unwrap_err();
+        assert!(err.contains("staging-mailcluster claims port 25, which mailcluster holds"), "{err}");
+        // Its block is twenty: a neighbour ten on overlaps.
+        assert!(Table::build(vec![mail, route("blog", "blog.example.org", &[], 30010)]).unwrap_err().contains("30000 to 30019"));
     }
 }

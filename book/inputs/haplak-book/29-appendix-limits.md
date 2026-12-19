@@ -45,16 +45,20 @@ Draft note) would keep reads close to each customer.
 - **A transaction's closure must be pure:** no email, payment, file or clock inside it, since
   it may run again (Chapters 3 and 6). Side effects go before or after, as checking out does
   (Chapter 9).
-- **Background work runs on each node's clock,** with rules for which node acts and a
-  transaction that checks again (Chapter 10). Deadlines on the cluster's agreed time, which
-  would make timed work exactly once by construction, aren't built yet.
+- **A deadline may be a second or two late** (Chapter 10), and later if its transaction has to
+  be tried again. *Instead:* for anything finer, such as an auction's last second, compare
+  times when the change is made, rather than waiting for a deadline.
+- **A deadline's function changes only the database.** Work that calls the outside world
+  needs the outbox (Chapter 9), or a thread of its own.
 - **No ad hoc queries.** Reads go by key, by a declared index, or by scanning a range
-  (Chapter 11); there's no query planner or SQL. *Instead:* export to PostgreSQL for reports
-  (Appendix D).
+  (Chapter 11); there's no query planner or SQL. The console and the data pages (Chapters 3
+  and 22) answer the same kinds of question, without code. *Instead:* export to PostgreSQL
+  for reports (Appendix D).
 - **No full-text search** with stemming and ranking: the shop's search is a word index of
   its own (Chapter 11). *Instead:* a search service fed by the export stream.
-- **Reverse scans read one row:** `last` and `last_by` give the row with the largest key,
-  but a page of the newest rows first means reading them all (Chapter 15).
+- **No sums or averages:** counting rows reads one number at any size, but adding up a field
+  reads every row (Chapter 11). *Instead:* keep the total in a row of its own, changed in the
+  same transactions (a hot row, if they're many), or work it out from an export.
 - **Nested references are refused, never cleared:** a `Ref` inside a `Vec` or a struct,
   like an order line's product, is checked, but removing the row it names can only be
   refused, since there's no field to set to `None` (Chapter 13). Its struct must be
@@ -63,9 +67,9 @@ Draft note) would keep reads close to each customer.
 - **Finding the rows that name a row needs one link:** `tx.belonging_to::<B>(&row)` refuses a
   model that refers to the row's model through two fields; `all_by` on the one you mean
   works (Chapter 8).
-- **No cascading deletes:** removing a row refuses, or clears the references to it, but never
-  removes the rows that name it. *Instead:* remove them yourself, in the same transaction;
-  every node refuses it if you missed one.
+- **A cascading delete is one transaction** (Chapter 13), so a row with more rows cascading
+  from it than a transaction can hold (about a megabyte of changes) isn't deleted at all.
+  *Instead:* delete them a batch at a time first.
 
 ## Running a Cluster
 
@@ -76,7 +80,10 @@ Draft note) would keep reads close to each customer.
 - **A node that never comes back holds migrations up,** since a migration waits until every
   node runs code that knows the new version (Chapter 14).
 - **No downgrade past a finished migration:** code that only knows an older model version
-  can no longer write it (Chapter 14).
+  can no longer write it (Chapter 14). `deploy.sh` refuses to deploy it (Chapter 20).
+- **Until Haplak 1.0, a release may change the format of the database,** and then can't read
+  data from the release before. `deploy.sh` finds out before it changes anything, and stops;
+  `deploy.sh wipe` starts again with no data (Chapter 20).
 - **Upgrades to the nodes' message format** (rare) need every node upgraded at once (Chapter
   23).
 - **Restoring a backup into a cluster of three** isn't yet possible (Appendix D, a Draft
@@ -85,6 +92,9 @@ Draft note) would keep reads close to each customer.
   a node listens on the address its peers use (Chapter 20).
 - **Secrets can't be changed gradually:** a new app secret logs everyone out, and a new node
   secret needs the whole cluster stopped (Chapter 19).
+- **A backup or a wipe leaves data on the hosts:** `deploy.sh` backs up before a migration,
+  and a wipe sets the old data aside. Both stay until you delete them, with everyone's
+  personal data in them; `deploy.sh check` says so (Chapter 20).
 - **DNS answers aren't steered by distance,** and resolvers may keep an answer after its
   node stops (Chapter 20).
 - **The status page shows one node's view** (Chapter 22), and **`/metrics` answers only its

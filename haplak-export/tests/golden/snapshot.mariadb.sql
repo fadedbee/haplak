@@ -14,12 +14,12 @@ CREATE TABLE `account` (
   `name` LONGTEXT NOT NULL,
   `balance_pence` BIGINT NOT NULL,
   `tags` JSON,
-  `opened_at_ms` DATETIME(6) NOT NULL,
+  `opened_at` DATETIME(6) NOT NULL,
   `note` LONGTEXT,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 START TRANSACTION;
-INSERT INTO `account` (`id`, `email`, `name`, `balance_pence`, `tags`, `opened_at_ms`, `note`) VALUES
+INSERT INTO `account` (`id`, `email`, `name`, `balance_pence`, `tags`, `opened_at`, `note`) VALUES
 (1, 'user1@example.org', 'User O''1', -150, '["a\tb","t1"]', '2025-12-05 10:00:00.001000', NULL),
 (2, 'user2@example.org', 'User O''2', -50, '["a\tb","t2"]', '2025-12-05 10:00:00.002000', 'line one
 line two \ 2'),
@@ -43,4 +43,4 @@ INSERT INTO `event` (`id`, `kind`, `at`, `data`) VALUES
 ('["ev2",2]', 'login', '2023-11-14 22:13:20.125000', X'0002ff');
 COMMIT;
 DELETE FROM `haplak_export` WHERE k IN ('cluster', 'next_slot', 'time', 'format', 'model:account', 'model:event');
-INSERT INTO `haplak_export` (k, v) VALUES ('cluster', 'haplak'), ('next_slot', '2'), ('time', 'TIME'), ('format', 'haplak-export 1 mariadb'), ('model:account', '1:c65072706ce701cd3fc315e2bf1e4c91a4b9e6676cfa46653d9e6c3c3ef45278'), ('model:event', '1:498cad160026579738198f228f4c90de02674aad67d0bd67705410be15096cbf');
+INSERT INTO `haplak_export` (k, v) VALUES ('cluster', 'haplak'), ('next_slot', '2'), ('time', 'TIME'), ('format', 'haplak-export 1 mariadb'), ('model:account', '1:3fe52a3844d9d48686d040c5baa6b6e5a0e762542b5f5faba5dca7c0317f12b4'), ('model:event', '1:0a99f79ed322153166c282277ebd033964a33338c9b4441bfe4b79172399ae99');

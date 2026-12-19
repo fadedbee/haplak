@@ -3,10 +3,12 @@
 use crate::models::Product;
 
 // ANCHOR: first
-/// The products the shop opens with.
+/// The products the shop opens with. The database gives each its id as
+/// it's added: until then, 0.
 pub fn first_products() -> Vec<Product> {
     let product =
         |code: &str, name: &str, pence, stock, text: &str| Product {
+            id: 0,
             code: code.into(),
             name: name.into(),
             price_pence: pence,

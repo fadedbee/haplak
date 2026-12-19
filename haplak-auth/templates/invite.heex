@@ -9,7 +9,25 @@
     <button>{t("auth-invite-button")}</button>
   </form>
 </section>
-<section :if={@may_register}>
+<section :if={@may_register && @by_link}>
+  <h2>{t("auth-add-someone")}</h2>
+  <p class="muted">{t("auth-add-someone-help")}</p>
+  <p :if={@added.is_some()} class="notice" role="status">{t("auth-added-link", name = @added.as_deref().unwrap_or(""))}</p>
+  <p :if={@added_link.is_some()}><code id="password-link">{@added_link.as_deref().unwrap_or("")}</code></p>
+  <form id="add" phx-change="validate" phx-submit="register">
+    <.form_problem form={&@form}/>
+    <div :if={@ask_name}>
+      <.input form={&@form} name="username" label={t("auth-field-username")} autocomplete="off" maxlength="32"/>
+      <p class="muted">{t("auth-username-help")}</p>
+    </div>
+    <div :if={@ask_email}>
+      <.input form={&@form} name="email" label={t("auth-field-email")} type="email" autocomplete="off" maxlength="254"/>
+      <.input form={&@form} name="display_name" label={t("auth-field-their-name")} autocomplete="off" maxlength="100"/>
+    </div>
+    <button>{t("auth-add-someone-button")}</button>
+  </form>
+</section>
+<section :if={@may_register && !@by_link}>
   <h2>{t("auth-register-someone")}</h2>
   <p class="muted">{t("auth-register-someone-help")}</p>
   <form method="post" action={paths::users_register()} phx-change="validate" phx-submit="register" phx-trigger-action={@trigger}>

@@ -30,9 +30,18 @@ enum Cmd {
     },
     /// List each route, whether its node answers, and the last set of routes refused.
     Status,
-    /// Print the host's firewall (nftables), from the routes.
+    /// Print the socket unit for the ports the routes claim whole (haplak-mux-ports.socket),
+    /// from the routes.
+    Ports {
+        /// Write it now (as root), start it, and restart haplak-mux to take its sockets, if
+        /// it changed; with no port claimed, stop and remove it. Packages' install scripts
+        /// run this.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Print the host's firewall rules (for ufw), from the routes.
     Firewall {
-        /// Load it now (as root), and keep it for every boot.
+        /// Apply them now with ufw (as root), replacing the apps' earlier rules, and turn ufw on.
         #[arg(long)]
         apply: bool,
     },
@@ -79,13 +88,26 @@ fn run() -> Result<(), String> {
                     Ok(code) => format!("not up ({code})"),
                     Err(e) => format!("not answering ({e})"),
                 };
-                println!("{}: {} -> http {}, https {}, dns {}; ports {} to {}: {state}", r.package, r.zone, r.http, show(r.https), show(r.dns), r.block().start, r.block().end - 1);
+                let claimed: String = r.ports.iter().map(|(p, a)| format!(", port {p} {a}")).collect();
+                println!("{}: {} -> http {}, https {}, dns {}{claimed}; ports {} to {}: {state}", r.package, r.zone, r.http, show(r.https), show(r.dns), r.block().start, r.block().end - 1);
             }
             if let Err(e) = Table::build(all) {
                 println!("these routes conflict: {e}");
             }
             if let Some(why) = serve::refused(&config.state_dir) {
                 println!("the running mux refused the last set of routes: {why}");
+            }
+            Ok(())
+        }
+        Some(Cmd::Ports { apply }) => {
+            let table = Table::build(routes::load(&config.routes_dir)?)?;
+            let unit = crate::core::ports::socket_unit(&table.claimed_ports());
+            if apply {
+                return apply_ports(std::path::Path::new(crate::core::ports::PATH), unit.as_deref());
+            }
+            match unit {
+                Some(unit) => print!("{unit}"),
+                None => eprintln!("haplak-mux: no app here claims a port, so there's no {}", crate::core::ports::UNIT),
             }
             Ok(())
         }
@@ -105,23 +127,75 @@ fn show(a: Option<std::net::SocketAddr>) -> String {
     a.map(|a| a.to_string()).unwrap_or_else(|| "-".into())
 }
 
-/// Writes the ruleset to `path`, loads it, and has nftables load it at every boot.
+/// Writes `unit` at `path` (or removes it, if `None`), starts it, and restarts haplak-mux to
+/// take its sockets (systemd passes sockets only to a starting service). Nothing is done if
+/// the unit is as it was, so installing a web app doesn't restart the mux.
+fn apply_ports(path: &std::path::Path, unit: Option<&str>) -> Result<(), String> {
+    use crate::core::ports::UNIT;
+    let before = std::fs::read_to_string(path).ok();
+    if before.as_deref() == unit {
+        return Ok(());
+    }
+    let systemctl = |args: &[&str]| -> Result<(), String> {
+        let out = std::process::Command::new("systemctl").args(args).output().map_err(|e| format!("systemctl: {e}"))?;
+        if out.status.success() { Ok(()) } else { Err(format!("systemctl {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim())) }
+    };
+    // The old sockets close first, so a port no longer claimed is let go.
+    if before.is_some() {
+        let _ = systemctl(&["disable", "--now", "--quiet", UNIT]);
+    }
+    match unit {
+        Some(text) => {
+            std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["enable", "--now", "--quiet", UNIT])?;
+        }
+        None => {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            systemctl(&["daemon-reload"])?;
+        }
+    }
+    systemctl(&["try-restart", "haplak-mux.service"])
+}
+
+/// Applies `ruleset` with ufw: deletes the rules marked as the apps' (`haplak:<package>`), adds
+/// the ruleset's, denies everything else arriving, and turns ufw on (it keeps its rules for
+/// every boot). Keeps the ruleset at `path`, which tells later installs the firewall is on.
+/// Removes the nftables table earlier versions used instead, if it's there.
 fn apply_firewall(path: &std::path::Path, ruleset: &str) -> Result<(), String> {
-    let run = |cmd: &str, args: &[&str]| -> Result<(), String> {
-        let status = std::process::Command::new(cmd).args(args).status().map_err(|e| format!("{cmd}: {e}"))?;
-        if status.success() { Ok(()) } else { Err(format!("{cmd} {} failed ({status})", args.join(" "))) }
+    use haplak_config::core::firewall;
+    let run = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new("ufw").args(args).output().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "ufw isn't installed: apt install ufw".to_string(),
+            _ => format!("ufw: {e}"),
+        })?;
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() { Ok(said) } else { Err(format!("ufw {} failed: {}", args.join(" "), said.trim())) }
     };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::write(path, ruleset).map_err(|e| format!("{}: {e}", path.display()))?;
-    let shown = path.display().to_string();
-    run("nft", &["-f", &shown])?;
-    let conf = std::path::Path::new("/etc/nftables.conf");
-    let include = format!("include \"{shown}\"");
-    let text = std::fs::read_to_string(conf).unwrap_or_default();
-    if !text.contains(&include) {
-        std::fs::write(conf, format!("{text}{}{include}\n", if text.is_empty() || text.ends_with('\n') { "" } else { "\n" })).map_err(|e| format!("{}: {e}", conf.display()))?;
+    remove_old_nftables();
+    for n in firewall::marked(&run(&["status", "numbered"])?, None) {
+        run(&["--force", "delete", &n.to_string()])?;
     }
-    run("systemctl", &["enable", "--quiet", "nftables"])
+    for rule in firewall::rules_in(ruleset) {
+        run(&rule.split(' ').collect::<Vec<_>>())?;
+    }
+    run(&["default", "deny", "incoming"])?;
+    run(&["--force", "enable"]).map(|_| ())
+}
+
+/// Deletes the nftables table (`inet haplak`) earlier versions loaded, and its line in
+/// `/etc/nftables.conf`, if they're there: they'd drop what ufw lets in.
+fn remove_old_nftables() {
+    let _ = std::process::Command::new("nft").args(["delete", "table", "inet", "haplak"]).output();
+    let conf = std::path::Path::new("/etc/nftables.conf");
+    if let Ok(text) = std::fs::read_to_string(conf) {
+        let kept: String = text.lines().filter(|l| !(l.contains("/etc/haplak/") && l.contains("firewall.nft"))).map(|l| format!("{l}\n")).collect();
+        if kept != text {
+            let _ = std::fs::write(conf, kept);
+        }
+    }
 }

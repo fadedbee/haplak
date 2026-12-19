@@ -163,6 +163,12 @@ and an optional reference can ask for the same, with `#[reference(on_delete = "r
 A reference inside a `Vec` or a struct, like an order line's, is always refused, never
 cleared: there's no field in the row to set to `None`.
 
+Some rows are worth nothing without the row they name: a product's reviews, say, if the shop
+had them. Their reference can say `#[reference(on_delete = "cascade")]`, and then deleting
+the product deletes its reviews too, and whatever cascades from those, all in the one
+transaction. The shop has no such rows. An order isn't one: it must outlive the customer, so
+its reference is cleared instead.
+
 ## Forgetting Their Emails Too
 
 The emails the shop sent a customer are personal data too: their address, and what they

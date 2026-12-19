@@ -26,9 +26,9 @@ impl LiveView<App> for PicturePage {
         ctx: &mut LiveContext<App>,
         params: &Params,
     ) -> Result<Self, Refusal> {
-        let code = params.value("code").to_string();
+        let id: u64 = params.value("id").parse().unwrap_or(0);
         let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
-            tx.get::<Product, _>(&code)
+            tx.get::<Product, _>(&id)
         });
         let Some(product) = read.await.map_err(unavailable)? else {
             return Err(Refusal::not_found(msg!("app-no-such-product")));
@@ -105,10 +105,10 @@ impl PicturePage {
         let db = ctx.state().db.clone();
         let opened = std::fs::File::open(&file.path).map_err(failed)?;
         let uploaded = db.upload_async(opened).await.map_err(failed)?; // <2>
-        let code = self.product.code.clone();
+        let id = self.product.id;
         let saved = db
             .write_async(move |tx| {
-                let found = tx.get::<Product, _>(&code)?;
+                let found = tx.get::<Product, _>(&id)?;
                 let Some(mut product) = found else {
                     let missing = msg!("app-no-such-product");
                     return Err(haplak::db::Error::Refused(missing));

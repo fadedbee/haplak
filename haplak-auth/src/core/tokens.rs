@@ -6,6 +6,8 @@
 //!   (`InviteUsed`), so it registers one user;
 //! - a **reset** carries the user's id and a tag of their current password hash, so any change
 //!   of password (through it, or otherwise) spends it;
+//! - a **password link**, made by an admin, carries the link's number and the same tag, so
+//!   it works once, and not after any other change of password;
 //! - a **confirmation** carries the user's id and a hash of the address, so it confirms only the
 //!   address it was sent to (and the address isn't in the link).
 //!
@@ -21,6 +23,8 @@ use serde_json::json;
 pub const INVITE_SECS: i64 = 7 * 86_400;
 /// How long a reset link works.
 pub const RESET_SECS: i64 = 3_600;
+/// How long an admin's link to choose a password works.
+pub const PASSWORD_LINK_SECS: i64 = 7 * 86_400;
 /// How long a confirmation link works.
 pub const CONFIRM_SECS: i64 = 3 * 86_400;
 
@@ -67,6 +71,29 @@ pub fn read_reset(signer: &Signer, token: &str, now: i64) -> Result<(u64, String
     Ok((id(&v, "u")?, field(&v, "h")?))
 }
 
+/// A link made by an admin: its row's number, and the user it is for.
+pub fn password_link_token(signer: &Signer, link: u64, user: u64, password_hash: &str, now: i64) -> String {
+    signer.sign("auth-password-link", &json!({"l": link, "u": user, "h": hash_tag(password_hash)}), now)
+}
+
+/// The link's number, the user it is for (their id), and the tag of the password hash it was
+/// made for.
+pub fn read_password_link(signer: &Signer, token: &str, now: i64) -> Result<(u64, u64, String), Message> {
+    let v = read(signer, "auth-password-link", token, now, PASSWORD_LINK_SECS)?;
+    Ok((id(&v, "l")?, id(&v, "u")?, field(&v, "h")?))
+}
+
+/// Confirms a recovery address, which a confirmation of the login address can't.
+pub fn recovery_token(signer: &Signer, user: u64, address: &str, now: i64) -> String {
+    signer.sign("auth-recovery", &json!({"u": user, "a": address_tag(address)}), now)
+}
+
+/// The user a recovery address's confirmation is for (their id), and its tag of the address.
+pub fn read_recovery(signer: &Signer, token: &str, now: i64) -> Result<(u64, String), Message> {
+    let v = read(signer, "auth-recovery", token, now, CONFIRM_SECS)?;
+    Ok((id(&v, "u")?, field(&v, "a")?))
+}
+
 pub fn confirm_token(signer: &Signer, user: u64, address: &str, now: i64) -> String {
     signer.sign("auth-confirm", &json!({"u": user, "a": address_tag(address)}), now)
 }
@@ -105,5 +132,14 @@ mod tests {
         assert_eq!(read_confirm(&s, &c, 1_000 + CONFIRM_SECS), Ok((7, address_tag("ann@example.com"))));
         assert!(!c.contains("example.com"), "the address isn't in the link");
         assert!(read_confirm(&s, &format!("{c}x"), 1_100).is_err(), "tampered");
+
+        let l = password_link_token(&s, 3, 7, "$argon2id$one", 1_000);
+        assert_eq!(read_password_link(&s, &l, 1_000 + PASSWORD_LINK_SECS), Ok((3, 7, hash_tag("$argon2id$one"))));
+        assert!(read_password_link(&s, &l, 1_001 + PASSWORD_LINK_SECS).is_err());
+        assert!(read_reset(&s, &l, 1_100).is_err() && read_password_link(&s, &r, 1_100).is_err(), "one isn't the other");
+
+        let c = recovery_token(&s, 7, "ann@example.org", 1_000);
+        assert_eq!(read_recovery(&s, &c, 1_100), Ok((7, address_tag("ann@example.org"))));
+        assert!(read_confirm(&s, &c, 1_100).is_err(), "a recovery address isn't the login address");
     }
 }

@@ -14,7 +14,11 @@
 //! - `POST /join` registers through an invitation, and logs in;
 //! - `POST /account/email` and `/account/email/remove` set or remove the address,
 //!   `POST /confirm-email` confirms it, `POST /forgot` asks for a reset link, and
-//!   `POST /reset` chooses a new password through one, and logs in.
+//!   `POST /reset` chooses a new password through one (or a link an admin made), and logs
+//!   in;
+//! - `POST /account/recovery` and `/account/recovery/remove` set or remove the recovery
+//!   address, and `POST /account/links-seen` notes that the user has been told of the links
+//!   made for them.
 //!
 //! Each checks the form's CSRF token, and is rate limited per client network (or user). A
 //! failure redirects back to the form with `?problem=<code>`, which the page shows (only
@@ -50,6 +54,9 @@ pub fn router<S: HasAuth>(state: Arc<S>, live: &Live<S>) -> Router {
         .route(paths::JOIN, post(join::<S>).route_layer(live.rate_limit("auth-join", &config.register_rates)))
         .route(paths::ACCOUNT_EMAIL, post(set_email::<S>).route_layer(live.rate_limit("auth-email", &config.email_rates)))
         .route(paths::ACCOUNT_EMAIL_REMOVE, post(remove_email::<S>).route_layer(live.rate_limit("auth-email-remove", &config.login_rates)))
+        .route(paths::ACCOUNT_RECOVERY, post(set_recovery::<S>).route_layer(live.rate_limit("auth-email", &config.email_rates)))
+        .route(paths::ACCOUNT_RECOVERY_REMOVE, post(remove_recovery::<S>).route_layer(live.rate_limit("auth-email-remove", &config.login_rates)))
+        .route(paths::LINKS_SEEN, post(links_seen::<S>).route_layer(live.rate_limit("auth-links-seen", &config.login_rates)))
         .route(paths::CONFIRM_EMAIL, post(confirm_email::<S>).route_layer(live.rate_limit("auth-confirm", &config.login_rates)))
         .route(paths::FORGOT, post(forgot::<S>).route_layer(live.rate_limit("auth-forgot", &config.email_rates)))
         .route(paths::RESET, post(reset::<S>).route_layer(live.rate_limit("auth-reset", &config.login_rates)));
@@ -68,6 +75,7 @@ fn problem(r: &Refused) -> &'static str {
         Refused::Invalid(m) if m.key == "auth-identifier-needed" => "identifier",
         Refused::Invalid(m) if m.key == "auth-code-locked" => "code-locked",
         Refused::Invalid(m) if m.key == "auth-username-invalid" => "username",
+        Refused::Invalid(m) if m.key == "auth-recovery-elsewhere" => "elsewhere",
         Refused::InUse => "in-use",
         Refused::Link(m) if m.key == "auth-email-changed" => "changed",
         Refused::Invalid(_) => "invalid",
@@ -420,6 +428,54 @@ async fn remove_email<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMa
         Ok(_) => Redirect::to(&format!("{}?done=email-removed", paths::account())).into_response(),
         Err(r) => back(&paths::account(), problem(&r)),
     }
+}
+
+#[derive(Deserialize)]
+struct RecoveryForm {
+    #[serde(rename = "_csrf_token", default)]
+    csrf: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    current: String,
+}
+
+async fn set_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<RecoveryForm>) -> Response {
+    let auth = state.auth();
+    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
+    if !auth.csrf_valid(&f.csrf) {
+        return back(&paths::account(), "expired");
+    }
+    let Some((lang, base)) = mail_context(auth, &headers) else { return back(&paths::account(), "forbidden") };
+    let client = haplak_view::client_addr(&ext).map(|a| a.ip());
+    match auth.set_recovery(client, &me, &f.current, &f.email, &lang, &base).await {
+        Ok(_) => Redirect::to(&format!("{}?done=email-sent", paths::account())).into_response(),
+        Err(r) => back(&paths::account(), problem(&r)),
+    }
+}
+
+async fn remove_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<RecoveryForm>) -> Response {
+    let auth = state.auth();
+    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
+    if !auth.csrf_valid(&f.csrf) {
+        return back(&paths::account(), "expired");
+    }
+    let lang = mail_context(auth, &headers).map(|(l, _)| l);
+    let client = haplak_view::client_addr(&ext).map(|a| a.ip());
+    match auth.remove_recovery(client, &me, &f.current, lang.as_ref()).await {
+        Ok(_) => Redirect::to(&format!("{}?done=recovery-removed", paths::account())).into_response(),
+        Err(r) => back(&paths::account(), problem(&r)),
+    }
+}
+
+/// The user has read that an admin made a link to their account: not shown again.
+async fn links_seen<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<Logout>) -> Response {
+    let auth = state.auth();
+    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
+    if auth.csrf_valid(&f.csrf) {
+        let _ = auth.saw_links(me.id).await; // shown again, if it couldn't be written
+    }
+    Redirect::to(&auth.config.home).into_response()
 }
 
 #[derive(Deserialize)]

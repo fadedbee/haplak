@@ -12,26 +12,28 @@
 //!   link carries a tag of the current password hash, so it works once (any new password
 //!   spends it), for an hour; choosing a new password ends every session, and logs in (or
 //!   waits for a code, for a user with one: a reset never removes a second factor).
+//!   With `AuthConfig::recovery_addresses`, it goes to the user's recovery address, and
+//!   nowhere else (see [`crate::recovery`]).
 //!
 //! The emails go through haplak-mail's outbox, tagged with the user (`user:42`, so
 //! forgetting them clears the emails too), in the language of the page that asked.
 
-use crate::auth::{Auth, LoginWith, Refused, hash, now_ms};
+use crate::auth::{Auth, LoginWith, Refused, hash};
 use crate::core::checks::{check_password, parse_email};
 use crate::core::models::User;
 use crate::core::paths;
-use crate::core::tokens::{address_tag, confirm_token, hash_tag, read_confirm, read_reset, reset_token};
-use haplak_db::{Committed, Error, Freshness, Tx};
+use crate::core::tokens::{address_tag, confirm_token, hash_tag, read_confirm, read_password_link, read_recovery, read_reset, reset_token};
+use haplak_db::{AgreedTime, Committed, Error, Freshness, Tx};
 use haplak_mail::Mail;
 use haplak_view::core::token::Signer;
 use haplak_view::{Lang, Message, TextTemplate, msg};
 
 #[derive(TextTemplate)]
 #[text_template("mail/confirm.txt")]
-struct ConfirmMail<'a> {
-    name: &'a str,
-    app: &'a str,
-    link: &'a str,
+pub(crate) struct ConfirmMail<'a> {
+    pub name: &'a str,
+    pub app: &'a str,
+    pub link: &'a str,
 }
 
 #[derive(TextTemplate)]
@@ -40,10 +42,6 @@ struct ResetMail<'a> {
     name: &'a str,
     app: &'a str,
     link: &'a str,
-}
-
-fn now_secs() -> i64 {
-    (now_ms() / 1000) as i64
 }
 
 /// A confirmation email, decided before a transaction but for the user's id, which its link
@@ -78,13 +76,14 @@ impl Auth {
         let app = self.config.app_name.clone();
         let subject = lang.t(&msg!("auth-mail-confirm-subject", app = app.as_str()));
         let mail = Mail::new(&address, &subject, "").ok()?;
-        Some(Confirmation { signer: Signer::new(&self.secret), address, base: base.to_string(), app, lang: lang.clone(), now: now_secs(), mail })
+        Some(Confirmation { signer: Signer::new(&self.secret), address, base: base.to_string(), app, lang: lang.clone(), now: self.db.now().unix_secs() as i64, mail })
     }
 
     /// `me` sets their address: unconfirmed until they follow the link it is sent, in
     /// `lang`. It replaces the address they had.
     pub async fn set_email(&self, me: &User, typed: &str, lang: &Lang, base: &str) -> Result<Committed<User>, Refused> {
-        if self.mail.is_none() {
+        // With recovery addresses, the login address is the app's to give.
+        if self.mail.is_none() || self.config.recovery_addresses {
             return Err(Refused::NotAllowed);
         }
         let address = parse_email(typed).map_err(Refused::Invalid)?;
@@ -129,9 +128,13 @@ impl Auth {
         written.map_err(Refused::from_write)
     }
 
-    /// Confirms the address a confirmation link was sent to, if it is still the user's.
+    /// Confirms the address a confirmation link was sent to, if it is still the user's: the
+    /// login address, or a recovery address.
     pub async fn confirm_email(&self, token: &str) -> Result<Committed<User>, Refused> {
-        let (id, c) = read_confirm(&self.signer, token, now_secs()).map_err(Refused::Link)?;
+        if let Ok(recovery) = read_recovery(&self.signer, token, self.db.now().unix_secs() as i64) {
+            return self.confirm_recovery(recovery).await;
+        }
+        let (id, c) = read_confirm(&self.signer, token, self.db.now().unix_secs() as i64).map_err(Refused::Link)?;
         let written = self
             .db
             .write_async(move |tx| {
@@ -155,12 +158,16 @@ impl Auth {
             return Err(Refused::NotAllowed);
         }
         let Some(u) = self.named(who, Freshness::Latest).await.map_err(Refused::Unavailable)? else { return Ok(()) };
-        let email_mode = self.config.login_with == LoginWith::Email;
-        if u.disabled || !(u.email_confirmed || email_mode) {
+        if u.disabled {
             return Ok(());
         }
-        let Some(address) = u.email.clone() else { return Ok(()) };
-        let token = reset_token(&self.signer, u.id, &u.password_hash, now_secs());
+        let address = if self.config.recovery_addresses {
+            self.recovery(u.id).await.map_err(Refused::Unavailable)?.filter(|r| r.confirmed).map(|r| r.address)
+        } else {
+            u.email.clone().filter(|_| u.email_confirmed || self.config.login_with == LoginWith::Email)
+        };
+        let Some(address) = address else { return Ok(()) };
+        let token = reset_token(&self.signer, u.id, &u.password_hash, self.db.now().unix_secs() as i64);
         let link = format!("{base}{}?token={}", paths::reset(), haplak_view::encode(&token));
         let app = &self.config.app_name;
         let text = ResetMail { name: u.name(), app, link: &link }.render_text(lang);
@@ -169,10 +176,14 @@ impl Auth {
         self.db.write_async(move |tx| mail.queue(tx)).await.map(|_| ()).map_err(Refused::Unavailable)
     }
 
-    /// The user a reset link is for, if it may still be used (as this node knows: resetting
-    /// checks again).
+    /// The user a reset link (or an admin's link) is for, if it may still be used (as this
+    /// node knows: resetting checks again).
     pub async fn check_reset(&self, token: &str) -> Result<User, Message> {
-        let (id, tag) = read_reset(&self.signer, token, now_secs())?;
+        if let Ok(link) = read_password_link(&self.signer, token, self.db.now().unix_secs() as i64) {
+            let checked = self.db.read_async(Freshness::Local, move |tx| crate::links::usable(tx, &link)).await;
+            return checked.ok().flatten().map(|(u, _)| u).ok_or_else(|| msg!("auth-link-invalid"));
+        }
+        let (id, tag) = read_reset(&self.signer, token, self.db.now().unix_secs() as i64)?;
         match self.find(id, Freshness::Local).await.ok().flatten() {
             Some(u) if !u.disabled && hash_tag(&u.password_hash) == tag => Ok(u),
             _ => Err(msg!("auth-link-invalid")),
@@ -182,21 +193,32 @@ impl Auth {
     /// Chooses a new password through a reset link: once, for the password the link was
     /// made for. Every session ends; the caller logs this one in (or, for a user with a
     /// second factor, has it wait for a code), for the returned row. In an app that logs in
-    /// by email, following the link also confirms the address it was sent to.
+    /// by email, following the link also confirms the address it was sent to. An admin's
+    /// link ([`Auth::password_link`]) works the same way, and confirms nothing.
     pub async fn reset_password(&self, token: &str, password: &str, confirm: &str) -> Result<Committed<User>, Refused> {
-        let (id, tag) = read_reset(&self.signer, token, now_secs()).map_err(Refused::Link)?;
+        let now = self.db.now().unix_secs() as i64;
+        let link = read_password_link(&self.signer, token, now).ok();
+        let (id, tag) = match &link {
+            Some((_, user, tag)) => (*user, tag.clone()),
+            None => read_reset(&self.signer, token, now).map_err(Refused::Link)?,
+        };
         check_password(password).map_err(Refused::Invalid)?;
         if password != confirm {
             return Err(Refused::Invalid(msg!("auth-passwords-differ")));
         }
         let new_hash = hash(password).await?;
-        let confirms = self.config.login_with == LoginWith::Email;
+        let confirms = self.config.login_with == LoginWith::Email && !self.config.recovery_addresses && link.is_none();
         let written = self
             .db
             .write_async(move |tx| {
                 let mut u: User = tx.get(&id)?.ok_or_else(|| haplak_db::refused("auth-link-invalid"))?;
                 if u.disabled || hash_tag(&u.password_hash) != tag {
                     return Err(haplak_db::refused("auth-link-invalid")); // used, or the password changed
+                }
+                if let Some(l) = &link {
+                    let (_, mut row) = crate::links::usable(tx, l)?.ok_or_else(|| haplak_db::refused("auth-link-invalid"))?;
+                    row.used_at = Some(AgreedTime::on_commit());
+                    tx.update(row)?;
                 }
                 u.password_hash = new_hash.clone();
                 u.session_generation += 1;

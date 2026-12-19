@@ -4,16 +4,24 @@ use haplak::view::Money;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: product
+// ANCHOR: on_sale
 /// A product the shop sells.
-#[haplak::model(table_id = 1, version = 1)] // <1>
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] // <2>
+#[haplak::model(
+    table_id = 1,
+    version = 1,
+    index(name = "on_sale", by = Product::on_sale, key = u64, optional)
+)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Product {
-    /// Its code, on its label and in its address: `brown-betty-4`.
-    #[primary_key] // <3>
+    // ANCHOR_END: on_sale
+    /// Its id, 1, 2, 3: given by the database as it's added.
+    #[primary_key(serial)]
+    pub id: u64,
+    /// Its code, on its label: `brown-betty-4`. No two share one.
+    #[index(unique)]
     pub code: String,
     pub name: String,
     /// Its price, in pence.
-    #[index] // <4>
     pub price_pence: u64,
     /// How many the shop has.
     pub stock: u32,
@@ -31,5 +39,13 @@ impl Product {
     pub fn price(&self) -> Money {
         Money::gbp(self.price_pence as i64)
     }
+
+    // ANCHOR: on_sale_key
+    /// What the `on_sale` index is in order of: the price of a product
+    /// still sold, and nothing for one that isn't.
+    fn on_sale(&self) -> Option<u64> {
+        (!self.discontinued).then_some(self.price_pence)
+    }
+    // ANCHOR_END: on_sale_key
 }
 // ANCHOR_END: price

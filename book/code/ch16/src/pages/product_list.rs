@@ -8,7 +8,7 @@ use crate::components::ProductCard;
 use crate::core::pages::PAGE;
 use crate::core::paths;
 use crate::models::{Product, ProductIndex};
-use haplak::db::{Database, Error, Tx};
+use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ impl ProductList {
     async fn reload(&mut self, db: &Arc<Database>) {
         let want = self.shown + 1;
         let read = db.read_async(Freshness::Local, move |tx| {
-            still_sold(tx, .., want)
+            tx.first_n_by(ProductIndex::on_sale, .., want)
         });
         if let Ok(mut rows) = read.await.map_err(unavailable) {
             self.more = rows.len() > self.shown;
@@ -100,26 +100,4 @@ impl ProductList {
         format!("{}?shown={}", paths::products(), self.shown + PAGE) // <2>
     }
     // ANCHOR_END: reload
-}
-
-/// The first `want` products still sold (or more) whose price is in
-/// `prices`, cheapest first: it reads on past discontinued ones until it
-/// has enough, or there are no more.
-pub(crate) fn still_sold(
-    tx: &mut Tx,
-    prices: impl std::ops::RangeBounds<u64> + Clone,
-    want: usize,
-) -> Result<Vec<Product>, Error> {
-    let mut ask = want;
-    loop {
-        let index = ProductIndex::price_pence;
-        let rows = tx.first_n_by(index, prices.clone(), ask)?;
-        let ended = rows.len() < ask;
-        let sold: Vec<Product> =
-            rows.into_iter().filter(|p| !p.discontinued).collect();
-        if ended || sold.len() >= want {
-            return Ok(sold);
-        }
-        ask = ask.saturating_mul(2);
-    }
 }

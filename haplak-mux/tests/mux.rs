@@ -25,13 +25,13 @@ fn test_dir(what: &str) -> PathBuf {
 }
 
 /// A block of ten ports, free now: the peer and DNS ports for TCP and UDP, HTTP and HTTPS
-/// for TCP.
+/// for TCP, and the first claimed port's.
 fn free_block() -> u16 {
     let mut seed = std::process::id() as u64 * 7919 + Instant::now().elapsed().subsec_nanos() as u64;
     loop {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let base = 40000 + (seed >> 33) as u16 % 2000 * 10;
-        let tcp: Vec<_> = (0..4).map(|n| TcpListener::bind(("127.0.0.1", base + n))).collect();
+        let tcp: Vec<_> = (0..5).map(|n| TcpListener::bind(("127.0.0.1", base + n))).collect();
         let udp: Vec<_> = [0, 3].iter().map(|n| UdpSocket::bind(("127.0.0.1", base + n))).collect();
         if tcp.iter().all(Result::is_ok) && udp.iter().all(Result::is_ok) {
             return base;
@@ -258,6 +258,45 @@ async fn two_apps_share_a_host_behind_the_mux() {
 
     shop.stop().await.unwrap();
     blog.stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A port claimed whole (a mail server's 25) goes to the app that claims it, by port alone,
+/// with a PROXY header, so the app sees the client's own address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_port_claimed_whole_goes_to_its_app() {
+    let dir = test_dir("ports");
+    std::fs::write(dir.join("secret"), "a test secret, long enough to sign with").unwrap();
+    let base = free_block();
+    let mut mail = config(&dir, "mail", "mail.test", base, None);
+    mail.ports.insert(25, format!("127.0.0.1:{}", base + 4).parse().unwrap());
+    let route = install_route(&dir.join("routes"), &mail);
+    assert_eq!(route.block().len(), 20);
+    // Its "SMTP" says who it thinks the client is.
+    let router = |ctx: &haplak::Context| {
+        let at = ctx.config.port_addr(25).expect("claimed");
+        ctx.serve_tcp(at, haplak::TcpLimits { total: 10, per_network: 10 }, |mut stream, client| async move {
+            let _ = stream.write_all(format!("220 you are {client}\r\n").as_bytes()).await;
+        })?;
+        Ok(Router::new())
+    };
+    let running = haplak::App::new(Models::new()).start(mail, router).await.unwrap();
+
+    let mut config = mux_config(&dir);
+    config.listen_ports.insert(25, "127.0.0.1:0".parse().unwrap());
+    let listeners = Listeners::bind(&config).unwrap();
+    let port_25 = listeners.ports[0].1.local_addr().unwrap();
+    tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
+    // From another loopback address, as from another host.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let mut s = socket.connect(port_25).await.unwrap();
+    let me = s.local_addr().unwrap();
+    let mut said = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_string(&mut said)).await;
+    assert_eq!(said, format!("220 you are {me}\r\n"));
+    assert_eq!(me.ip().to_string(), "127.0.0.2");
+    running.stop().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

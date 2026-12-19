@@ -37,6 +37,12 @@ haplak_view::routes! {
     account_email = "/account/email",
     /// Removing the email address (posted).
     account_email_remove = "/account/email/remove",
+    /// Setting the recovery address (posted, from the account page).
+    account_recovery = "/account/recovery",
+    /// Removing the recovery address (posted).
+    account_recovery_remove = "/account/recovery/remove",
+    /// The user has read about a link an admin made to their account (posted).
+    links_seen = "/account/links-seen",
     /// Confirming an address, from the link sent to it: the page, and where it posts.
     confirm_email = "/confirm-email",
     /// Asking for a reset link: the page, and where its form posts.

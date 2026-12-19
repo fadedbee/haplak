@@ -1,0 +1,19 @@
+[package]
+name = "haplak-pop3"
+version = "0.1.0"
+edition.workspace = true
+description = "POP3 for servers: the protocol as a pure state machine, with a thin tokio driver, and storage left to the caller"
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+keywords = ["pop3", "email", "server"]
+categories = ["email", "network-programming"]
+
+[dependencies]
+base64 = "0.22"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

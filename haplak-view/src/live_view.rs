@@ -47,6 +47,8 @@ pub enum Nav {
     Navigate(String),
     /// The same view, at another URL (it sees it in `handle_params`).
     Patch(String),
+    /// As `Patch`, taking the place of the current URL in the browser's history.
+    Replace(String),
     /// A full page load.
     Redirect(String),
 }
@@ -111,11 +113,13 @@ pub struct LiveContext<S> {
     pub(crate) limits: Option<Arc<crate::rate::Limits>>,
     /// Who rate limits count against.
     pub(crate) who: crate::core::rate::Who,
+    /// Events for the page's hooks, sent with the next render.
+    pub(crate) events: Vec<(String, serde_json::Value)>,
 }
 
 impl<S> LiveContext<S> {
     pub(crate) fn new(state: Arc<S>, session: Session, url: String, flash: Flash, lang: Lang, mailbox: Option<Mailbox>) -> Self {
-        LiveContext { state, session, connected: mailbox.is_some(), url, flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::core::rate::Who::Unknown }
+        LiveContext { state, session, connected: mailbox.is_some(), url, flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::core::rate::Who::Unknown, events: Vec::new() }
     }
 
     /// For tests of views: a connected context with no socket behind it.
@@ -234,12 +238,32 @@ impl<S> LiveContext<S> {
         self.title = Some(title.into());
     }
 
+    /// Sends `event`, with `payload`, to the page's hooks (their `handleEvent`, in JavaScript),
+    /// with the next render. A hook is JavaScript the app registers on `window.HaplakHooks`
+    /// for elements with `phx-hook` (see the README).
+    pub fn push_event(&mut self, event: impl Into<String>, payload: serde_json::Value) {
+        self.events.push((event.into(), payload));
+    }
+
+    /// The events pushed and not yet sent (for tests of views).
+    pub fn take_events(&mut self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut self.events)
+    }
+
     pub fn push_navigate(&mut self, to: impl Into<String>) {
         self.nav = Some(Nav::Navigate(to.into()));
     }
 
     pub fn push_patch(&mut self, to: impl Into<String>) {
         self.nav = Some(Nav::Patch(to.into()));
+    }
+
+    /// As [`push_patch`](LiveContext::push_patch), but the new URL takes the place of the
+    /// current one in the browser's history, so "back" doesn't visit each in turn: for a URL
+    /// that follows what is being done (a draft saved as it is typed, a filter as it is
+    /// moved).
+    pub fn replace_patch(&mut self, to: impl Into<String>) {
+        self.nav = Some(Nav::Replace(to.into()));
     }
 
     pub fn redirect(&mut self, to: impl Into<String>) {

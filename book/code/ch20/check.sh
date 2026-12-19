@@ -83,14 +83,14 @@ expect "ann registers on node 0" "$(post 0 /register "$ann" username=ann \
     'password=correct horse' 'confirm=correct horse')" "/"
 expect "and is logged in on node 1" "$(get 1 / "$ann")" "Logged in as ann"
 expect "ann puts a towel in her basket on node 1" \
-    "$(post 1 /basket/add "$ann" code=linen-tea-towel)" "/basket"
+    "$(post 1 /basket/add "$ann" product=8)" "/basket"
 expect "her basket, on node 2" \
     "$(get 2 /basket "$ann")" "1 × Linen tea towel"
 order=$(check_out 2 "$ann")
 expect "ann checks out on node 2" "$order" "/orders/"
 expect "her order" "$(get 2 "$order" "$ann")" "Thank you for your order"
 expect "the API counts the towel sold" \
-    "$(get 0 /api/products/linen-tea-towel)" '"stock":19'
+    "$(get 0 /api/products/8)" '"stock":19'
 sleep 2
 sent=$(grep -h 'to ann@example.com' "$HAPLAK_DEV"/n*.log | wc -l)
 expect "one node sent her confirmation" "$(echo $sent)" "1"
@@ -102,14 +102,14 @@ expect "with node 1 down, bob registers on node 0" \
     "$(post 0 /register "$bob" username=bob \
         'password=correct horse' 'confirm=correct horse')" "/"
 expect "and takes a towel on node 2" \
-    "$(post 2 /basket/add "$bob" code=linen-tea-towel)" "/basket"
+    "$(post 2 /basket/add "$bob" product=8)" "/basket"
 ./run.sh start 1 >/dev/null
 serving 1
-expect "node 1 caught up" "$(get 1 /products/linen-tea-towel)" "18 in stock"
+expect "node 1 caught up" "$(get 1 /products/8)" "18 in stock"
 # ANCHOR_END: outage
 
 # ANCHOR: discontinue
-book=baking-at-home # one on the shelf, and in no basket
+book=6 # "Baking at Home": one on the shelf, and in no basket
 expect "the sitemap lists the book" \
     "$(get 1 /sitemap.xml)" "/products/$book<"
 # The first user, admin: the node that made it logged its password.
@@ -119,7 +119,7 @@ password=$(sed -n 's/.*first user, admin, with password \([^ ]*\).*/\1/p' \
 expect "the admin logs in on node 0" \
     "$(post 0 /login "$admin" username=admin "password=$password")" "/"
 expect "and discontinues it" \
-    "$(live 0 "$admin" discontinue_a_product CHECK_CODE=$book)" \
+    "$(live 0 "$admin" discontinue_a_product CHECK_PRODUCT=$book)" \
     "discontinued $book"
 for i in 0 1 2; do
     expect "it has left the catalogue on node $i" "$(gone $i $book)" "gone"

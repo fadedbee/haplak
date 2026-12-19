@@ -16,6 +16,9 @@
 //! that, a node two minutes fast would take its own clock for the cluster's.
 //! Without a quorum it couldn't have anything decided anyway.
 //!
+//! This node's clock is its system clock, read again as the node runs: when
+//! a time service sets it right, the node follows ([`Clocks::stepped`]).
+//!
 //! Pure: the caller passes every clock reading in.
 
 use super::types::{quorum, NodeId};
@@ -61,18 +64,36 @@ impl Clocks {
         self.peers[i] = Some(Sample { offset_ms, at_ms: mine_ms });
     }
 
+    /// This node's clock was set forward by `by_ms` (back, if negative): the
+    /// peers' clocks are that much less far ahead of it, and what was heard
+    /// was heard that much later by it.
+    pub fn stepped(&mut self, by_ms: i64) {
+        for s in self.peers.iter_mut().flatten() {
+            s.offset_ms -= by_ms;
+            s.at_ms = s.at_ms.saturating_add_signed(by_ms);
+        }
+    }
+
     /// What to add to this node's clock (`mine_ms`) for cluster time: the
     /// median of its own offset (0) and those heard in the last
     /// [`MAX_AGE_MS`] (with an even count, the mean of the middle two).
     /// `None` until it has heard enough peers to make a quorum with itself.
     pub fn offset_ms(&self, mine_ms: u64) -> Option<i64> {
-        let mut offsets: Vec<i64> = self
-            .peers
-            .iter()
-            .flatten()
-            .filter(|s| mine_ms.saturating_sub(s.at_ms) <= MAX_AGE_MS)
-            .map(|s| s.offset_ms)
-            .collect();
+        self.median(|s| mine_ms.saturating_sub(s.at_ms) <= MAX_AGE_MS)
+    }
+
+    /// The best guess at [`Clocks::offset_ms`]: that, or, once a quorum's clocks are no
+    /// longer fresh, the median of the last heard, however old (a clock set meanwhile is
+    /// allowed for, by [`Clocks::stepped`]). `None` until a quorum has ever been heard. For
+    /// telling the time, never for proposing.
+    pub fn last_offset_ms(&self, mine_ms: u64) -> Option<i64> {
+        self.offset_ms(mine_ms).or_else(|| self.median(|_| true))
+    }
+
+    /// The median of this node's own offset (0) and the peers' that `counts`; `None` if
+    /// they aren't a quorum.
+    fn median(&self, counts: impl Fn(&Sample) -> bool) -> Option<i64> {
+        let mut offsets: Vec<i64> = self.peers.iter().flatten().filter(|s| counts(s)).map(|s| s.offset_ms).collect();
         offsets.push(0);
         if offsets.len() < quorum(self.peers.len()) {
             return None;
@@ -81,6 +102,12 @@ impl Clocks {
         let mid = offsets.len() / 2;
         Some(if offsets.len() % 2 == 1 { offsets[mid] } else { (offsets[mid - 1] + offsets[mid]) / 2 })
     }
+}
+
+/// Cluster time, when this node's clock reads `mine_ms` and is `offset_ms` from it (`None`:
+/// not yet known, so its own clock is the best there is).
+pub fn cluster_ms(mine_ms: u64, offset_ms: Option<i64>) -> u64 {
+    mine_ms.saturating_add_signed(offset_ms.unwrap_or(0))
 }
 
 /// Whether a node whose clock is `offset_ms` from cluster time (`None`:
@@ -92,9 +119,6 @@ pub fn in_step(offset_ms: Option<i64>) -> bool {
 /// Whether a node's clock is known to be out of step (more than [`GUARD_MS`] away).
 pub fn out_of_step(offset_ms: Option<i64>) -> bool {
     offset_ms.is_some_and(|o| o.abs() > GUARD_MS)
-}
-
-impl Clocks {
 }
 
 #[cfg(test)]
@@ -141,6 +165,48 @@ mod tests {
         // Sent at 1000 on the peer's clock, which equals ours; it took 40 ms.
         c.heard(1, T + 1_000, T + 1_040, 40);
         assert_eq!(c.offset_ms(T + 1_040), Some(0), "the mean of 0 and 0");
+    }
+
+    #[test]
+    fn a_clock_set_right_is_in_step_at_once() {
+        // This node started with its clock 67 s fast; the others are right.
+        let mut c = Clocks::new(0, 5);
+        for peer in 1..5 {
+            c.heard(peer, T, T + 67_000, 0);
+        }
+        assert_eq!(c.offset_ms(T + 67_000), Some(-67_000));
+        assert!(out_of_step(c.offset_ms(T + 67_000)));
+        // Set back by 67 s: in step with no need to hear anyone again.
+        c.stepped(-67_000);
+        assert_eq!(c.offset_ms(T), Some(0));
+        // What was heard isn't forgotten early or kept too long for it.
+        assert_eq!(c.offset_ms(T + MAX_AGE_MS), Some(0));
+        assert_eq!(c.offset_ms(T + MAX_AGE_MS + 1), None);
+        // And a right clock set wrong is out of step at once.
+        c.stepped(90_000);
+        assert_eq!(c.offset_ms(T + 90_000), Some(-90_000));
+    }
+
+    #[test]
+    fn cluster_time_is_this_clock_corrected() {
+        assert_eq!(cluster_ms(T, None), T, "not yet known");
+        assert_eq!(cluster_ms(T, Some(0)), T);
+        assert_eq!(cluster_ms(T, Some(40)), T + 40);
+        assert_eq!(cluster_ms(T + 120_000, Some(-120_000)), T, "two minutes fast");
+        assert_eq!(cluster_ms(5, Some(-10)), 0);
+    }
+
+    #[test]
+    fn the_last_correction_is_kept_without_a_quorum() {
+        let mut c = Clocks::new(0, 3);
+        assert_eq!(c.last_offset_ms(T), None, "nobody heard yet");
+        c.heard(1, T, T + 67_000, 0);
+        c.heard(2, T, T + 67_000, 0);
+        let later = T + 67_000 + MAX_AGE_MS + 1;
+        assert_eq!((c.offset_ms(later), c.last_offset_ms(later)), (None, Some(-67_000)));
+        // This node's clock is then set right: the correction goes with it.
+        c.stepped(-67_000);
+        assert_eq!(c.last_offset_ms(later - 67_000), Some(0));
     }
 
     #[test]

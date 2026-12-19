@@ -10,7 +10,7 @@
   {t("app-search-found", count = @found.len())}
 </p>
 <ul class="products">
-  <li :for={p <- &@found} :key={p.code.clone()}>
+  <li :for={p <- &@found} :key={p.id}>
     <.product_card product={p}/>
   </li>
 </ul>

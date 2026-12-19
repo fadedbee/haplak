@@ -547,6 +547,9 @@ pub fn run_with<A: App>(cfg: &SimConfig, app: &mut A) -> SimReport {
                 if n.disk.inc == inc
                     && let Some(core) = n.core.as_mut()
                 {
+                    if h.cfg.clocks_set_ms != 0 && at >= h.cfg.clocks_set_ms {
+                        n.link.set_wall(at * 1000, (EPOCH_MS + at) * 1000);
+                    }
                     core.set_clock(n.link.epoch_ms(), n.link.clock_offset_ms(at * 1000));
                     let outs = core.on_tick(at);
                     h.held.extend(core.quorum_floor());

@@ -1,6 +1,6 @@
 [package]
 name = "haplak-mail"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "Email for apps on haplak-db: an outbox of rows, each email sent by one node of the cluster, over SMTP"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ cli = ["dep:clap"]
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"], optional = true }
-haplak-db = { path = "../haplak-db", version = "0.1.0" }
+haplak-db = { path = "../haplak-db", version = "0.2.0" }
 getrandom = "0.3"
 lettre = { version = "0.11.22", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
 serde = { version = "1.0.229", features = ["derive"] }

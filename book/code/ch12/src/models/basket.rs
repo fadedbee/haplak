@@ -1,7 +1,7 @@
 //! A visitor's basket.
 
 use super::Product;
-use haplak::db::Ref;
+use haplak::db::{ClusterTime, Ref};
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: basket
@@ -14,9 +14,9 @@ pub struct Basket {
     #[primary_key]
     pub id: String,
     pub lines: Vec<Line>,
-    /// When it last changed, in ms since 1970, by the clock of the node
-    /// that changed it: so a basket left alone can be emptied.
-    pub changed_ms: u64,
+    /// When it's emptied, if it's left alone until then.
+    #[deadline]
+    pub empty_at: ClusterTime,
 }
 
 /// So many of one product.

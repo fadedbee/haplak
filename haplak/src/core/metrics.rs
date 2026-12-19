@@ -40,7 +40,7 @@ pub fn render(status: &Status, health: &Health, db_bytes: Option<u64>, responses
     metric("snapshots_installed_total", "counter", "Snapshots of another node's database installed since this node started.", &one(status.snapshots_installed as f64));
     metric("frames_dropped_total", "counter", "Large frames dropped because a node's queue was full.", &one(status.dropped_large as f64));
     if let Some(ms) = status.clock_offset_ms {
-        metric("clock_offset_seconds", "gauge", "How far this node's clock is from the cluster's.", &one(ms as f64 / 1e3));
+        metric("clock_offset_seconds", "gauge", "How far this node's clock is behind the cluster's (negative: ahead of it).", &one(ms as f64 / 1e3));
     }
     metric("clock_in_step", "gauge", "1 if this node's clock is within a minute of the cluster's.", &one(flag(status.clock_in_step)));
     metric("digests_agree", "gauge", "1 if this node's database agrees with every other node's it has heard.", &one(flag(status.digests == Verdict::Agree)));

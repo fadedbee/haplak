@@ -230,6 +230,10 @@ pub struct SimConfig {
     /// (comma-separated; missing ones are right).
     #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
     pub clock_skew_ms: Vec<i64>,
+    /// When every clock is set right, in ms from the start, as a time
+    /// service would while the nodes run (0: never).
+    #[arg(long, default_value_t = 0)]
+    pub clocks_set_ms: u64,
     /// Nodes whose application publishes wrong state digests (a fault for
     /// the digests to catch), by node id, comma-separated.
     #[arg(long, value_delimiter = ',')]
@@ -270,6 +274,7 @@ impl Default for SimConfig {
             encrypt: false,
             items_every: 3,
             clock_skew_ms: Vec::new(),
+            clocks_set_ms: 0,
             corrupt_digests: Vec::new(),
             compact_every: 40,
             keep_slots: 10,
@@ -750,6 +755,25 @@ mod tests {
             let (lo, hi) = r.stamps.expect("slots were decided");
             let end = (END_MS + drain) as i64;
             assert!(lo >= 0 && hi <= end, "stamps {lo}..{hi} ms after the start");
+        }
+    }
+
+    /// A clock set right while its node runs brings the node back in step,
+    /// and every slot is still stamped with true time.
+    #[test]
+    fn a_clock_set_right_brings_its_node_back_in_step() {
+        for (seed, encrypt) in [(1, false), (2, true), (3, false)] {
+            let wrong = SimConfig { seed, encrypt, clock_skew_ms: vec![0, -20_000, 120_000], ..SimConfig::default() };
+            let last = |r: &SimReport| r.clock_changes.iter().rev().find(|c| c.0 == 2).map(|c| c.1);
+            assert_eq!(last(&check(wrong.clone())), Some(false), "left wrong, it stays out of step");
+            let drain = wrong.drain_ms;
+            // Before the kills, and after them (node 2 is down from 5 s to 10 s).
+            for clocks_set_ms in [4_000, 15_000] {
+                let r = check(SimConfig { clocks_set_ms, ..wrong.clone() });
+                assert_eq!(last(&r), Some(true), "set at {clocks_set_ms} ms: {:?}", r.clock_changes);
+                let (lo, hi) = r.stamps.expect("slots were decided");
+                assert!(lo >= 0 && hi <= (END_MS + drain) as i64, "stamps {lo}..{hi} ms after the start");
+            }
         }
     }
 

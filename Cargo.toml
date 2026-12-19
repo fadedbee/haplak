@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 # tools/ holds other projects' checkouts (tools/redb, tools/native_db), each its own
-# workspace. The creator's starters and the book's stages are crates of their own, each
+# workspace. The creator's starters, the book's stages and mailcluster are crates of their own, each
 # built alone, so the main workspace stays quick to build and test.
-exclude = ["tools", "haplak-cli/starters", "book/code"]
-members = ["haplak-consensus", "haplak-tls", "haplak-message", "haplak-view", "haplak-view-macros", "haplak-db", "haplak-db-macros", "haplak-export", "haplak-auth", "haplak-mail", "haplak-demo", "haplak", "haplak/test-app", "haplak-config", "haplak-cli", "haplak-mux"]
+exclude = ["tools", "haplak-cli/starters", "book/code", "mailcluster", "shop"]
+members = ["haplak-consensus", "haplak-tls", "haplak-message", "haplak-view", "haplak-view-macros", "haplak-db", "haplak-db-macros", "haplak-export", "haplak-auth", "haplak-mail", "haplak-demo", "haplak", "haplak/test-app", "haplak-config", "haplak-cli", "haplak-mux", "haplak-smtp", "haplak-imap", "haplak-pop3", "haplak-jmap"]
 
 [workspace.package]
 edition = "2024"

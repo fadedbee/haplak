@@ -174,6 +174,33 @@ fn txt(m: &Message) -> Vec<String> {
     v
 }
 
+/// Records the application sets are served by the node they're set on, until
+/// they're replaced; a DKIM key's worth of text needs TCP, or EDNS.
+#[test]
+fn application_records_are_served_until_replaced() {
+    use haplak_consensus::AppRecord;
+    use haplak_consensus::core::dns::wire::{TYPE_MX, TYPE_TXT};
+    let dir = std::env::temp_dir().join(format!("haplak-consensus-dns-test-app-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (cfgs, dns) = configs(&dir);
+    let node = haplak_consensus::spawn(cfgs[0].clone()).unwrap();
+    let key = format!("v=DKIM1; k=rsa; p={}", "A".repeat(700));
+    let selector = "hkr1._domainkey.example.org";
+    node.set_records(&[AppRecord::mx("", 300, 10, "www.cluster.example.com"), AppRecord::txt(selector, 300, &key)]).unwrap();
+    let mx = udp(dns[0], "cluster.example.com", TYPE_MX);
+    assert!(matches!(&mx.answers[0].data, RData::Mx { preference: 10, exchange } if exchange.to_string() == "www.cluster.example.com"));
+    let owner = format!("{selector}.cluster.example.com");
+    assert!(udp(dns[0], &owner, TYPE_TXT).header.tc);
+    assert_eq!(txt(&tcp(dns[0], &[(&owner, TYPE_TXT)])[0]), [key.clone()]);
+    // A bad set changes nothing; a good one replaces everything.
+    assert!(node.set_records(&[AppRecord::txt("a..b", 5, "x")]).is_err());
+    assert_eq!(udp(dns[0], "cluster.example.com", TYPE_MX).answers.len(), 1);
+    node.set_records(&[]).unwrap();
+    assert_eq!(udp(dns[0], &owner, TYPE_TXT).rcode(), haplak_consensus::core::dns::wire::NXDOMAIN);
+    node.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each node sets its own records; every node's DNS serves all of them, a
 /// restarted node gets them again, and clearing withdraws them everywhere.
 #[test]
