@@ -15,9 +15,18 @@ pub const EVENT: u32 = 3;
 /// Slot times in these tests start here (an agreed time is from 2001 or later).
 pub const EPOCH_MS: u64 = 1_700_000_000_000;
 
+/// Items' `n` is summed over the table (`n`) and by tag (`n_by_tag`).
 pub fn schema() -> Schema {
-    Schema::new().model(ITEM, "Item", 1, &[("tag", false)]).model(USER, "User", 1, &[("email", true)]).model(EVENT, "Event", 1, &[("at", false)])
+    Schema::new()
+        .model(ITEM, "Item", 1, &[("tag", false)])
+        .model(USER, "User", 1, &[("email", true)])
+        .model(EVENT, "Event", 1, &[("at", false)])
+        .sum(ITEM, "n", None)
+        .sum(ITEM, "n_by_tag", Some("tag"))
 }
+
+/// The item sums' names, with the group each total of `n_by_tag` may have.
+pub const ITEM_SUMS: [&str; 2] = ["n", "n_by_tag"];
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Item {
@@ -158,6 +167,18 @@ pub fn run<S: Snapshot>(program: &[Op], snap: &S) -> Result<Option<Envelope>, Ra
             }
         }
     }
+    // Each item written gives its value for both sums, as the typed layer does.
+    let items: Vec<(haplak_db::Key, i64)> = t
+        .written()
+        .filter(|(m, _, _)| *m == ITEM)
+        .map(|(_, k, r)| match &r.value {
+            Value::Json(s) => (k.clone(), serde_json::from_str::<Item>(s).unwrap().n),
+            _ => unreachable!(),
+        })
+        .collect();
+    for (k, n) in items {
+        t.declare_sums(ITEM, k, ITEM_SUMS.iter().map(|s| (s.to_string(), haplak_db::Amount::from(n))).collect());
+    }
     Ok(t.finish())
 }
 
@@ -177,6 +198,18 @@ pub fn contents<S: Snapshot>(s: &S) -> Vec<String> {
             assert_eq!(s.key_count(m, i, key), entries.iter().filter(|(k, _)| k == key).count() as u64, "{m} {i} {key:?}");
         }
         out.push(format!("{m} {i} {entries:?}"));
+        // Each key with its count, as the store keeps them, and a page of them.
+        let groups = s.index_groups(m, i, &KeyRange::all(), usize::MAX);
+        assert_eq!(groups.iter().map(|(_, n)| *n as usize).sum::<usize>(), entries.len(), "{m} {i}");
+        assert_eq!(s.index_groups(m, i, &KeyRange::all(), 2), groups.iter().take(2).cloned().collect::<Vec<_>>(), "{m} {i}");
+        out.push(format!("{m} {i} groups {groups:?}"));
+    }
+    for sum in ITEM_SUMS {
+        let totals = s.sum_groups(ITEM, sum, &KeyRange::all(), usize::MAX);
+        for (group, total) in &totals {
+            assert_eq!(s.sum_total(ITEM, sum, group), *total, "{sum} {group:?}");
+        }
+        out.push(format!("sum {sum} {totals:?}"));
     }
     out
 }

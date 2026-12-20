@@ -69,6 +69,16 @@ fn identifier_label(mode: LoginWith) -> Message {
     }
 }
 
+/// The login form's problem when the identifier or password is wrong, naming what the mode
+/// asks for (so an app that logs in by address doesn't invite a bare name).
+fn login_wrong(mode: LoginWith) -> Message {
+    match mode {
+        LoginWith::Username => msg!("auth-login-wrong"),
+        LoginWith::Email => msg!("auth-login-wrong-email"),
+        LoginWith::Either => msg!("auth-login-wrong-either"),
+    }
+}
+
 #[derive(Template)]
 #[template("login.heex")]
 pub struct LoginLive {
@@ -89,7 +99,11 @@ impl<S: HasAuth> LiveView<S> for LoginLive {
         let auth = ctx.state().auth();
         let (open_signup, mail) = (auth.signups_open(), auth.mail_enabled());
         let label = ctx.t(&identifier_label(auth.config.login_with));
-        Ok(LoginLive { form: form_with_problem(params), trigger: false, csrf: ctx.csrf_token().to_string(), open_signup, mail, label })
+        let mut form = form_with_problem(params);
+        if params.value("problem") == "wrong" {
+            form.set_problem(login_wrong(auth.config.login_with));
+        }
+        Ok(LoginLive { form, trigger: false, csrf: ctx.csrf_token().to_string(), open_signup, mail, label })
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
@@ -102,7 +116,7 @@ impl<S: HasAuth> LiveView<S> for LoginLive {
         match ctx.state().auth().attempt_login(client, &who, &password).await {
             // The plain post checks again, and sets the cookie (or asks for a code).
             Ok(Login::Ok(_)) | Ok(Login::NeedsCode(_)) => self.trigger = true,
-            Ok(Login::Wrong) => self.form.set_problem(msg!("auth-login-wrong")),
+            Ok(Login::Wrong) => self.form.set_problem(login_wrong(ctx.state().auth().config.login_with)),
             Ok(Login::LockedOut) => self.form.set_problem(msg!("auth-locked-out")),
             Ok(Login::Disabled) => self.form.set_problem(msg!("auth-disabled")),
             Ok(Login::CodeUnavailable) => self.form.set_problem(msg!("auth-2fa-unavailable")),

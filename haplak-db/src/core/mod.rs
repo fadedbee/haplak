@@ -18,6 +18,7 @@
 //! * [`rowcodec`]: how a stored row is laid out as bytes;
 //! * [`upgrade`]: what would happen to the data if other code opened it.
 
+pub mod amount;
 pub mod apply;
 pub mod console;
 pub mod deadline;

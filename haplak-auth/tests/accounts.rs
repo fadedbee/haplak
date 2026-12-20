@@ -66,6 +66,12 @@ async fn an_app_that_logs_in_by_email() {
     assert_eq!(r.location(), Some("/"), "{}", r.body);
     assert!(http(n[0], "GET", "/register", None, &[]).await.unwrap().body.contains("name=\"email\""));
     assert_eq!(post(n[1], "/login", &[("username", "ann@example.com"), ("password", "correct horse")]).await.location(), Some("/"));
+    // A wrong login names the address, not a username: live, and after a failed plain post.
+    let mut c = haplak_view::testing::LiveClient::connect(n[2], "/login", None).await.unwrap();
+    c.submit("login", &[("username", "ann"), ("password", "correct horse")]).await.unwrap();
+    assert!(c.html().contains("Wrong email address or password."), "{}", c.html());
+    assert_eq!(post(n[2], "/login", &[("username", "ann"), ("password", "correct horse")]).await.location(), Some("/login?problem=wrong"));
+    assert!(http(n[2], "GET", "/login?problem=wrong", None, &[]).await.unwrap().body.contains("Wrong email address or password."));
     // A confirmation link was sent; unconfirmed, a reset still goes to the login address.
     for _ in 0..100 {
         if !memory.sent().is_empty() {

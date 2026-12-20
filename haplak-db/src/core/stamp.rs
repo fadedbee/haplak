@@ -123,7 +123,7 @@ mod tests {
     const T: u64 = 1_764_000_000_000;
 
     fn put(value: Value, indexes: Vec<IndexKey>, stamps: Stamps) -> Write {
-        Write::Put { model: 1, key: 1u32.to_key(), value, indexes, model_version: 1, items: vec![], stamps }
+        Write::Put { model: 1, key: 1u32.to_key(), value, indexes, model_version: 1, items: vec![], stamps, sums: Default::default() }
     }
 
     #[test]

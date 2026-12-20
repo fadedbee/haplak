@@ -7,6 +7,7 @@ use common::{free_port, single_node, temp_dir, Rng};
 use haplak_db::core::memstore::MemStore;
 use haplak_db::core::store::{Snapshot, Store};
 use haplak_db::store_redb::{RedbSnapshot, RedbStore};
+use haplak_db::core::envelope::End;
 use haplak_db::{apply, Database, DbConfig, EntryRange, Error, Event, Freshness, IndexKey, Key, KeyRange, Models, RawTx, Schema, ToKey, Value};
 use redb::backends::InMemoryBackend;
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,23 @@ fn a_scan_between_any_two_entries_is_the_sorted_entries_between_them() {
             part_way += usize::from(from.as_ref().is_some_and(|f| all.iter().any(|e| e.0 == f.0 && e < f) && all.iter().any(|e| e.0 == f.0 && e >= f)));
             let what = format!("round {round}: {range:?}, {limit}");
             assert_eq!(mem.index_scan_first(ITEM, "tag", &range, limit), expect(all.clone(), false), "{what}");
+            // As the applier reads them, to check an edge.
+            let check = db.begin_write().unwrap();
+            {
+                let store = RedbStore::new(&check);
+                for (end, last) in [(End::First, false), (End::Last, true)] {
+                    assert_eq!(Store::edge_entries(&mem, ITEM, "tag", &range, end, limit), expect(all.clone(), last), "{what}, {end:?}");
+                    assert_eq!(store.edge_entries(ITEM, "tag", &range, end, limit), expect(all.clone(), last), "{what}, {end:?}");
+                    let mut rows: Vec<Key> = mem.scan(ITEM, &keys).into_iter().map(|(k, _)| k).collect();
+                    if last {
+                        rows.reverse();
+                    }
+                    rows.truncate(limit);
+                    assert_eq!(Store::edge_keys(&mem, ITEM, &keys, end, limit), rows, "{what}, {end:?}");
+                    assert_eq!(store.edge_keys(ITEM, &keys, end, limit), rows, "{what}, {end:?}");
+                }
+            }
+            check.abort().unwrap();
             assert_eq!(disk.index_scan_first(ITEM, "tag", &range, limit), expect(all.clone(), false), "{what}");
             assert_eq!(mem.index_scan_last(ITEM, "tag", &range, limit), expect(all.clone(), true), "{what}");
             assert_eq!(disk.index_scan_last(ITEM, "tag", &range, limit), expect(all, true), "{what}");
@@ -189,4 +207,59 @@ fn every_row_is_on_one_page_though_most_share_a_key() {
     assert_eq!((runs, seen.value), (2, vec![7, 10]));
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_cheapest_and_a_page_conflict_only_with_what_they_saw() {
+    let dir = temp_dir("edges");
+    let models = Models::new().define::<Product>().unwrap().define::<Note>().unwrap();
+    let db = Database::open(single_node(&dir, free_port()), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap();
+    let product = |id, price, shop: &str| Product { id, price, shop: shop.into() };
+    db.write(|tx| {
+        for (id, price) in [(1, 900), (2, 1950), (3, 2400), (4, 3000)] {
+            tx.insert(product(id, price, "leeds"))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let price = ProductIndex::price;
+    db.read(Freshness::Latest, |tx| {
+        assert_eq!((tx.min_by(price, ..)?, tx.max_by(price, ..)?, tx.min_by(price, 1000..)?, tx.max_by(price, ..2000)?), (Some(900), Some(3000), Some(1950), Some(1950)));
+        assert_eq!(tx.min_by(price, 5000..)?, None);
+        Ok(())
+    })
+    .unwrap();
+
+    // Another product's price changing, meanwhile, doesn't make "the cheapest" or the first
+    // page run again; a new cheapest does.
+    let runs_with = |change: Product| {
+        let mut runs = 0;
+        let seen = db
+            .write(|tx| {
+                runs += 1;
+                let cheapest = tx.min_by(price, ..)?;
+                let page = ids(tx.first_n_by(price, .., 2)?);
+                if runs == 1 {
+                    db.write(|other| other.put(change.clone()))?;
+                }
+                tx.put(Note { id: runs, text: format!("{cheapest:?} {page:?}") })?;
+                Ok::<_, Error>((cheapest, page))
+            })
+            .unwrap();
+        (runs, seen.value)
+    };
+    assert_eq!(runs_with(product(4, 3100, "leeds")), (1, (Some(900), vec![1, 2])));
+    assert_eq!(runs_with(product(3, 2500, "york")), (1, (Some(900), vec![1, 2])));
+    assert_eq!(runs_with(product(5, 500, "york")), (2, (Some(500), vec![5, 1])));
+    assert_eq!(runs_with(product(1, 950, "leeds")), (2, (Some(500), vec![5, 1])), "a row on the page changed");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[haplak_db::model(table_id = 2, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Note {
+    #[primary_key]
+    id: u64,
+    text: String,
 }

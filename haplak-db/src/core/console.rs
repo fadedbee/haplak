@@ -16,6 +16,9 @@
 //! last 20 Order customer 1            one customer's
 //! follow Order 17 customer            the row a reference names
 //! belonging_to User 1 Order           the rows with a reference to one
+//! sum Order total_pence               a sum's total, over the whole table
+//! sum_by Order spent 1                a grouped sum's total, for one key (or a range)
+//! sums_by Order spent                 each group, with its total
 //! ```
 //!
 //! A key is typed as it is shown: `17`, `brown-betty-4`, `2026-12-24`,
@@ -45,6 +48,9 @@ pub enum Command {
     List(List),
     Follow { model: String, key: String, field: String },
     BelongingTo { model: String, key: String, other: String },
+    /// `sum` (no key) and `sum_by`.
+    Sum { model: String, sum: String, key: Option<String> },
+    SumsBy { model: String, sum: String, range: String },
 }
 
 /// Some rows of a model, in the order of its primary key or of an index.
@@ -70,6 +76,9 @@ first N MODEL [[INDEX] RANGE]   the first rows, by primary key or an index
 last N MODEL [[INDEX] RANGE]    the last ones, the last first (the newest, for a serial key)
 follow MODEL KEY FIELD          the row a reference names
 belonging_to MODEL KEY OTHER    the rows of OTHER with a reference to one
+sum MODEL SUM                   a sum's total, over the whole table
+sum_by MODEL SUM KEY            a grouped sum's total for a key (or over a range)
+sums_by MODEL SUM [RANGE]       each group of a grouped sum, with its total
 quit                            (or ctrl-D)
 
 A range is KEY, A..B, A..=B, A.., ..B or ..=B. A key of several fields has commas between
@@ -141,6 +150,10 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("last", _) => some_rows(true)?,
         ("follow", [model, key, field]) => Command::Follow { model: own(model), key: own(key), field: own(field) },
         ("belonging_to", [model, key, other]) => Command::BelongingTo { model: own(model), key: own(key), other: own(other) },
+        ("sum", [model, sum]) => Command::Sum { model: own(model), sum: own(sum), key: None },
+        ("sum_by", [model, sum, key]) => Command::Sum { model: own(model), sum: own(sum), key: Some(own(key)) },
+        ("sums_by", [model, sum]) => Command::SumsBy { model: own(model), sum: own(sum), range: "..".into() },
+        ("sums_by", [model, sum, range]) => Command::SumsBy { model: own(model), sum: own(sum), range: own(range) },
         (known, _) => match HELP.lines().find(|l| l.split(' ').next() == Some(known)) {
             Some(usage) => return Err(format!("usage: {}", usage.split("   ").next().unwrap_or(usage).trim())),
             None => return Err(format!("no command {command:?} (help lists them)")),
@@ -431,6 +444,10 @@ mod tests {
         assert_eq!(ok("last 20 Order ..17"), list("Order", true, Some(20), None, "..17"));
         assert_eq!(ok("first 5 Product price_pence 100..=200"), list("Product", false, Some(5), Some("price_pence"), "100..=200"));
         assert_eq!(ok("belonging_to User 1 Order"), Command::BelongingTo { model: "User".into(), key: "1".into(), other: "Order".into() });
+        assert_eq!(ok("sum Order total_pence"), Command::Sum { model: "Order".into(), sum: "total_pence".into(), key: None });
+        assert_eq!(ok("sum_by Order spent 1..3"), Command::Sum { model: "Order".into(), sum: "spent".into(), key: Some("1..3".into()) });
+        assert_eq!(ok("sums_by Order spent"), Command::SumsBy { model: "Order".into(), sum: "spent".into(), range: "..".into() });
+        assert!(parse("sum_by Order").unwrap_err().contains("usage: sum_by MODEL SUM KEY"));
         let e = |line: &str| parse(line).unwrap_err();
         assert!(e("last Order").contains("last 20 Order") && e("last x Order").contains("isn't a number"));
         assert!(e("get Order").contains("usage: get MODEL KEY"), "{}", e("get Order"));

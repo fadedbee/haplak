@@ -7,17 +7,22 @@ use super::unavailable;
 use crate::App;
 use crate::core::paths;
 use crate::core::stock::{self, fewest_first};
-use crate::models::{Basket, Order, Product, ProductIndex};
-use haplak::db::{Database, Error, Tx};
+use crate::models::{Basket, Order, OrderSum, Product, ProductIndex};
+use haplak::db::{Database, Date, Error, Tx};
 use haplak::prelude::*;
+use haplak::view::Money;
 use std::any::Any;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(haplak::Template)]
 #[template("stock.heex")]
 pub struct Stock {
     /// Every product, with how many of it have been sold.
     products: Vec<(Product, u32)>,
+    /// Each day's takings, in pence, over the last week: only days with
+    /// orders.
+    takings: Vec<(Date, u128)>,
     /// Few enough to mark (the shop's `low_stock` setting).
     low: u32,
 }
@@ -43,8 +48,9 @@ impl LiveView<App> for Stock {
             orders.forward(move |_| to_orders.send(Changed).is_ok());
         }
         let products = listed(&db).await.map_err(unavailable)?;
+        let takings = last_week(&db).await.map_err(unavailable)?;
         let low = ctx.state().settings.low_stock;
-        Ok(Stock { products, low })
+        Ok(Stock { products, takings, low })
     }
     // ANCHOR_END: mount
 
@@ -55,8 +61,10 @@ impl LiveView<App> for Stock {
     ) {
         if message.is::<Changed>()
             && let Ok(products) = listed(&ctx.state().db).await
+            && let Ok(takings) = last_week(&ctx.state().db).await
         {
             self.products = products;
+            self.takings = takings;
         }
     }
 
@@ -184,3 +192,20 @@ fn with_sold(
     Ok(listed)
 }
 // ANCHOR_END: sold
+
+// ANCHOR: takings
+/// Each day's takings over the last week, the earliest first, as this node
+/// has them: totals the database keeps as orders are written, so no order
+/// is read.
+async fn last_week(
+    db: &Arc<Database>,
+) -> Result<Vec<(Date, u128)>, Error> {
+    let six_days = Duration::from_secs(6 * 24 * 60 * 60);
+    let from = (db.now() - six_days).date();
+    db.read_async(Freshness::Local, move |tx| {
+        let by_day = OrderSum::total_pence_by_placed_on; // <1>
+        tx.sums_by(by_day, from.., 7) // <2>
+    })
+    .await
+}
+// ANCHOR_END: takings

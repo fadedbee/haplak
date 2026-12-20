@@ -70,10 +70,38 @@
 //! too. A top-level reference gets a key constant
 //! (`AccountIndex::branch`) whether or not it is also a `#[index]`.
 //!
+//! A **sum** keeps the total of a whole-number field (`u8` to `u128`, `i8` to `i128`, or an
+//! `Option` of one, `None` adding nothing) over the whole table, or for each key of one of the
+//! model's indexes (`by`), as rows are written: SQL's `SUM`, without reading the rows. It goes on
+//! the field, or on the model's line, where it may add up what a pure function makes of the row:
+//!
+//! ```ignore
+//! #[haplak_db::model(table_id = 7, version = 1,
+//!     sum(of = total_pence, by = customer, name = "spent"),   // OrderSum::spent
+//!     sum(value = Order::net, name = "net"))]                 // fn net(&self) -> i64
+//! struct Order {
+//!     #[primary_key(serial)] id: u64,
+//!     #[index] placed_on: Date,
+//!     customer: Ref<Customer>,
+//!     #[sum]                   // OrderSum::total_pence: the whole table
+//!     #[sum(by = placed_on)]   // OrderSum::total_pence_by_placed_on: each day
+//!     total_pence: u64,
+//!     ..
+//! }
+//! ```
+//!
+//! A total is of the next wider type than the field, of the same signedness (a `u128` for a
+//! `u64`'s, an `i16` for an `i8`'s; an `i128` for a function's, which returns an `i64`), or of
+//! the same type for a `u128` or an `i128`. Every node refuses a write that would take a total
+//! past its type. Floats are refused (a total would depend on the order of adding), as are
+//! `usize` and `isize` (whose size depends on the machine). It generates `OrderSum`, with one
+//! constant per sum, for `tx.sum(..)` and `tx.sum_by(.., &day)`. As for an index, a new version can't change what a sum adds up or how
+//! it groups: give it a new `name`, and migrate.
+//!
 //! It implements `haplak_db::Model` and generates `AccountIndex`, with one constant per
 //! index (`AccountIndex::email`, a `haplak_db::Index<Account, String>`), for
-//! `tx.get_by(AccountIndex::email, "ann@example.com")`. The `#[primary_key]` and
-//! `#[index]` markers are removed from the struct.
+//! `tx.get_by(AccountIndex::email, "ann@example.com")`. The `#[primary_key]`, `#[index]` and
+//! `#[sum]` markers are removed from the struct.
 //!
 //! The generated code names haplak-db's items through `::haplak_db` when the calling
 //! crate depends on haplak-db, or `::haplak::db` when it depends only on haplak (found
@@ -270,6 +298,105 @@ impl IndexArgs {
             return Err(m.error("expected `unique`, `optional`, `name = \"..\"`, `by = ..` or `key = ..`"));
         }
         Ok(())
+    }
+}
+
+/// One sum, from a field's `#[sum]` or a `sum(..)` on the model's line.
+struct SumAttr {
+    /// Its name, and its constant's (`OrderSum::total_pence_by_placed_day`).
+    name: String,
+    constant: Ident,
+    /// The index that groups it.
+    by: Option<Ident>,
+    value: SumValue,
+    /// The type of what it adds up (`u8` to `i128`), and of its total.
+    of: &'static str,
+    total: &'static str,
+}
+
+/// What a sum adds up.
+enum SumValue {
+    /// A field, with whether it is an `Option`.
+    Field(Ident, bool),
+    /// What a function makes of the row.
+    By(syn::Path),
+}
+
+/// What is written in `#[sum(..)]` on a field, or `sum(..)` on the model's line.
+#[derive(Default)]
+struct SumArgs {
+    by: Option<Ident>,
+    name: Option<Ident>,
+    of: Option<Ident>,
+    value: Option<syn::Path>,
+}
+
+impl SumArgs {
+    /// One of its arguments. `of` and `value` are for the model's line only.
+    fn arg(&mut self, m: syn::meta::ParseNestedMeta, on_model: bool) -> syn::Result<()> {
+        if m.path.is_ident("by") {
+            self.by = Some(m.value()?.parse()?);
+        } else if m.path.is_ident("name") {
+            self.name = Some(m.value()?.parse::<syn::LitStr>()?.parse()?);
+        } else if on_model && m.path.is_ident("of") {
+            self.of = Some(m.value()?.parse()?);
+        } else if on_model && m.path.is_ident("value") {
+            self.value = Some(m.value()?.parse()?);
+        } else if on_model {
+            return Err(m.error("expected `of = field` or `value = fn`, then `by = index` or `name = \"..\"`"));
+        } else {
+            return Err(m.error("expected `by = index` or `name = \"..\"`"));
+        }
+        Ok(())
+    }
+}
+
+/// What a sum's type is, and its total's: the next wider of the same signedness, if any.
+const SUMMABLE: [(&str, &str); 10] = [("u8", "u16"), ("u16", "u32"), ("u32", "u64"), ("u64", "u128"), ("u128", "u128"), ("i8", "i16"), ("i16", "i32"), ("i32", "i64"), ("i64", "i128"), ("i128", "i128")];
+
+/// Whether a sum may add up a field of type `ty`: whether it is an `Option`, and its type and
+/// its total's, or why not.
+fn summable(ty: &Type) -> Result<(bool, &'static str, &'static str), String> {
+    let (inner, optional) = match option_inner(ty) {
+        Some(t) => (t, true),
+        None => (ty.clone(), false),
+    };
+    if let Some((of, total)) = SUMMABLE.iter().find(|(n, _)| is_named(&inner, n)) {
+        return Ok((optional, of, total));
+    }
+    if let Some(n) = ["usize", "isize"].iter().find(|n| is_named(&inner, n)) {
+        return Err(format!("a sum adds up u8 to u128, or i8 to i128: not a {n}, whose size depends on the machine"));
+    }
+    if ["f32", "f64"].iter().any(|n| is_named(&inner, n)) {
+        return Err("a sum can't add up floats: its total would depend on the order rows were added in (keep money in whole pence)".into());
+    }
+    Err("a sum adds up a whole number: u8 to u128, or i8 to i128, or an Option of one".into())
+}
+
+/// A sum of field `field` (of type `ty`), named after it unless `name` says otherwise.
+fn field_sum(field: &Ident, ty: &Type, by: Option<Ident>, name: Option<Ident>) -> syn::Result<SumAttr> {
+    let (optional, of, total) = summable(ty).map_err(|why| syn::Error::new_spanned(ty, why))?;
+    let constant = name.unwrap_or_else(|| match &by {
+        Some(by) => format_ident!("{}_by_{}", plain(field), plain(by)),
+        None => format_ident!("{}", plain(field)),
+    });
+    Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::Field(field.clone(), optional), of, total })
+}
+
+/// A sum from the model's line.
+fn model_sum(args: SumArgs, at: &syn::MetaList, types: &[(Ident, Type)]) -> syn::Result<SumAttr> {
+    let SumArgs { by, name, of, value } = args;
+    match (of, value) {
+        (Some(f), None) => {
+            let Some((_, ty)) = types.iter().find(|(n, _)| *n == f) else { return Err(syn::Error::new_spanned(f, "the model has no such field")) };
+            field_sum(&f, ty, by, name)
+        }
+        (None, Some(path)) => {
+            let constant = name.ok_or_else(|| syn::Error::new_spanned(at, "a sum of what a function makes needs a `name = \"..\"`"))?;
+            Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::By(path), of: "i64", total: "i128" })
+        }
+        (Some(_), Some(_)) => Err(syn::Error::new_spanned(at, "a sum is of a field (`of = ..`), or of what a function makes of the row (`value = ..`): not both")),
+        (None, None) => Err(syn::Error::new_spanned(at, "say what the sum adds up: `of = field`, or `value = fn`")),
     }
 }
 
@@ -565,7 +692,16 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     let args = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
     let (mut id, mut version, mut encoding, mut name, mut krate_path) = (None, None, None::<String>, None::<String>, None::<syn::Path>);
     let mut model_indexes: Vec<(IndexArgs, syn::MetaList)> = Vec::new();
+    let mut model_sums: Vec<(SumArgs, syn::MetaList)> = Vec::new();
     for arg in args {
+        if let Meta::List(list) = &arg
+            && list.path.is_ident("sum")
+        {
+            let mut sum = SumArgs::default();
+            list.parse_args_with(syn::meta::parser(|m| sum.arg(m, true)))?;
+            model_sums.push((sum, list.clone()));
+            continue;
+        }
         if let Meta::List(list) = &arg
             && list.path.is_ident("index")
         {
@@ -575,7 +711,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             continue;
         }
         let Meta::NameValue(nv) = &arg else {
-            return Err(syn::Error::new_spanned(arg, "expected `table_id = ..`, `version = ..`, `encoding = \"..\"`, `name = \"..\"`, `index(..)` or `crate = \"..\"`"));
+            return Err(syn::Error::new_spanned(arg, "expected `table_id = ..`, `version = ..`, `encoding = \"..\"`, `name = \"..\"`, `index(..)`, `sum(..)` or `crate = \"..\"`"));
         };
         let key = nv.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
         let Expr::Lit(ExprLit { lit, .. }) = &nv.value else { return Err(syn::Error::new_spanned(&nv.value, "expected a literal")) };
@@ -618,6 +754,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     let mut described: Vec<Described> = Vec::new();
     let mut walked: Vec<(Ident, Type)> = Vec::new();
     let mut top_refs: Vec<TopRef> = Vec::new();
+    let mut sums: Vec<SumAttr> = Vec::new();
     for field in fields.named.iter_mut() {
         let fident = field.ident.clone().expect("named");
         let serde = serde_field(&field.attrs);
@@ -697,6 +834,12 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             } else if a.path().is_ident("blob") {
                 blobs.push(fident.clone());
                 is_blob = true;
+            } else if a.path().is_ident("sum") {
+                let mut args = SumArgs::default();
+                if let Meta::List(_) = &a.meta {
+                    a.parse_nested_meta(|m| args.arg(m, false))?;
+                }
+                sums.push(field_sum(&fident, &field.ty, args.by, args.name)?);
             } else if a.path().is_ident("index") {
                 let mut args = IndexArgs::default();
                 if let Meta::List(_) = &a.meta {
@@ -788,6 +931,30 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         if secondaries[..i].iter().any(|t| t.name == s.name) || (!own && top_refs.iter().any(|r| plain(&r.field) == s.name)) {
             return Err(syn::Error::new_spanned(&s.constant, format!("two indexes are called {:?}: give one a `name = \"..\"`", s.name)));
         }
+    }
+    for (args, at) in model_sums {
+        sums.push(model_sum(args, &at, &types)?);
+    }
+    // Each sum's group type: its index's key, looked up as the index is.
+    let mut sum_groups: Vec<proc_macro2::TokenStream> = Vec::new();
+    for (i, s) in sums.iter().enumerate() {
+        if sums[..i].iter().any(|t| t.name == s.name) {
+            return Err(syn::Error::new_spanned(&s.constant, format!("two sums are called {:?}: give one a `name = \"..\"`", s.name)));
+        }
+        sum_groups.push(match &s.by {
+            None => quote!(()),
+            Some(by) => {
+                let n = plain(by);
+                match (secondaries.iter().find(|x| x.name == n), top_refs.iter().find(|r| plain(&r.field) == n)) {
+                    (Some(x), _) => lookup_type(&x.ty, &db),
+                    (None, Some(r)) => {
+                        let ty = &r.ty;
+                        quote!(#ty)
+                    }
+                    (None, None) => return Err(syn::Error::new_spanned(by, format!("a sum is grouped by one of the model's indexes, and it has none called {n:?}"))),
+                }
+            }
+        });
     }
     let pushes = secondaries.iter().map(|s| {
         let (n, ty) = (&s.name, &s.ty);
@@ -988,6 +1155,78 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         }
     };
 
+    let some_str = |s: Option<String>| match s {
+        Some(s) => quote!(::core::option::Option::Some(::std::string::String::from(#s))),
+        None => quote!(::core::option::Option::None),
+    };
+    let sum_defs = sums.iter().map(|s| {
+        let n = &s.name;
+        let by = some_str(s.by.as_ref().map(plain));
+        // What it adds up, if it isn't named after it (as an index's `over`: not the
+        // function's name, as renaming that changes no value).
+        let over = some_str(match &s.value {
+            SumValue::Field(f, _) => {
+                let after = plain(f);
+                let named_after = *n == after || s.by.as_ref().is_some_and(|by| *n == format!("{after}_by_{}", plain(by)));
+                (!named_after).then(|| serde_name(f))
+            }
+            SumValue::By(_) => Some("by(row)".to_string()),
+        });
+        let of = format_ident!("{}", s.of.to_uppercase());
+        quote!((::std::string::String::from(#n), #db::SumDef { by: #by, over: #over, building: false, of: #db::IntType::#of }))
+    });
+    let sum_values = sums.iter().map(|s| {
+        let n = &s.name;
+        let value = match &s.value {
+            SumValue::Field(f, false) => quote!(#db::Amount::from(self.#f)),
+            SumValue::Field(f, true) => quote!(self.#f.map_or(#db::Amount::ZERO, #db::Amount::from)),
+            // The type is written out, so that a function returning another is an error here.
+            SumValue::By(path) => quote!({ let v: i64 = #path(self); #db::Amount::from(v) }),
+        };
+        quote!(out.insert(::std::string::String::from(#n), #value);)
+    });
+    let sum_fns = if sums.is_empty() {
+        quote!()
+    } else {
+        quote! {
+            fn sum_defs() -> ::std::vec::Vec<(::std::string::String, #db::SumDef)> {
+                ::std::vec![#(#sum_defs),*]
+            }
+
+            fn sum_values(&self) -> ::std::collections::BTreeMap<::std::string::String, #db::Amount> {
+                let mut out = ::std::collections::BTreeMap::new();
+                #(#sum_values)*
+                out
+            }
+        }
+    };
+    let sum_ident = format_ident!("{}Sum", ident);
+    let sum_type = if sums.is_empty() {
+        quote!()
+    } else {
+        let consts = sums.iter().zip(&sum_groups).map(|(s, g)| {
+            let (c, n) = (&s.constant, &s.name);
+            let by = match &s.by {
+                Some(by) => {
+                    let by = plain(by);
+                    quote!(::core::option::Option::Some(#by))
+                }
+                None => quote!(::core::option::Option::None),
+            };
+            let total = format_ident!("{}", s.total);
+            quote!(pub const #c: #db::Sum<#ident, #g, #total> = #db::Sum::new(#n, #by);)
+        });
+        let doc = format!("The sums of [`{ident}`], for `sum` and `sum_by`.");
+        quote! {
+            #[doc = #doc]
+            #vis struct #sum_ident;
+            #[allow(non_upper_case_globals)]
+            impl #sum_ident {
+                #(#consts)*
+            }
+        }
+    };
+
     let serial_fn = if serial {
         quote! {
             fn serial_id(&self) -> ::core::option::Option<u64> {
@@ -1055,9 +1294,11 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
 
             #blob_fns
             #reference_fns
+            #sum_fns
         }
 
         #key_type
+        #sum_type
     })
 }
 
@@ -1164,5 +1405,43 @@ mod tests {
         refused(none(), quote!(#[index(fields(a, b))] c: String), "on the model's line");
         refused(none(), quote!(#[index(key = u8)] c: String), "`key` is the type");
         refused(none(), quote!(#[reference(on_delete = "ignore")] c: Ref<U>), "\"cascade\"");
+    }
+
+    #[test]
+    fn sums_add_up_whole_numbers_grouped_by_an_index() {
+        let model = |args: proc_macro2::TokenStream, fields: proc_macro2::TokenStream| {
+            let item = quote!(struct T { #[primary_key] id: u64, #[index] day: u32, who: Ref<U>, #fields });
+            expand(quote!(table_id = 1, version = 1, crate = "haplak_db", #args), item).map(|t| t.to_string()).map_err(|e| e.to_string())
+        };
+        let refused = |args, fields, why: &str| {
+            let e = model(args, fields).expect_err("refused");
+            assert!(e.contains(why), "{e}");
+        };
+        let none = || quote!();
+        for ty in ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "Option<i64>", "Option<u16>"] {
+            let ty: Type = syn::parse_str(ty).unwrap();
+            assert!(model(none(), quote!(#[sum] n: #ty)).is_ok(), "{}", quote!(#ty));
+        }
+        let out = model(quote!(sum(of = n, by = who, name = "spent"), sum(value = T::net, name = "net")), quote!(#[sum] #[sum(by = day)] n: i64)).unwrap();
+        assert!(out.contains("n : haplak_db :: Sum < T , () , i128 >"), "{out}");
+        assert!(out.contains("n_by_day : haplak_db :: Sum < T , u32 , i128 >"), "{out}");
+        assert!(out.contains("spent : haplak_db :: Sum < T , Ref < U > , i128 >"), "{out}");
+        assert!(out.contains("net : haplak_db :: Sum < T , () , i128 >"), "{out}");
+        assert!(out.contains("of : haplak_db :: IntType :: I64"), "{out}");
+        // The next wider type of the same signedness, or the same for 128 bits.
+        for (field, total) in [("Option<u8>", "u16"), ("i16", "i32"), ("u64", "u128"), ("u128", "u128"), ("i128", "i128")] {
+            let field: Type = syn::parse_str(field).unwrap();
+            let out = model(none(), quote!(#[sum] n: #field)).unwrap();
+            assert!(out.contains(&format!("n : haplak_db :: Sum < T , () , {total} >")), "{out}");
+        }
+
+        refused(none(), quote!(#[sum] n: usize), "not a usize");
+        refused(none(), quote!(#[sum] n: f64), "floats");
+        refused(none(), quote!(#[sum] n: String), "whole number");
+        refused(none(), quote!(#[sum(by = colour)] n: i64), "none called \"colour\"");
+        refused(none(), quote!(#[sum] #[sum(name = "n")] n: i64), "two sums are called \"n\"");
+        refused(quote!(sum(value = T::net)), none(), "needs a `name");
+        refused(quote!(sum(of = missing)), none(), "no such field");
+        refused(quote!(sum(by = day)), none(), "say what the sum adds up");
     }
 }

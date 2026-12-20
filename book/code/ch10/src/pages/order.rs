@@ -77,5 +77,5 @@ impl LiveView<App> for OrderPage {
 
 /// An amount in pence, for the templates.
 fn pounds(pence: u64) -> Money {
-    Money::gbp(pence as i64)
+    Money::gbp(pence)
 }

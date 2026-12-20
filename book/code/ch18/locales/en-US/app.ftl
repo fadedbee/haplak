@@ -18,3 +18,4 @@ app-discontinue-in-baskets = { $count ->
 app-checkout-changed =
     Your cart has changed since this page showed it (a price, perhaps):
     check it, and place the order again.
+app-takings-heading = Sales

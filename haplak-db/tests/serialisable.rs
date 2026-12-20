@@ -53,6 +53,7 @@ fn simulate(seed: u64, stats: &mut Stats) {
             Outcome::Invalid { reason } => panic!("seed {seed}: {i} invalid: {reason}"),
             Outcome::SchemaMismatch { .. } => panic!("seed {seed}: {i} is not a schema transaction"),
             Outcome::Dangling { .. } => panic!("seed {seed}: {i} dangles, but this schema checks no references"),
+            Outcome::SumOverflow { sum, .. } => panic!("seed {seed}: {i} overflows {sum}, but its values are small i64s, whose totals are i128s"),
         }
     }
 

@@ -23,6 +23,14 @@
     </button>
   </li>
 </ul>
+<h2>{t("app-takings-heading")}</h2>
+<p :if={@takings.is_empty()} class="muted">{t("app-takings-none")}</p>
+<ul :if={!@takings.is_empty()} class="takings">
+  <li :for={(day, pence) <- &@takings}>
+    <span>{day.to_string()}</span>
+    <span>{Money::gbp(*pence)}</span>
+  </li>
+</ul>
 <p>
   <.navigate to={&paths::new_product()}>{t("app-products-add")}</.navigate>
 </p>

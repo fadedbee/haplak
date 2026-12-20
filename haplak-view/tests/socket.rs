@@ -249,6 +249,15 @@ async fn the_first_render_is_a_whole_page_with_the_tokens_to_join_by() {
             assert!(body.len() * 3 < js.body.len(), "{accept}: {} of {} bytes", body.len(), js.body.len());
         }
     }
+    // A notice, after the page's container, for when the page loses its server, and the
+    // stylesheet that hides it until then.
+    assert!(page.body.contains("</div>\n<div class=\"haplak-reconnecting\" role=\"status\" aria-live=\"polite\">Reconnecting…</div>"), "{}", page.body);
+    let href = &page.body[page.body.find("<link rel=\"stylesheet\" href=\"/haplak-view/view-").unwrap() + "<link rel=\"stylesheet\" href=\"".len()..];
+    let css = http(addr, "GET", &href[..href.find('"').unwrap()], None, &[]).await.unwrap();
+    assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    assert!(css.body.contains("[data-phx-main].phx-client-error + .haplak-reconnecting { display: block;"), "{}", css.body);
+    // And one, hidden, for when the page joins a node of another build.
+    assert!(page.body.contains("<div class=\"haplak-updated\" role=\"status\" aria-live=\"polite\" hidden>This page has been updated. <button type=\"button\">Reload</button></div>"), "{}", page.body);
     // live_session checks run over HTTP too.
     assert_eq!(http(addr, "GET", "/private", None, &[]).await.unwrap().location(), Some("/counter"));
     let private = http(addr, "GET", "/private", Some(&logged_in("ann")), &[]).await.unwrap();
@@ -440,4 +449,24 @@ async fn http_with(addr: SocketAddr, path: &str, header: &str) -> String {
     let mut raw = Vec::new();
     tcp.read_to_end(&mut raw).await.unwrap();
     String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[tokio::test]
+async fn a_page_drawn_by_another_build_is_told_so_when_it_joins() {
+    let (addr, _) = serve().await;
+    // This build's page: its scripts and stylesheet are this node's, so nothing is said.
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert!(c.tracked().iter().any(|u| u.contains("/haplak-view/app-")) && c.tracked().iter().any(|u| u.contains("/haplak-view/view-")), "{:?}", c.tracked());
+    assert!(!c.take_events().iter().any(|(e, _)| e == "haplak:stale"));
+    // Another build's (a fingerprint this node doesn't serve): it still joins, and is told.
+    let mut old = c.tracked().to_vec();
+    old.push(format!("http://{addr}/haplak-view/app-000000000000.js"));
+    c.track_static(old);
+    assert_eq!(c.rejoin().await.unwrap(), Outcome::Stayed);
+    assert!(c.html().contains("Count: <b>0</b>"), "{}", c.html());
+    assert!(c.take_events().iter().any(|(e, p)| e == "haplak:stale" && *p == serde_json::json!({})));
+    // Files that aren't the node's to judge (another host's) say nothing.
+    c.track_static(vec!["https://cdn.example.net/haplak-view/app-000000000000.js".into()]);
+    c.rejoin().await.unwrap();
+    assert!(!c.take_events().iter().any(|(e, _)| e == "haplak:stale"));
 }

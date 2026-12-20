@@ -338,6 +338,11 @@ fn decode_one(bytes: &[u8], at: &mut usize, shape: &super::fields::Shape) -> Res
         }
         S::Tuple(parts) => J::Array(parts.iter().map(|p| decode_one(bytes, at, p)).collect::<Result<_, _>>()?),
         S::Id { key, .. } => decode_one(bytes, at, key)?,
+        // As `Date` writes its key (year, month, day), and as it is written in JSON.
+        S::Date => {
+            let (y, m, d) = (be!(u16), be!(u8), be!(u8));
+            J::String(format!("{y:04}-{m:02}-{d:02}"))
+        }
         other => return Err(format!("a key of shape {other:?} can't be decoded")),
     })
 }
@@ -355,6 +360,10 @@ mod tests {
         assert_eq!(decode_key(&(-1.25f32).to_key(), &Shape::F32).unwrap(), serde_json::json!(-1.25));
         assert_eq!(decode_key(&None::<u8>.to_key(), &Shape::Option(Box::new(Shape::U8))).unwrap(), serde_json::Value::Null);
         assert!(decode_key(&7u32.to_key(), &Shape::U64).is_err(), "the wrong width");
+        // A date as it is in JSON, so it deserialises back (as a sum grouped by a day's do).
+        let day = crate::core::time::Date::new(2026, 3, 9).unwrap();
+        let json = decode_key(&day.to_key(), &Shape::Date).unwrap();
+        assert_eq!((json.clone(), serde_json::from_value(json).unwrap()), (serde_json::json!("2026-03-09"), day));
     }
 
     use super::*;

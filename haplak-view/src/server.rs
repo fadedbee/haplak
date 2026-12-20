@@ -56,7 +56,10 @@ const LIVEVIEW_JS: &str = include_str!("../static/phoenix_live_view.min.js");
 /// Starts the client: connects to `/live` with the page's CSRF token.
 ///
 /// It sends the browser's time zone (`_tz`) when it connects, and keeps it
-/// in a cookie so that the first render of later pages has it too.
+/// in a cookie so that the first render of later pages has it too. It
+/// marks every script and stylesheet the page loads `phx-track-static`, so
+/// each join names them, and a page drawn by another build is told so
+/// ([`UPDATED_CLASS`]).
 const APP_JS: &str = r#"(function () {
   var meta = document.querySelector("meta[name='csrf-token']");
   var tz = "";
@@ -64,6 +67,17 @@ const APP_JS: &str = r#"(function () {
   if (tz) { document.cookie = "haplak_tz=" + encodeURIComponent(tz) + "; Path=/; Max-Age=31536000; SameSite=Lax"; }
   // The app's hooks: its own scripts add to this, before or after this one runs.
   var hooks = window.HaplakHooks = window.HaplakHooks || {};
+  // Each join names the page's scripts and stylesheets; if the node's differ (it was rebuilt or
+  // upgraded since the page was drawn), it says so, and the page offers a reload rather than
+  // reloading, which would lose anything typed but not sent.
+  document.querySelectorAll("script[src], link[rel~='stylesheet'][href]").forEach(function (el) { el.setAttribute("phx-track-static", ""); });
+  window.addEventListener("phx:haplak:stale", function () {
+    var notice = document.querySelector(".haplak-updated");
+    if (notice) { notice.hidden = false; }
+  });
+  document.addEventListener("click", function (e) {
+    if (e.target.closest && e.target.closest(".haplak-updated button")) { window.location.reload(); }
+  });
   var liveSocket = new LiveView.LiveSocket("/live", Phoenix.Socket, {
     params: { _csrf_token: meta ? meta.getAttribute("content") : null, _tz: tz },
     hooks: hooks,
@@ -73,14 +87,56 @@ const APP_JS: &str = r#"(function () {
 })();
 "#;
 
-/// haplak-view's scripts, at fingerprinted names under `/haplak-view/`.
+/// The notices that a page has lost its server ([`RECONNECTING_CLASS`]) and that it was drawn
+/// by another build ([`UPDATED_CLASS`]). The first is hidden until the client marks the page
+/// `phx-client-error` (its connection failed, and it's trying again), then shown after two
+/// seconds, so a moment's break doesn't flash it; the second until `app.js` unhides it. A file
+/// of its own, not a `<style>`, as the default Content-Security-Policy allows styles only from
+/// the site. An app's stylesheet may restyle `.haplak-reconnecting` and `.haplak-updated`.
+const VIEW_CSS: &str = "\
+.haplak-reconnecting, .haplak-updated {
+  display: none; position: fixed; z-index: 2147483647; inset-block-start: 0.75rem; inset-inline: 0;
+  margin-inline: auto; width: max-content; max-width: calc(100% - 2rem); box-sizing: border-box;
+  padding: 0.4rem 0.9rem; border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+  font: 0.9rem/1.3 system-ui, sans-serif; color: #fff; background: #333;
+}
+[data-phx-main].phx-client-error + .haplak-reconnecting { display: block; animation: haplak-reconnecting 0.2s 2s both; }
+@keyframes haplak-reconnecting { from { opacity: 0; } to { opacity: 1; } }
+.haplak-updated:not([hidden]) { display: block; }
+.haplak-updated button {
+  margin-inline-start: 0.6rem; padding: 0.1rem 0.7rem; border: 0; border-radius: 999px;
+  font: inherit; color: #333; background: #fff; cursor: pointer;
+}
+";
+
+/// The class of the notice put after every live page's container, saying (in the viewer's
+/// language) that the page is reconnecting. Without it, a page whose node has stopped looks
+/// just as it did, though nothing on it works until the client reaches a node again.
+pub const RECONNECTING_CLASS: &str = "haplak-reconnecting";
+
+/// The class of the notice put after [`RECONNECTING_CLASS`]'s, hidden until the page joins a
+/// node whose scripts or stylesheets aren't the ones it loaded (it was rebuilt, or upgraded,
+/// since the page was drawn). It says so, with a button to reload: the page still works (and
+/// keeps what was typed), but with the old scripts and styles until it's reloaded.
+pub const UPDATED_CLASS: &str = "haplak-updated";
+
+/// The event a join's reply carries, as `phx:haplak:stale` on `window`, when the page was drawn
+/// by another build.
+const STALE_EVENT: &str = "haplak:stale";
+
+/// haplak-view's scripts and stylesheet, at fingerprinted names under `/haplak-view/`.
 static SCRIPTS: LazyLock<Assets> = LazyLock::new(|| {
-    Assets::new("/haplak-view", &[("phoenix.min.js", PHOENIX_JS.as_bytes()), ("phoenix_live_view.min.js", LIVEVIEW_JS.as_bytes()), ("app.js", APP_JS.as_bytes())])
+    Assets::new(
+        "/haplak-view",
+        &[("phoenix.min.js", PHOENIX_JS.as_bytes()), ("phoenix_live_view.min.js", LIVEVIEW_JS.as_bytes()), ("app.js", APP_JS.as_bytes()), ("view.css", VIEW_CSS.as_bytes())],
+    )
 });
 
 /// The tags loading them, in every dead render's head.
 static SCRIPT_TAGS: LazyLock<String> = LazyLock::new(|| {
-    ["phoenix.min.js", "phoenix_live_view.min.js", "app.js"].map(|n| format!("<script defer src=\"{}\"></script>", SCRIPTS.href(n).expect("one of ours"))).join("\n")
+    let link = format!("<link rel=\"stylesheet\" href=\"{}\">", SCRIPTS.href("view.css").expect("one of ours"));
+    let scripts = ["phoenix.min.js", "phoenix_live_view.min.js", "app.js"].map(|n| format!("<script defer src=\"{}\"></script>", SCRIPTS.href(n).expect("one of ours")));
+    std::iter::once(link).chain(scripts).collect::<Vec<_>>().join("\n")
 });
 
 /// The cookie the client sets to carry flash across a full redirect.
@@ -699,7 +755,11 @@ impl<S: Send + Sync + 'static> Live<S> {
         let token = self.signer.sign("session", &json!({"ls": ls.name, "id": id}), t);
         let csrf = self.signer.sign("csrf", &json!({}), t);
         let head = format!("<meta name=\"csrf-token\" content=\"{csrf}\">\n{}", *SCRIPT_TAGS);
-        let body = format!("<div id=\"{id}\" data-phx-main data-phx-session=\"{token}\" data-phx-static=\"\">{html}</div>");
+        let t = |key| escape(&ctx.lang.t(&Message::new(key)));
+        let (reconnecting, updated, reload) = (t("view-reconnecting"), t("view-updated"), t("view-reload"));
+        let body = format!(
+            "<div id=\"{id}\" data-phx-main data-phx-session=\"{token}\" data-phx-static=\"\">{html}</div>\n<div class=\"{RECONNECTING_CLASS}\" role=\"status\" aria-live=\"polite\">{reconnecting}</div>\n<div class=\"{UPDATED_CLASS}\" role=\"status\" aria-live=\"polite\" hidden>{updated} <button type=\"button\">{reload}</button></div>"
+        );
         let mut resp = self.page(StatusCode::OK, ctx.title.as_deref(), &ctx.lang, &head, &body);
         if flash_cookie.is_some() {
             resp.headers_mut().append(header::SET_COOKIE, HeaderValue::from_static("__phoenix_flash__=; Path=/; Max-Age=0"));
@@ -1096,6 +1156,14 @@ impl<S: Send + Sync + 'static> Live<S> {
         }
         if let Some(events) = events_json(&mut ctx) {
             json["e"] = events;
+        }
+        // A page drawn by another build still joins (keeping what was typed), but is told.
+        let tracked = pl["params"]["_track_static"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
+        if crate::asset::page_is_stale(tracked, conn.host.as_deref()) {
+            let events = json.as_object_mut().expect("a render is an object").entry("e").or_insert_with(|| json!([]));
+            if let Some(list) = events.as_array_mut() {
+                list.push(json!([STALE_EVENT, {}]));
+            }
         }
         let sent_title = ctx.title.clone();
         procs.insert(

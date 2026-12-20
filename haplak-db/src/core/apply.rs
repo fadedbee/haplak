@@ -14,11 +14,16 @@
 //! - defined with an older version: the newer one is recorded. An index it adds starts
 //!   **building** if the table has rows (queries on it are refused until the migration
 //!   finishes), an index it drops is deleted, and an index cannot change whether it is
-//!   unique, nor what its keys are made from (drop it, and add it under another name). If the
-//!   table has rows, the definition also records the oldest version they may be of: a
-//!   migration is in progress until it finishes, whether or not it adds an index;
+//!   unique, nor what its keys are made from (drop it, and add it under another name). Sums
+//!   likewise: one it adds starts building if the table has rows, one it drops has its totals
+//!   deleted (and every row forgets its value for it), and one cannot change what it adds up
+//!   or which index groups it. If the table has rows, the definition also records the oldest
+//!   version they may be of: a migration is in progress until it finishes, whether or not it
+//!   adds an index or a sum;
 //! - defined with a newer version: a no-op (the schema never goes back; code that only knows
 //!   the older version still applies, byte for byte, but cannot read newer rows).
+//!
+//! A definition with a **sum** grouped by an index it doesn't have is `Invalid`.
 //!
 //! An index may be a **checked reference** to another model (its keys are that model's
 //! primary keys). A definition naming a model that the schema, as the command leaves it,
@@ -28,8 +33,8 @@
 //! doesn't check them).
 //!
 //! For each model it **finishes**: if every row has been rewritten as the recorded version
-//! (see `Database::migrate`), its building indexes are ready, and no older version is
-//! recorded; otherwise the command is
+//! (see `Database::migrate`), its building indexes and sums are ready, and no older version
+//! is recorded; otherwise the command is
 //! `Invalid` (some node wrote an older row meanwhile), and the migration carries on. A
 //! building index that is a checked reference must then name only rows that exist, or the
 //! command is `Dangling`.
@@ -38,7 +43,8 @@
 //! none). It must not be newer than the recorded version, nor older unless a migration of the
 //! model is in progress: once a migration has finished, code that only knows an older version
 //! can no longer write that model. During a migration, an older write's keys for indexes the
-//! new version dropped are ignored.
+//! new version dropped, and its values for sums it dropped, are ignored, and it may lack values
+//! for sums the new version added (which stay building until every row has been rewritten).
 //!
 //! For any other command at global index `i`, in a slot whose agreed time is `t`:
 //!
@@ -47,13 +53,19 @@
 //!    reference, makes the command `Invalid`.
 //! 1. **Check the writes** against the recorded schema: a write to a model, or a secondary key in an
 //!    index, that the schema does not have makes the command `Invalid`, as does a row giving
-//!    the same entry of an index twice. (A row may have several entries in one index: a
+//!    the same entry of an index twice, or a write that lacks a value for one of the model's
+//!    sums, or gives one for a sum it doesn't have. (A row may have several entries in one index: a
 //!    basket's `lines.product`, one per product.)
 //! 2. **Validate the reads** against the current state: a `Get` holds if the row's version
 //!    is still the one recorded (or there is still no row); a `Scan` holds if nothing in
 //!    its model (and, for an index scan, the index) has been written at or after its
-//!    snapshot's `since`; a `Count` holds if the number of rows is still the one seen. The
-//!    first that fails makes the command a `Conflict`.
+//!    snapshot's `since`; a `Count` holds if the number of rows is still the one seen; an
+//!    `Edge` holds if the first (or last) `limit` entries of its range are still the ones it
+//!    saw (fewer, if it saw fewer); a `Sum` holds if the total is still the one seen. The
+//!    first that fails makes the command a `Conflict`. (An `Edge` recording more than
+//!    [`super::envelope::EDGE_LIMIT`] entries, more than its `limit`, or index keys that
+//!    don't match its entries, or a `Sum` whose total isn't a whole number, makes it
+//!    `Invalid`, in step 1.)
 //! 3. **Check unique indexes** against the state the writes would leave: a key may belong to
 //!    at most one row, counting rows this command rewrites or removes as it leaves them
 //!    (so two rows may swap a unique key in one transaction).
@@ -64,7 +76,10 @@
 //!    command `Dangling`. (So rows referring to each other can be written, or removed,
 //!    together; the applier never edits a row to clear a reference: the transaction must.)
 //! 5. **Apply the writes,** each row taking `i` as its version, and every table it touches
-//!    likewise.
+//!    likewise. Each sum's totals follow: a row's old value is taken off under each key the
+//!    old row had in the sum's `by` index (or the whole table's total), and its new value
+//!    added under each key the new row has. A total of 0 is forgotten. Nothing is read to do
+//!    so, so two transactions adding to one total don't conflict.
 //!
 //! Whatever the outcome, the store then records that `i + 1` commands have been applied.
 //! A command's writes are applied in key order; if a key is written twice, the last write
@@ -72,9 +87,10 @@
 //!
 //! Pure: everything goes through the [`Store`] trait.
 
-use super::envelope::{DecodeError, Envelope, IndexKey, KeyRange, TableId, Read, Write, FORMAT};
+use super::amount::Amount;
+use super::envelope::{DecodeError, Envelope, IndexKey, KeyRange, TableId, Read, Write, EDGE_LIMIT, FORMAT};
 use super::key::Key;
-use super::schema::{ModelDef, Schema};
+use super::schema::{ModelDef, Schema, SumDef};
 use super::store::{Row, Store, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,6 +113,9 @@ pub enum Outcome {
     /// A schema transaction defined a model differently from its recorded definition of
     /// the same version: nothing was recorded.
     SchemaMismatch { model: TableId },
+    /// A sum's total (sum `sum` of `model`) would have passed what its type holds: nothing
+    /// was applied.
+    SumOverflow { model: TableId, sum: String },
     /// Not a transaction this code would write (bad JSON, an unknown model or index):
     /// nothing was applied.
     Invalid { reason: String },
@@ -204,10 +223,17 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
     }
     let mut record: Vec<(TableId, ModelDef)> = Vec::new();
     let mut drop: Vec<(TableId, String)> = Vec::new();
+    let mut drop_sums: Vec<(TableId, String)> = Vec::new();
     for (&model, def) in &e.define {
         let mut def = def.clone();
+        if let Some(why) = def.malformed() {
+            return Outcome::Invalid { reason: format!("model {model}: {why}") };
+        }
         for i in def.indexes.values_mut() {
             i.building = false;
+        }
+        for s in def.sums.values_mut() {
+            s.building = false;
         }
         def.rows_from = None;
         match store.model(model) {
@@ -230,10 +256,14 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
                 for (name, index) in def.indexes.iter_mut() {
                     index.building = old.indexes.get(name).map_or(has_rows, |o| o.building);
                 }
+                for (name, sum) in def.sums.iter_mut() {
+                    sum.building = old.sums.get(name).map_or(has_rows, |o| o.building);
+                }
                 // Until a migration finishes, older code may go on writing the model, and code
                 // that can't read the older rows is refused.
                 def.rows_from = has_rows.then(|| old.rows_from.unwrap_or(old.version));
                 drop.extend(old.indexes.keys().filter(|n| !def.indexes.contains_key(*n)).map(|n| (model, n.clone())));
+                drop_sums.extend(old.sums.keys().filter(|n| !def.sums.contains_key(*n)).map(|n| (model, n.clone())));
                 record.push((model, def));
             }
             Some(_) => {} // newer already: never go back
@@ -279,12 +309,26 @@ fn schema<S: Store>(store: &mut S, e: &Envelope) -> Outcome {
         for i in done.indexes.values_mut() {
             i.building = false;
         }
+        for s in done.sums.values_mut() {
+            s.building = false;
+        }
         done.rows_from = None;
         record.push((model, done));
     }
     for (model, index) in drop {
         for (sk, pk) in store.index_entries(model, &index) {
             store.index_remove(model, &index, &sk, &pk);
+        }
+    }
+    for (model, sum) in drop_sums {
+        for (group, _) in store.sum_totals(model, &sum) {
+            store.set_sum_total(model, &sum, &group, Amount::ZERO);
+        }
+        // So a sum added later under the same name doesn't take off values it never added.
+        for (key, mut row) in store.rows_in(model, &KeyRange::all()) {
+            if row.sums.remove(&sum).is_some() {
+                store.put(model, key, row);
+            }
         }
     }
     for (model, def) in record {
@@ -313,7 +357,40 @@ fn decide<S: Store>(store: &S, e: &Envelope) -> Outcome {
     if let Some((model, index, key)) = dangling(store, &finals) {
         return Outcome::Dangling { model, index, key };
     }
+    if let Some((model, sum)) = overflow(store, &finals) {
+        return Outcome::SumOverflow { model, sum };
+    }
     Outcome::Committed
+}
+
+/// The first sum (its model and name) whose total the writes would take past its type.
+fn overflow<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> Option<(TableId, String)> {
+    total_changes(store, finals).into_iter().find_map(|((model, sum, group), change)| {
+        let def = store.model(model)?.sums.remove(&sum)?;
+        let total = store.sum_total(model, &sum, &group) + change;
+        (!def.fits(total)).then_some((model, sum))
+    })
+}
+
+/// How much the writes change each total, by (model, sum, group): what each row adds once
+/// they are written, less what it added before.
+fn total_changes<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> BTreeMap<(TableId, String, Key), Amount> {
+    let mut changes = BTreeMap::new();
+    let mut defs: BTreeMap<TableId, BTreeMap<String, SumDef>> = BTreeMap::new();
+    for ((model, key), w) in finals {
+        let sums = defs.entry(*model).or_insert_with(|| store.model(*model).map(|d| d.sums).unwrap_or_default());
+        if sums.is_empty() {
+            continue;
+        }
+        if let Some(old) = store.get(*model, key) {
+            add_values(&mut changes, *model, sums, &old.sums, &old.indexes, true);
+        }
+        if let Write::Put { indexes, sums: values, .. } = w {
+            add_values(&mut changes, *model, sums, values, indexes, false);
+        }
+    }
+    changes.retain(|_, c: &mut Amount| !c.is_zero());
+    changes
 }
 
 /// Step 4: the first checked reference the writes would leave naming no row.
@@ -354,11 +431,26 @@ fn dangling<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> O
 }
 
 fn invalid<S: Store>(store: &S, e: &Envelope) -> Option<String> {
+    for r in &e.reads {
+        if let Read::Edge { index, limit, seen, keys, .. } = r {
+            if *limit as usize > EDGE_LIMIT || seen.len() > *limit as usize {
+                return Some(format!("an edge read of {} entries, limit {limit}: at most {EDGE_LIMIT}", seen.len()));
+            }
+            if keys.len() != if index.is_some() { seen.len() } else { 0 } {
+                return Some("an edge read's index keys don't match its entries".into());
+            }
+        }
+        if let Read::Sum { seen, .. } = r
+            && seen.parse::<i128>().is_err()
+        {
+            return Some(format!("a sum read saw {seen:?}, which isn't a whole number"));
+        }
+    }
     for w in &e.writes {
         let Some(def) = store.model(w.model()) else {
             return Some(format!("no model {}", w.model()));
         };
-        if let Write::Put { indexes, model_version, stamps, .. } = w {
+        if let Write::Put { indexes, model_version, stamps, sums, .. } = w {
             let v = *model_version;
             if v > def.version {
                 return Some(format!("model {} is written as version {v}, newer than its recorded version {}", w.model(), def.version));
@@ -382,6 +474,19 @@ fn invalid<S: Store>(store: &S, e: &Envelope) -> Option<String> {
                 // one per product), but each once.
                 if !seen.insert((&ik.index, &ik.key)) {
                     return Some(format!("index {:?} given the same key twice", ik.index));
+                }
+            }
+            // Every sum the model has, and no other (older code may lack sums the new version
+            // added, and name ones it dropped: see `write`).
+            if let Some((name, v)) = sums.iter().find(|(n, v)| def.sums.get(*n).is_some_and(|d| !d.holds(**v))) {
+                return Some(format!("sum {name:?} of model {} can't add {v}: its values are {}s", w.model(), def.sums[name].of.name()));
+            }
+            if !older {
+                if let Some(name) = sums.keys().find(|n| !def.sums.contains_key(*n)) {
+                    return Some(format!("model {} has no sum {name:?}", w.model()));
+                }
+                if let Some(name) = def.sums.keys().find(|n| !sums.contains_key(*n)) {
+                    return Some(format!("a write to model {} lacks a value for sum {name:?}", w.model()));
                 }
             }
             // Two writes in one slot have one time, so it can't be a key that must be unique
@@ -409,6 +514,13 @@ fn holds<S: Store>(store: &S, read: &Read) -> bool {
         }
         Read::Count { model, of: None, seen } => store.row_count(*model) == *seen,
         Read::Count { model, of: Some(ik), seen } => store.key_count(*model, &ik.index, &ik.key) == *seen,
+        Read::Edge { model, index: None, range, end, limit, seen, .. } => store.edge_keys(*model, range, *end, *limit as usize) == *seen,
+        Read::Edge { model, index: Some(index), end, limit, seen, keys, .. } => {
+            let range = read.edge_range().expect("an edge");
+            let now = store.edge_entries(*model, index, &range, *end, *limit as usize);
+            now.len() == seen.len() && now.iter().zip(keys.iter().zip(seen)).all(|((sk, pk), (k, p))| sk == k && pk == p)
+        }
+        Read::Sum { model, sum, of, seen } => seen.parse::<Amount>().is_ok_and(|seen| store.sum_total(*model, sum, of.as_ref().unwrap_or(&Key::default())) == seen),
     }
 }
 
@@ -469,9 +581,13 @@ fn note_items<S: Store>(store: &mut S, model: TableId, key: &Key, existed: bool,
 
 /// Step 5.
 fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), &Write>, mut changes: Option<&mut Vec<Change>>) {
+    // Worked out before any row changes, from the rows as they were.
+    let totals = total_changes(store, finals);
     for ((model, key), w) in finals {
         let (model, key) = (*model, key.clone());
         let old = store.get(model, &key);
+        let def = store.model(model);
+        let sum_defs = def.as_ref().map(|d| &d.sums);
         if old.is_some() || matches!(w, Write::Put { .. }) {
             note_items(store, model, &key, old.is_some(), w);
         }
@@ -482,15 +598,15 @@ fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), 
             }
         }
         match w {
-            Write::Put { value, indexes, model_version, .. } => {
-                // Only the indexes the model has now (older code may name dropped ones).
-                let defined = store.model(model).map(|d| d.indexes).unwrap_or_default();
-                let indexes: Vec<IndexKey> = indexes.iter().filter(|ik| defined.contains_key(&ik.index)).cloned().collect();
+            Write::Put { value, indexes, model_version, sums, .. } => {
+                // Only the indexes and sums the model has now (older code may name dropped ones).
+                let indexes: Vec<IndexKey> = indexes.iter().filter(|ik| def.as_ref().is_some_and(|d| d.indexes.contains_key(&ik.index))).cloned().collect();
+                let sums: BTreeMap<String, Amount> = sums.iter().filter(|(n, _)| sum_defs.is_some_and(|d| d.contains_key(*n))).map(|(n, v)| (n.clone(), *v)).collect();
                 for ik in &indexes {
                     store.index_insert(model, &ik.index, ik.key.clone(), key.clone());
                     store.set_table_version(Table::Index(model, ik.index.clone()), index);
                 }
-                let row = Row { version: index, model_version: *model_version, value: value.clone(), indexes };
+                let row = Row { version: index, model_version: *model_version, value: value.clone(), indexes, sums };
                 if let Some(c) = changes.as_deref_mut() {
                     c.push(Change { model, key: key.clone(), old: old.clone(), new: Some(row.clone()) });
                 }
@@ -508,12 +624,34 @@ fn write<S: Store>(store: &mut S, index: u64, finals: &BTreeMap<(TableId, Key), 
             }
         }
     }
+    for ((model, sum, group), change) in totals {
+        let total = store.sum_total(model, &sum, &group);
+        store.set_sum_total(model, &sum, &group, total + change);
+    }
+}
+
+/// Adds each of a row's values (or takes them off, if `off`) to the changes in `totals`, under
+/// each group the row's `indexes` give it in the sum's `by` (or the whole table's, the empty
+/// key).
+fn add_values(totals: &mut BTreeMap<(TableId, String, Key), Amount>, model: TableId, defs: &BTreeMap<String, SumDef>, values: &BTreeMap<String, Amount>, indexes: &[IndexKey], off: bool) {
+    for (name, &v) in values {
+        let Some(def) = defs.get(name) else { continue };
+        let v = if off { -v } else { v };
+        match &def.by {
+            None => *totals.entry((model, name.clone(), Key::default())).or_default() += v,
+            Some(by) => {
+                for ik in indexes.iter().filter(|ik| &ik.index == by) {
+                    *totals.entry((model, name.clone(), ik.key.clone())).or_default() += v;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::envelope::{KeyRange, Stamps, Value};
+    use crate::core::envelope::{End, KeyRange, Stamps, Value};
     use crate::core::key::ToKey;
     use crate::core::memstore::MemStore;
     use crate::core::schema::Schema;
@@ -532,7 +670,7 @@ mod tests {
 
     fn put(model: TableId, k: u32, v: &str, idx: &[(&str, &str)]) -> Write {
         let indexes = idx.iter().map(|(i, sk)| IndexKey { index: i.to_string(), key: sk.to_key() }).collect();
-        Write::Put { model, key: k.to_key(), value: json(v), indexes, model_version: 0, items: vec![], stamps: Stamps::default() }
+        Write::Put { model, key: k.to_key(), value: json(v), indexes, model_version: 0, items: vec![], stamps: Stamps::default(), sums: Default::default() }
     }
 
     fn user(k: u32, email: &str) -> Write {
@@ -575,6 +713,48 @@ mod tests {
         assert_eq!(apply(&mut s, 1, 0, &e), Outcome::Committed, "nothing written since the snapshot");
         let stale = Envelope::new(vec![scan(1)], vec![put(ITEM, 6, "0", &[])]);
         assert!(matches!(apply(&mut s, 2, 0, &stale), Outcome::Conflict { .. }), "row 5 was written at 1");
+    }
+
+    #[test]
+    fn an_edge_conflicts_only_when_the_entries_it_saw_change() {
+        let mut s = MemStore::with_schema(&schema());
+        let setup = Envelope::new(vec![], vec![put(ITEM, 2, "b", &[("tag", "m")]), put(ITEM, 4, "d", &[("tag", "p")]), put(ITEM, 6, "f", &[("tag", "t")])]);
+        assert_eq!(apply(&mut s, 0, 0, &setup), Outcome::Committed);
+        // The first two rows, and the first entry of the index from "n" on.
+        let first_rows = Read::Edge { model: ITEM, index: None, range: KeyRange::all(), from: None, to: None, end: End::First, limit: 2, seen: vec![2u32.to_key(), 4u32.to_key()], keys: vec![] };
+        let from_n = KeyRange { from: Some("n".to_key()), to: None };
+        let first_tag = Read::Edge { model: ITEM, index: Some("tag".into()), range: from_n.clone(), from: None, to: None, end: End::First, limit: 1, seen: vec![4u32.to_key()], keys: vec!["p".to_key()] };
+        let last_row = Read::Edge { model: ITEM, index: None, range: KeyRange::all(), from: None, to: None, end: End::Last, limit: 1, seen: vec![6u32.to_key()], keys: vec![] };
+        let reading = |r: &Read| Envelope::new(vec![r.clone()], vec![put(USER, 1, "x", &[])]);
+        // Writes further in, or outside the range, don't matter.
+        let mut t = s.clone();
+        assert_eq!(apply(&mut t, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 5, "e", &[("tag", "a")])])), Outcome::Committed);
+        for r in [&first_rows, &first_tag, &last_row] {
+            assert_eq!(apply(&mut t.clone(), 2, 0, &reading(r)), Outcome::Committed, "{r:?}");
+        }
+        // A row before the first, or after the last, does.
+        let mut t = s.clone();
+        assert_eq!(apply(&mut t, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 1, "a", &[("tag", "o")]), put(ITEM, 9, "z", &[])])), Outcome::Committed);
+        for r in [&first_rows, &first_tag, &last_row] {
+            assert!(matches!(apply(&mut t.clone(), 2, 0, &reading(r)), Outcome::Conflict { .. }), "{r:?}");
+        }
+        // So does a change of the first entry's key, though the row stays.
+        let mut t = s.clone();
+        assert_eq!(apply(&mut t, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 4, "d", &[("tag", "q")])])), Outcome::Committed);
+        assert!(matches!(apply(&mut t.clone(), 2, 0, &reading(&first_tag)), Outcome::Conflict { .. }));
+        assert_eq!(apply(&mut t.clone(), 2, 0, &reading(&first_rows)), Outcome::Committed, "the rows' keys didn't change");
+        // Fewer than the limit means there were no more: one more is a change.
+        let all_tags = Read::Edge { model: ITEM, index: Some("tag".into()), range: from_n, from: None, to: None, end: End::First, limit: 5, seen: vec![4u32.to_key(), 6u32.to_key()], keys: vec!["p".to_key(), "t".to_key()] };
+        assert_eq!(apply(&mut s.clone(), 1, 0, &reading(&all_tags)), Outcome::Committed);
+        let mut t = s.clone();
+        assert_eq!(apply(&mut t, 1, 0, &Envelope::new(vec![], vec![put(ITEM, 8, "h", &[("tag", "w")])])), Outcome::Committed);
+        assert!(matches!(apply(&mut t, 2, 0, &reading(&all_tags)), Outcome::Conflict { .. }));
+        // An edge longer than allowed, or with keys that don't match, is refused.
+        let long = Read::Edge { model: ITEM, index: None, range: KeyRange::all(), from: None, to: None, end: End::First, limit: EDGE_LIMIT as u32 + 1, seen: vec![], keys: vec![] };
+        let unmatched = Read::Edge { model: ITEM, index: Some("tag".into()), range: KeyRange::all(), from: None, to: None, end: End::First, limit: 2, seen: vec![2u32.to_key()], keys: vec![] };
+        for r in [long, unmatched] {
+            assert!(matches!(apply(&mut s.clone(), 1, 0, &reading(&r)), Outcome::Invalid { .. }), "{r:?}");
+        }
     }
 
     #[test]
@@ -665,7 +845,7 @@ mod tests {
         let v2 = Schema::new().model(ITEM, "Item", 2, &[("colour", false)]);
         let mut s = MemStore::default();
         apply(&mut s, 0, 0, &Envelope::define(v1.models.clone()));
-        let at = |v: u32, k: u32, tag: &str| Write::Put { model: ITEM, key: k.to_key(), value: json("1"), indexes: vec![IndexKey { index: "tag".into(), key: tag.to_key() }], model_version: v, items: vec![], stamps: Stamps::default() };
+        let at = |v: u32, k: u32, tag: &str| Write::Put { model: ITEM, key: k.to_key(), value: json("1"), indexes: vec![IndexKey { index: "tag".into(), key: tag.to_key() }], model_version: v, items: vec![], stamps: Stamps::default(), sums: Default::default() };
         apply(&mut s, 1, 0, &Envelope::new(vec![], vec![at(1, 1, "a"), at(1, 2, "b")]));
         // Version 2 drops "tag" (its entries go) and adds "colour", building: there are rows.
         assert_eq!(apply(&mut s, 2, 0, &Envelope::define(v2.models.clone())), Outcome::Committed);
@@ -677,7 +857,7 @@ mod tests {
         assert!(matches!(apply(&mut s, 4, 0, &Envelope::new(vec![], vec![at(3, 4, "c")])), Outcome::Invalid { .. }));
         // Finishing is refused while version 1 rows remain.
         assert!(matches!(apply(&mut s, 5, 0, &Envelope::finish(vec![ITEM])), Outcome::Invalid { .. }));
-        let v2row = |k: u32| Write::Put { model: ITEM, key: k.to_key(), value: json("2"), indexes: vec![IndexKey { index: "colour".into(), key: "red".to_key() }], model_version: 2, items: vec![], stamps: Stamps::default() };
+        let v2row = |k: u32| Write::Put { model: ITEM, key: k.to_key(), value: json("2"), indexes: vec![IndexKey { index: "colour".into(), key: "red".to_key() }], model_version: 2, items: vec![], stamps: Stamps::default(), sums: Default::default() };
         apply(&mut s, 6, 0, &Envelope::new(vec![], vec![v2row(1), v2row(2), v2row(3)]));
         assert_eq!(apply(&mut s, 7, 0, &Envelope::finish(vec![ITEM])), Outcome::Committed);
         assert!(!Store::model(&s, ITEM).unwrap().migrating());
@@ -702,9 +882,193 @@ mod tests {
         let unknown_index = Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("colour", "red")])]);
         assert!(matches!(apply(&mut s, 1, 0, &unknown_index), Outcome::Invalid { .. }));
         assert!(matches!(apply_command(&mut s, 2, 0, "not json"), Ok(Outcome::Invalid { .. })));
-        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":6,"writes":[]}"#), Err(Halt::UnknownFormat(6)));
+        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":7,"writes":[]}"#), Err(Halt::UnknownFormat(7)));
         assert_eq!(s.applied_index(), 3, "a halt does not count as applied");
         assert!(s.scan(ITEM, &KeyRange::all()).is_empty());
+    }
+
+    mod sums {
+        use super::*;
+        use crate::core::amount::IntType;
+
+        const ORDER: TableId = 3;
+
+        /// Orders, each with a total: summed over the table (`total`), by day (`by_day`), and
+        /// by product (`by_product`: an order of several products adds to each), with `gift`
+        /// an optional index (most orders have no key there) grouping `gifted`.
+        fn schema() -> Schema {
+            Schema::new()
+                .model(ORDER, "Order", 1, &[("day", false), ("product", false), ("gift", false)])
+                .sum(ORDER, "total", None)
+                .sum(ORDER, "by_day", Some("day"))
+                .sum(ORDER, "by_product", Some("product"))
+                .sum(ORDER, "gifted", Some("gift"))
+        }
+
+        /// An order of `pence` on `day`, of `products`, as model version `v`, giving a value
+        /// for each of `sums` (all four, if `None`).
+        fn order_as(v: u32, k: u32, day: u32, products: &[u32], gift: bool, pence: impl Into<Amount>, sums: Option<&[&str]>) -> Write {
+            let pence: Amount = pence.into();
+            let mut indexes = vec![IndexKey { index: "day".into(), key: day.to_key() }];
+            indexes.extend(products.iter().map(|p| IndexKey { index: "product".into(), key: p.to_key() }));
+            if gift {
+                indexes.push(IndexKey { index: "gift".into(), key: "yes".to_key() });
+            }
+            let names = sums.unwrap_or(&["total", "by_day", "by_product", "gifted"]);
+            let sums = names.iter().map(|n| (n.to_string(), pence)).collect();
+            Write::Put { model: ORDER, key: k.to_key(), value: json("{}"), indexes, model_version: v, items: vec![], stamps: Stamps::default(), sums }
+        }
+
+        fn order(k: u32, day: u32, products: &[u32], pence: impl Into<Amount>) -> Write {
+            order_as(0, k, day, products, false, pence, None)
+        }
+
+        fn total(s: &MemStore, sum: &str, group: Option<u32>) -> i128 {
+            Store::sum_total(s, ORDER, sum, &group.map_or(Key::default(), |g| g.to_key())).try_into().unwrap()
+        }
+
+        /// The groups of a sum with totals, and the totals.
+        fn totals(s: &MemStore, sum: &str) -> Vec<(Key, i128)> {
+            Store::sum_totals(s, ORDER, sum).into_iter().map(|(k, t)| (k, t.try_into().unwrap())).collect()
+        }
+
+        fn commit(s: &mut MemStore, writes: Vec<Write>) {
+            let at = s.applied_index();
+            assert_eq!(apply(s, at, 0, &Envelope::new(vec![], writes)), Outcome::Committed);
+            s.check_sums().unwrap();
+            s.check_indexes().unwrap();
+        }
+
+        #[test]
+        fn totals_follow_inserts_updates_and_removals() {
+            let mut s = MemStore::with_schema(&schema());
+            commit(&mut s, vec![order(1, 10, &[7], 500), order(2, 10, &[7, 8], 250)]);
+            assert_eq!(total(&s, "total", None), 750);
+            assert_eq!(total(&s, "by_day", Some(10)), 750);
+            // A row with two keys in `by` adds to each.
+            assert_eq!((total(&s, "by_product", Some(7)), total(&s, "by_product", Some(8))), (750, 250));
+            // A row the optional index leaves out adds nothing.
+            assert_eq!(totals(&s, "gifted"), vec![]);
+            commit(&mut s, vec![order_as(0, 3, 11, &[8], true, 40, None)]);
+            assert_eq!(totals(&s, "gifted"), vec![("yes".to_key(), 40)]);
+            // An update moving an order to another day, with another value and products.
+            commit(&mut s, vec![order(2, 11, &[9], -100)]);
+            assert_eq!(total(&s, "total", None), 440);
+            assert_eq!((total(&s, "by_day", Some(10)), total(&s, "by_day", Some(11))), (500, -60));
+            assert_eq!((total(&s, "by_product", Some(7)), total(&s, "by_product", Some(8)), total(&s, "by_product", Some(9))), (500, 40, -100));
+            // Removals take values off; a total that reaches 0 is forgotten.
+            commit(&mut s, vec![Write::Remove { model: ORDER, key: 1u32.to_key() }]);
+            assert_eq!(totals(&s, "by_day"), vec![(11u32.to_key(), -60)]);
+            commit(&mut s, vec![Write::Remove { model: ORDER, key: 2u32.to_key() }, Write::Remove { model: ORDER, key: 3u32.to_key() }]);
+            for sum in ["total", "by_day", "by_product", "gifted"] {
+                assert_eq!(totals(&s, sum), vec![], "{sum}");
+            }
+            // Values at the ends of i64 add up without overflowing.
+            commit(&mut s, vec![order(1, 1, &[], i64::MAX), order(2, 1, &[], i64::MAX), order(3, 2, &[], i64::MIN)]);
+            assert_eq!(total(&s, "total", None), i128::from(i64::MAX) * 2 + i128::from(i64::MIN));
+        }
+
+        #[test]
+        fn a_write_that_would_take_a_total_past_its_type_is_refused() {
+            // Sums of `u8`s, with `u16` totals.
+            let mut bytes = schema();
+            bytes.models.get_mut(&ORDER).unwrap().sums.values_mut().for_each(|d| d.of = IntType::U8);
+            let mut s = MemStore::with_schema(&bytes);
+            let negative = Envelope::new(vec![], vec![order(1, 10, &[], -1)]);
+            assert!(matches!(apply(&mut s, 0, 0, &negative), Outcome::Invalid { reason } if reason.contains("u8")));
+            commit(&mut s, (1..=257).map(|k| order(k, 10, &[], 255)).collect());
+            assert_eq!(total(&s, "total", None), 65_535);
+            let at = s.applied_index();
+            let over = Envelope::new(vec![], vec![order(258, 10, &[], 1)]);
+            assert_eq!(apply(&mut s, at, 0, &over), Outcome::SumOverflow { model: ORDER, sum: "by_day".into() });
+            // Room made in the same write, by an update or a removal, is room.
+            commit(&mut s, vec![order(258, 10, &[], 1), order(1, 10, &[], 254)]);
+            commit(&mut s, vec![order(259, 10, &[], 255), Write::Remove { model: ORDER, key: 2u32.to_key() }]);
+            assert_eq!(total(&s, "by_day", Some(10)), 65_535);
+            // A `u128`'s total is a `u128` too.
+            let mut wide = schema();
+            wide.models.get_mut(&ORDER).unwrap().sums.values_mut().for_each(|d| d.of = IntType::U128);
+            let mut s = MemStore::with_schema(&wide);
+            commit(&mut s, vec![order(1, 10, &[], u128::MAX)]);
+            assert_eq!(Store::sum_total(&s, ORDER, "total", &Key::default()), Amount::from(u128::MAX));
+            let over = Envelope::new(vec![], vec![order(2, 10, &[], 1)]);
+            assert!(matches!(apply(&mut s, 1, 0, &over), Outcome::SumOverflow { .. }));
+            // A signed sum (of `i64`s here) doesn't take what an unsigned one does.
+            let mut s = MemStore::with_schema(&schema());
+            let big = Envelope::new(vec![], vec![order(1, 10, &[], u64::MAX)]);
+            assert!(matches!(apply(&mut s, 0, 0, &big), Outcome::Invalid { reason } if reason.contains("i64")));
+        }
+
+        #[test]
+        fn writers_adding_to_one_total_do_not_conflict() {
+            let mut s = MemStore::with_schema(&schema());
+            // Two transactions from one snapshot, each adding an order to day 10, each having
+            // read its own order's key (absent).
+            let adding = |k: u32| Envelope::new(vec![Read::Get { model: ORDER, key: k.to_key(), version: None }], vec![order(k, 10, &[], 100)]);
+            assert_eq!(apply(&mut s, 0, 0, &adding(1)), Outcome::Committed);
+            assert_eq!(apply(&mut s, 1, 0, &adding(2)), Outcome::Committed);
+            assert_eq!(total(&s, "by_day", Some(10)), 200);
+        }
+
+        #[test]
+        fn a_write_gives_every_sum_and_no_other() {
+            let mut s = MemStore::with_schema(&schema());
+            let lacking = order_as(0, 1, 10, &[], false, 5, Some(&["total", "by_day", "by_product"]));
+            assert!(matches!(apply(&mut s, 0, 0, &Envelope::new(vec![], vec![lacking])), Outcome::Invalid { reason } if reason.contains("gifted")));
+            let extra = order_as(0, 1, 10, &[], false, 5, Some(&["total", "by_day", "by_product", "gifted", "tax"]));
+            assert!(matches!(apply(&mut s, 1, 0, &Envelope::new(vec![], vec![extra])), Outcome::Invalid { reason } if reason.contains("tax")));
+            assert!(totals(&s, "total").is_empty());
+            // A value its sum's type can't have: past i64 for a signed sum.
+            let big = order(1, 10, &[], i128::from(i64::MAX) + 1);
+            assert!(matches!(apply(&mut s, 2, 0, &Envelope::new(vec![], vec![big])), Outcome::Invalid { reason } if reason.contains("i64")));
+            // A definition grouping a sum by an index it doesn't have.
+            let bad = Schema::new().model(9, "Bad", 1, &[]).sum(9, "x", Some("day"));
+            assert!(matches!(apply(&mut s, 3, 0, &Envelope::define(bad.models)), Outcome::Invalid { .. }));
+        }
+
+        #[test]
+        fn a_new_sum_builds_until_the_migration_finishes_and_a_dropped_one_is_forgotten() {
+            let v1 = Schema::new().model(ORDER, "Order", 1, &[("day", false), ("product", false), ("gift", false)]).sum(ORDER, "total", None);
+            let v2 = Schema::new().model(ORDER, "Order", 2, &[("day", false), ("product", false), ("gift", false)]).sum(ORDER, "by_day", Some("day"));
+            let mut s = MemStore::default();
+            apply(&mut s, 0, 0, &Envelope::define(v1.models.clone()));
+            commit(&mut s, vec![order_as(1, 1, 10, &[], false, 300, Some(&["total"])), order_as(1, 2, 11, &[], false, 200, Some(&["total"]))]);
+            assert_eq!(total(&s, "total", None), 500);
+            // Version 2 drops "total" (its totals, and the rows' values, go) and adds "by_day",
+            // building: there are rows.
+            assert_eq!(apply(&mut s, 2, 0, &Envelope::define(v2.models.clone())), Outcome::Committed);
+            let def = Store::model(&s, ORDER).unwrap();
+            assert!(def.sums["by_day"].building && !def.sums.contains_key("total"));
+            assert!(totals(&s, "total").is_empty());
+            assert!(s.rows(ORDER).all(|(_, r)| r.sums.is_empty()));
+            s.check_sums().unwrap();
+            // While it builds, older code may still write, without the new sum (and its value
+            // for the dropped one is ignored).
+            commit(&mut s, vec![order_as(1, 3, 10, &[], false, 50, Some(&["total"]))]);
+            assert!(totals(&s, "by_day").is_empty());
+            // The migration rewrites every row as version 2.
+            commit(&mut s, (1..=3).map(|k| order_as(2, k, 10 + k % 2, &[], false, 100 * i128::from(k), Some(&["by_day"]))).collect());
+            assert_eq!(apply(&mut s, 5, 0, &Envelope::finish(vec![ORDER])), Outcome::Committed);
+            assert!(!Store::model(&s, ORDER).unwrap().sums["by_day"].building);
+            assert_eq!(totals(&s, "by_day"), vec![(10u32.to_key(), 200), (11u32.to_key(), 400)]);
+            // Now every write gives it.
+            assert!(matches!(apply(&mut s, 6, 0, &Envelope::new(vec![], vec![order_as(2, 4, 10, &[], false, 1, Some(&[]))])), Outcome::Invalid { .. }));
+            // Adding "total" back, under the same name, starts from nothing.
+            let v3 = Schema::new().model(ORDER, "Order", 3, &[("day", false), ("product", false), ("gift", false)]).sum(ORDER, "by_day", Some("day")).sum(ORDER, "total", None);
+            assert_eq!(apply(&mut s, 7, 0, &Envelope::define(v3.models.clone())), Outcome::Committed);
+            assert!(Store::model(&s, ORDER).unwrap().sums["total"].building);
+            commit(&mut s, (1..=3).map(|k| order_as(3, k, 10, &[], false, 1, Some(&["by_day", "total"]))).collect());
+            assert_eq!(apply(&mut s, 9, 0, &Envelope::finish(vec![ORDER])), Outcome::Committed);
+            assert_eq!((total(&s, "total", None), total(&s, "by_day", Some(10))), (3, 3));
+            // A sum can't change how it groups.
+            let regrouped = Schema::new().model(ORDER, "Order", 4, &[("day", false), ("product", false), ("gift", false)]).sum(ORDER, "by_day", Some("product")).sum(ORDER, "total", None);
+            assert!(matches!(apply(&mut s, 10, 0, &Envelope::define(regrouped.models)), Outcome::Invalid { reason } if reason.contains("by_day")));
+            // A sum added to an empty table is ready at once.
+            let mut e = MemStore::default();
+            apply(&mut e, 0, 0, &Envelope::define(v1.models.clone()));
+            apply(&mut e, 1, 0, &Envelope::define(v2.models.clone()));
+            assert!(!Store::model(&e, ORDER).unwrap().sums["by_day"].building);
+        }
     }
 
     mod references {
@@ -728,7 +1092,7 @@ mod tests {
         /// A row whose secondary keys are other rows' primary keys.
         fn row(model: TableId, k: u32, refs: &[(&str, u32)]) -> Write {
             let indexes = refs.iter().map(|(i, to)| IndexKey { index: i.to_string(), key: to.to_key() }).collect();
-            Write::Put { model, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![], stamps: Stamps::default() }
+            Write::Put { model, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![], stamps: Stamps::default(), sums: Default::default() }
         }
 
         fn gone(model: TableId, k: u32) -> Write {
@@ -842,7 +1206,7 @@ mod tests {
             // While the index builds, the check isn't in force: version 2 rows may dangle.
             let v2row = |k: u32, to: u32| {
                 let Write::Put { model, key, value, indexes, .. } = row(ORDER, k, &[("customer", to)]) else { unreachable!() };
-                Write::Put { model, key, value, indexes, model_version: 2, items: vec![], stamps: Stamps::default() }
+                Write::Put { model, key, value, indexes, model_version: 2, items: vec![], stamps: Stamps::default(), sums: Default::default() }
             };
             assert_eq!(apply(&mut s, 3, 0, &Envelope::new(vec![], vec![v2row(1, 9)])), Outcome::Committed);
             assert_eq!(apply(&mut s, 4, 0, &Envelope::finish(vec![ORDER])), dangling(ORDER, "customer", 9));
@@ -867,7 +1231,7 @@ mod tests {
         let c = |k: u8| format!("{k:02x}").repeat(32);
         let holding = |k: u32, items: &[u8]| {
             let Write::Put { model, key, value, indexes, model_version, .. } = put(ITEM, k, "1", &[]) else { unreachable!() };
-            Write::Put { model, key, value, indexes, model_version, items: items.iter().map(|&i| c(i)).collect(), stamps: Stamps::default() }
+            Write::Put { model, key, value, indexes, model_version, items: items.iter().map(|&i| c(i)).collect(), stamps: Stamps::default(), sums: Default::default() }
         };
         let refs = |s: &MemStore| s.item_refs().iter().map(|(k, n)| (k[..2].to_string(), *n)).collect::<Vec<_>>();
         // Two rows hold item 1; one holds item 2 too.
@@ -899,6 +1263,7 @@ mod tests {
             model_version: 0,
             items: vec![],
             stamps,
+            sums: Default::default(),
         };
         let both = || Stamps { value: vec![6], keys: vec![(0, 0)] };
         let mut s = MemStore::with_schema(&schema());

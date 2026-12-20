@@ -1,4 +1,4 @@
-//! The schema: which models exist, and their secondary indexes.
+//! The schema: which models exist, their secondary indexes, and their sums.
 //!
 //! Applying needs to know which models and indexes exist, which indexes are unique, and
 //! which are checked references to another model. The schema is recorded in the log, by
@@ -7,6 +7,7 @@
 //!
 //! Pure: no IO, clocks or threads.
 
+use crate::core::amount::{Amount, IntType};
 use super::envelope::TableId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +32,41 @@ pub struct IndexDef {
     /// placed_at`, `by(email)`): a new version can't change it (see [`super::apply`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub over: Option<String>,
+}
+
+/// One sum of a model: the total of a value each row gives, for the whole table or (with
+/// `by`) for each key of one of its indexes. The applier keeps the totals, from the values
+/// each write carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SumDef {
+    /// The index whose keys group it: a row adds its value under each key it has there (none,
+    /// if the index leaves it out). `None`: one total for the whole table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// What it adds up, if not simply the field it is named after (`Order::net`): a new
+    /// version can't change it, as for an index's `over`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<String>,
+    /// Added to a table that already had rows, and not yet covering them all: reading it is
+    /// refused until a migration finishes, as for an index.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub building: bool,
+    /// The type of what it adds up (each row's value), which gives its total's type: the next
+    /// wider type of the same signedness (an `i64`'s total is an `i128`).
+    pub of: IntType,
+}
+
+impl SumDef {
+    /// Whether a row may give `value` for it.
+    pub fn holds(&self, value: Amount) -> bool {
+        self.of.holds(value)
+    }
+
+    /// Whether it may have a total of `total`.
+    pub fn fits(&self, total: Amount) -> bool {
+        self.of.total().holds(total)
+    }
 }
 
 /// What a checked reference names, and what removing that row does to it.
@@ -67,7 +103,7 @@ pub enum Encoding {
     Postcard,
 }
 
-/// One model: a table of rows, by primary key, and its secondary indexes, by name.
+/// One model: a table of rows, by primary key, its secondary indexes and its sums, by name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelDef {
@@ -77,6 +113,8 @@ pub struct ModelDef {
     pub encoding: Encoding,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indexes: BTreeMap<String, IndexDef>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sums: BTreeMap<String, SumDef>,
     /// The fingerprint of the version's field description
     /// ([`super::fields::FieldsDef::fingerprint`]); `None` for a byte-level model, or one
     /// recorded before fingerprints existed (filled in when code that has one opens it).
@@ -102,7 +140,14 @@ impl Schema {
     /// Adds a JSON model with these `(index name, unique)` secondary indexes.
     pub fn model(mut self, id: TableId, name: &str, version: u32, indexes: &[(&str, bool)]) -> Schema {
         let indexes = indexes.iter().map(|&(n, unique)| (n.to_string(), IndexDef { unique, building: false, references: None, over: None })).collect();
-        self.models.insert(id, ModelDef { name: name.into(), version, encoding: Encoding::Json, indexes, fields_hash: None, rows_from: None });
+        self.models.insert(id, ModelDef { name: name.into(), version, encoding: Encoding::Json, indexes, sums: BTreeMap::new(), fields_hash: None, rows_from: None });
+        self
+    }
+
+    /// Gives `model` sum `name`, grouped by index `by` (or not), for tests.
+    pub fn sum(mut self, model: TableId, name: &str, by: Option<&str>) -> Schema {
+        let def = self.models.get_mut(&model).expect("the model is defined");
+        def.sums.insert(name.to_string(), SumDef { by: by.map(str::to_string), over: None, building: false, of: IntType::I64 });
         self
     }
 
@@ -133,11 +178,15 @@ impl Schema {
 }
 
 impl ModelDef {
-    /// The same definition, whatever state its indexes are in. Fingerprints are compared
+    /// The same definition, whatever state its indexes and sums are in. Fingerprints are compared
     /// only when both have one: a definition recorded before fingerprints existed matches its
     /// version with any.
     pub fn same_as(&self, other: &ModelDef) -> bool {
-        let shape = |d: &ModelDef| (d.name.clone(), d.version, d.encoding, d.indexes.iter().map(|(n, i)| (n.clone(), i.unique, i.references, i.over.clone())).collect::<Vec<_>>());
+        let shape = |d: &ModelDef| {
+            let indexes: Vec<_> = d.indexes.iter().map(|(n, i)| (n.clone(), i.unique, i.references, i.over.clone())).collect();
+            let sums: Vec<_> = d.sums.iter().map(|(n, s)| (n.clone(), s.by.clone(), s.over.clone(), s.of)).collect();
+            (d.name.clone(), d.version, d.encoding, indexes, sums)
+        };
         let fields = match (&self.fields_hash, &other.fields_hash) {
             (Some(a), Some(b)) => a == b,
             _ => true,
@@ -152,18 +201,36 @@ impl ModelDef {
     }
 
     /// Whether a migration is in progress: some rows may still be of an older version (and
-    /// some index may still be building).
+    /// some index or sum may still be building).
     pub fn migrating(&self) -> bool {
         self.rows_from.is_some()
     }
 
     /// Why `next`, a later version, can't follow this one, whatever the rows hold.
     pub fn cannot_become(&self, next: &ModelDef) -> Option<String> {
-        next.indexes.iter().find_map(|(name, index)| match self.indexes.get(name) {
+        let index = next.indexes.iter().find_map(|(name, index)| match self.indexes.get(name) {
             Some(o) if o.unique != index.unique => Some(format!("index {name:?} cannot change whether it is unique")),
             // The rows' entries were made the old way, and older code, writing during the
             // migration, would go on making them so.
             Some(o) if o.over != index.over => Some(format!("index {name:?} cannot change what it is over: give it another name")),
+            _ => None,
+        });
+        // Likewise the totals, and the values each row keeps.
+        index.or_else(|| {
+            next.sums.iter().find_map(|(name, sum)| match self.sums.get(name) {
+                Some(o) if o.by != sum.by || o.over != sum.over || o.of != sum.of => {
+                    Some(format!("sum {name:?} cannot change what it adds up, its type or how it groups: give it another name"))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// Why this definition can't be recorded at all: a sum grouped by an index it doesn't
+    /// have.
+    pub fn malformed(&self) -> Option<String> {
+        self.sums.iter().find_map(|(name, sum)| match &sum.by {
+            Some(by) if !self.indexes.contains_key(by) => Some(format!("sum {name:?} is grouped by index {by:?}, which it doesn't have")),
             _ => None,
         })
     }

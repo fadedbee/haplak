@@ -91,6 +91,8 @@ app-product-discontinued = No longer sold
 app-stock-discontinue = Discontinue
 app-stock-discontinued = Discontinued
 app-stock-bring-back = Bring back
+app-takings-heading = Takings
+app-takings-none = No orders in the last week.
 app-discontinue-has-stock = { $count ->
     [one] There's still one in stock: only a product with none left can be discontinued.
    *[other] There are still { $count } in stock: only a product with none left can be discontinued.

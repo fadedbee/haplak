@@ -18,6 +18,8 @@ deep.
 | Models | Active Record | the ORM | Ecto schemas | `#[haplak::model]` structs (Chapter 3) |
 | Queries | `where`, scopes | querysets | `Ecto.Query` | `get`, `range` and `range_by` on keys and indexes (Chapters 3, 11) |
 | The newest, `LIMIT`, counts | `order(..).limit(20)`, `count` | `order_by(..)[:20]`, `count()` | `limit`, `Repo.aggregate` | `last_n_by`, `first_n_by`, `count`, `count_by` (Chapter 11) |
+| Totals and averages (`SUM`, `GROUP BY`) | `sum`, `group(..).sum` | `aggregate(Sum(..))`, `annotate` | `Repo.aggregate`, `group_by` | `#[sum]` and `#[sum(by = index)]` on a field, read with `sum`, `sum_by` and `sums_by`; an average is a sum over `count_by` (Chapter 11) |
+| The smallest and largest (`MIN`, `MAX`) | `minimum`, `maximum` | `aggregate(Min(..))` | `Repo.aggregate(.., :min)` | `min_by`, `max_by` on an index, or `first_by`, `last_by` for the row (Chapter 11) |
 | The next page, by key | a gem (`pagy`) | `CursorPagination` in REST framework | a library (`paginator`) | `after` and `before` on an index (Chapter 11) |
 | Indexes over several columns, partial ones | `add_index` | `Meta.indexes` | `create index` | `index(fields(a, b))`, `index(name = "..", by = function)` on the model (Chapter 11) |
 | Deleting what belongs to a row | `dependent: :destroy` | `on_delete=CASCADE` | `on_delete: :delete_all` | `#[reference(on_delete = "cascade")]` (Chapter 13) |

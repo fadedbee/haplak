@@ -9,4 +9,4 @@
 
 pub mod core;
 
-pub use crate::core::message::{Arg, Currency, Message, Money};
+pub use crate::core::message::{Arg, Currency, Message, MinorUnits, Money};

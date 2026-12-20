@@ -3,10 +3,12 @@
 //!
 //! Pure: the traits and types only.
 
-use super::envelope::{EntryRange, IndexKey, KeyRange, TableId, Value};
+use crate::core::amount::Amount;
+use super::envelope::{End, EntryRange, IndexKey, KeyRange, TableId, Value};
 use super::key::Key;
 use super::schema::{ModelDef, Schema};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// A stored row.
@@ -21,6 +23,10 @@ pub struct Row {
     /// Its secondary keys, kept with it so that an update or removal can delete the old
     /// index entries without decoding the value.
     pub indexes: Vec<IndexKey>,
+    /// Its value for each of the model's sums, kept likewise, so that an update or removal
+    /// can take the old values off the totals.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sums: BTreeMap<String, Amount>,
 }
 
 /// A model's rows, or one of its secondary indexes: what a scan covers, and what has a
@@ -101,6 +107,32 @@ pub trait Snapshot {
         self.index_scan(model, index, &KeyRange::only(key)).len() as u64
     }
 
+    /// The total of sum `sum` of `model` for group `group` (the empty key for a sum without
+    /// `by`): 0 if no row adds to it.
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount;
+
+    /// The first `limit` groups of sum `sum` of `model` with keys in `range` and a total
+    /// (never 0), in key order, with their totals.
+    fn sum_groups(&self, model: TableId, sum: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Amount)>;
+
+    /// The first `limit` keys of `index` in `range`, in key order, each with how many rows have
+    /// it. A store that keeps the numbers overrides it.
+    fn index_groups(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, u64)> {
+        let mut out: Vec<(Key, u64)> = Vec::new();
+        for (sk, _) in self.index_scan(model, index, range) {
+            if let Some((k, n)) = out.last_mut()
+                && *k == sk
+            {
+                *n += 1;
+            } else if out.len() == limit {
+                break;
+            } else {
+                out.push((sk, 1));
+            }
+        }
+        out
+    }
+
     /// The schema recorded so far.
     fn schema(&self) -> Schema;
 }
@@ -124,6 +156,40 @@ pub trait Store {
 
     /// An index's entries, as `(secondary key, primary key)`.
     fn index_entries(&self, model: TableId, index: &str) -> Vec<(Key, Key)>;
+
+    /// The primary keys of the first (or last, the last first) `limit` of a model's rows in
+    /// `range`, for an [`super::envelope::Read::Edge`]. A store that can stop reading early
+    /// overrides it.
+    fn edge_keys(&self, model: TableId, range: &KeyRange, end: End, limit: usize) -> Vec<Key> {
+        let mut keys: Vec<Key> = self.rows_in(model, range).into_iter().map(|(k, _)| k).collect();
+        if end == End::Last {
+            keys.reverse();
+        }
+        keys.truncate(limit);
+        keys
+    }
+
+    /// The first (or last, the last first) `limit` of an index's entries in `range`, as
+    /// `(secondary key, primary key)`. A store that can stop reading early overrides it.
+    fn edge_entries(&self, model: TableId, index: &str, range: &EntryRange, end: End, limit: usize) -> Vec<(Key, Key)> {
+        let mut entries: Vec<(Key, Key)> = self.index_entries(model, index).into_iter().filter(|(sk, pk)| range.contains(sk, pk)).collect();
+        entries.sort();
+        if end == End::Last {
+            entries.reverse();
+        }
+        entries.truncate(limit);
+        entries
+    }
+
+    /// The total of sum `sum` of `model` for group `group` (the empty key for a sum without
+    /// `by`): 0 if no row adds to it.
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount;
+
+    /// Sets it (0: forgets the group).
+    fn set_sum_total(&mut self, model: TableId, sum: &str, group: &Key, total: Amount);
+
+    /// Every group of sum `sum` of `model` with a total, in key order.
+    fn sum_totals(&self, model: TableId, sum: &str) -> Vec<(Key, Amount)>;
 
     /// The highest row version written in `table`, if anything has been.
     fn table_version(&self, table: &Table) -> Option<u64>;

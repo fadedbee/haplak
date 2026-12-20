@@ -37,7 +37,7 @@ pub struct Product {
 impl Product {
     /// Its price, shown in the viewer's language: `£24.00`.
     pub fn price(&self) -> Money {
-        Money::gbp(self.price_pence as i64)
+        Money::gbp(self.price_pence)
     }
 
     // ANCHOR: on_sale_key

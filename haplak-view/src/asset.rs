@@ -20,9 +20,21 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ring::digest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+
+/// Every fingerprinted path this process serves, by prefix: each [`Assets`] adds its own when
+/// made (apps make theirs before serving, to build the router). What a joining page's tracked
+/// scripts and stylesheets are checked against.
+static SERVED: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Default::default);
+
+/// Whether a page tracking `tracked` (its scripts' and stylesheets' URLs) on `host` was drawn by
+/// another build (see [`crate::core::asset::page_is_stale`]).
+pub(crate) fn page_is_stale<'a>(tracked: impl IntoIterator<Item = &'a str>, host: Option<&str>) -> bool {
+    let served = SERVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::core::asset::page_is_stale(tracked, host, &served)
+}
 
 /// A set of files, served under one prefix.  Keep it in a static, so each
 /// file is compressed once per process however many routers serve it.
@@ -57,7 +69,10 @@ impl Assets {
                 let file = File { href, hash, content_type: content_type(name), body, gzip: OnceLock::new(), brotli: OnceLock::new() };
                 (name.to_string(), Arc::new(file))
             })
-            .collect();
+            .collect::<HashMap<String, Arc<File>>>();
+        let mut served = SERVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        served.entry(prefix.to_string()).or_default().extend(files.values().map(|f| f.href.clone()));
+        drop(served);
         Assets { prefix, files: Arc::new(files) }
     }
 

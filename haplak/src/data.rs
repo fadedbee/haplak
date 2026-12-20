@@ -13,7 +13,7 @@
 use crate::core::data::Asked;
 pub use crate::core::data::PATH;
 use haplak_auth::HasAuth;
-use haplak_db::console::{Console, ShownRow, TableLine};
+use haplak_db::console::{Console, ShownRow, ShownSum, TableLine};
 use haplak_db::core::console::{ShownValue, cell};
 use haplak_db::{Database, Error};
 use haplak_view::{LiveContext, LiveSession, LiveView, Params, Refusal, Rendered, Template, msg};
@@ -81,6 +81,19 @@ struct Field {
     cell: Cell,
 }
 
+/// How many groups of each grouped sum a table's page shows.
+const SUM_GROUPS: usize = 20;
+
+/// One line of a table's sums: a total, one group's total, or why a sum isn't shown.
+struct SumLine {
+    name: String,
+    /// The group (its index and key), or nothing for the whole table's total.
+    group: String,
+    total: String,
+    /// It says why, or that there are more groups, rather than being a total.
+    muted: bool,
+}
+
 /// A link to the rows of another table that refer to one.
 struct Link {
     text: String,
@@ -103,6 +116,8 @@ pub struct TableLive {
     /// The primary key's field (none if it isn't shown), and the indexes rows may be found by.
     key_field: Option<String>,
     indexes: Vec<String>,
+    /// The table's sums (on its page, not a row's).
+    sums: Vec<ShownSum>,
     found: Result<Found, String>,
 }
 
@@ -126,6 +141,7 @@ struct TablePage<'a> {
     heads: Vec<String>,
     rows: Vec<Vec<Cell>>,
     more: Option<String>,
+    sums: Vec<SumLine>,
 }
 
 impl TableLive {
@@ -137,10 +153,11 @@ impl TableLive {
                 None => c.list(&asked.list()).map(|l| Found::Rows { rows: l.rows, more: l.more }),
             };
             let indexes = c.indexes(&asked.model)?.into_iter().map(|i| i.name.clone()).collect();
-            Ok((c.count(&asked.model, None)?, c.key_field(&asked.model)?.map(String::from), indexes, found))
+            let sums = if asked.key.is_none() { c.sums(&asked.model, SUM_GROUPS)? } else { Vec::new() };
+            Ok((c.count(&asked.model, None)?, c.key_field(&asked.model)?.map(String::from), indexes, sums, found))
         });
         match read.await {
-            Ok((count, key_field, indexes, found)) => (self.count, self.key_field, self.indexes, self.found) = (count, key_field, indexes, found),
+            Ok((count, key_field, indexes, sums, found)) => (self.count, self.key_field, self.indexes, self.sums, self.found) = (count, key_field, indexes, sums, found),
             Err(e) => self.found = Err(e),
         }
     }
@@ -160,7 +177,7 @@ impl<S: HasAuth> LiveView<S> for TableLive {
             Err(e) => return Err(Refusal::unavailable(msg!("haplak-data-problem", error = e))),
         }
         ctx.set_title(&asked.model);
-        Ok(TableLive { asked, count: 0, key_field: None, indexes: Vec::new(), found: Ok(Found::Row(None, Vec::new())) })
+        Ok(TableLive { asked, count: 0, key_field: None, indexes: Vec::new(), sums: Vec::new(), found: Ok(Found::Row(None, Vec::new())) })
     }
 
     async fn handle_params(&mut self, ctx: &mut LiveContext<S>, params: &Params) {
@@ -196,7 +213,23 @@ impl<S: HasAuth> LiveView<S> for TableLive {
             heads: Vec::new(),
             rows: Vec::new(),
             more: None,
+            sums: Vec::new(),
         };
+        for s in &self.sums {
+            let line = |group: String, total: String, muted: bool| SumLine { name: s.name.clone(), group, total, muted };
+            let by = s.by.as_deref().unwrap_or("");
+            match (&s.withheld, s.total) {
+                (Some(why), _) => page.sums.push(line(String::new(), ctx.t(&msg!("haplak-data-sum-withheld", why = why.as_str())), true)),
+                (None, Some(total)) => page.sums.push(line(String::new(), total.to_string(), false)),
+                (None, None) if s.groups.is_empty() => page.sums.push(line(by.to_string(), ctx.t(&msg!("haplak-data-sum-no-groups")), true)),
+                (None, None) => {
+                    page.sums.extend(s.groups.iter().map(|(key, total)| line(format!("{by} {key}"), total.to_string(), false)));
+                    if s.more {
+                        page.sums.push(line(by.to_string(), ctx.t(&msg!("haplak-data-sum-more", shown = SUM_GROUPS)), true));
+                    }
+                }
+            }
+        }
         match &self.found {
             Err(e) => page.problem = Some(e),
             Ok(Found::Row(None, _)) => page.missing = a.key.as_deref(),

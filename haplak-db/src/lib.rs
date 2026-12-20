@@ -76,7 +76,8 @@ pub use crate::applier::Applied;
 pub use crate::core::apply::{apply, apply_command, skip, Halt, Outcome};
 pub use crate::core::envelope::{EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write};
 pub use crate::core::key::{Key, ToKey};
-pub use crate::core::schema::{Encoding, OnDelete, Reference, Schema};
+pub use crate::core::amount::{Amount, IntType};
+pub use crate::core::schema::{Encoding, OnDelete, Reference, Schema, SumDef};
 pub use crate::core::txn::{RowView, RawTx, RawTxError};
 pub use crate::database::{refused, Committed, Database, DbConfig, Error, Freshness, Migrated, DEFAULT_CACHE_BYTES, DEFAULT_COMPACT_EVERY_BYTES, MAX_COMMAND_BYTES, BLOB_WAIT};
 pub use crate::deadline::{FailingDeadline, Held as DeadlinesHeld};
@@ -85,7 +86,7 @@ pub use crate::core::time::{AgreedTime, ClusterTime, Date, ExternalTime, NotADat
 pub use crate::local_time::LocalTime;
 pub use crate::id::Id;
 pub use crate::reference::{probe as reference_probe, Follow, RefDef, RefTarget, References, Ref};
-pub use crate::model::{decode, encode, Index, IndexOn, Model, ModelCodec, Models, Narrowed, Only};
+pub use crate::model::{decode, encode, Index, IndexOn, Model, ModelCodec, Models, Narrowed, Only, Sum};
 pub use crate::blob::{Blob, BlobField};
 pub use crate::store_redb::RedbSnapshot;
 pub use crate::sequence::Sequence;

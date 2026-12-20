@@ -1,6 +1,6 @@
 [package]
 name = "haplak-message"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "A translatable message: a catalogue key and its arguments, shared by haplak-db and haplak-view"
 license = "MIT OR Apache-2.0"

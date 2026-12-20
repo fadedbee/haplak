@@ -90,6 +90,8 @@ app-product-discontinued = N'est plus vendu
 app-stock-discontinue = Retirer de la vente
 app-stock-discontinued = Retiré de la vente
 app-stock-bring-back = Remettre en vente
+app-takings-heading = Recettes
+app-takings-none = Aucune commande cette semaine.
 app-discontinue-has-stock = { $count ->
     [one] Il en reste un en stock : seul un produit épuisé peut être retiré de la vente.
    *[other] Il en reste { $count } en stock : seul un produit épuisé peut être retiré de la vente.

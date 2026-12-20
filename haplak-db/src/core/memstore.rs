@@ -4,6 +4,7 @@
 //!
 //! Pure: no IO, clocks or threads.
 
+use crate::core::amount::Amount;
 use super::envelope::{KeyRange, TableId};
 use super::key::Key;
 use super::schema::{ModelDef, Schema};
@@ -21,6 +22,8 @@ pub struct MemStore {
     /// The blobs each row holds, how many rows hold each.
     row_items: BTreeMap<(TableId, Key), Vec<String>>,
     item_refs: BTreeMap<String, u64>,
+    /// `(model, sum, group)` to its total (none of them 0).
+    sums: BTreeMap<(TableId, String, Key), Amount>,
 }
 
 impl MemStore {
@@ -48,6 +51,29 @@ impl MemStore {
         let actual: BTreeMap<_, _> = self.indexes.iter().filter(|(_, e)| !e.is_empty()).map(|(k, v)| (k.clone(), v.clone())).collect();
         if actual == expected { Ok(()) } else { Err(format!("indexes {actual:?}, rows say {expected:?}")) }
     }
+
+    /// Checks that the totals are exactly what the rows' values add up to, and that rows keep
+    /// values only for the sums their models have.
+    pub fn check_sums(&self) -> Result<(), String> {
+        let mut expected: BTreeMap<(TableId, String, Key), Amount> = BTreeMap::new();
+        for (model, rows) in &self.rows {
+            let sums = self.schema.models.get(model).map(|d| d.sums.clone()).unwrap_or_default();
+            for (pk, row) in rows {
+                for (name, &v) in &row.sums {
+                    let Some(def) = sums.get(name) else { return Err(format!("row {} of model {model} keeps a value for sum {name:?}, which it doesn't have", pk.to_hex())) };
+                    let groups: Vec<Key> = match &def.by {
+                        None => vec![Key::default()],
+                        Some(by) => row.indexes.iter().filter(|ik| &ik.index == by).map(|ik| ik.key.clone()).collect(),
+                    };
+                    for g in groups {
+                        *expected.entry((*model, name.clone(), g)).or_default() += v;
+                    }
+                }
+            }
+        }
+        expected.retain(|_, t| !t.is_zero());
+        if self.sums == expected { Ok(()) } else { Err(format!("totals {:?}, rows say {expected:?}", self.sums)) }
+    }
 }
 
 impl Snapshot for MemStore {
@@ -66,6 +92,14 @@ impl Snapshot for MemStore {
     fn index_scan(&self, model: TableId, index: &str, range: &KeyRange) -> Vec<(Key, Key)> {
         let Some(entries) = self.indexes.get(&(model, index.to_string())) else { return Vec::new() };
         entries.iter().filter(|(sk, _)| range.contains(sk)).cloned().collect()
+    }
+
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount {
+        Store::sum_total(self, model, sum, group)
+    }
+
+    fn sum_groups(&self, model: TableId, sum: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Amount)> {
+        Store::sum_totals(self, model, sum).into_iter().filter(|(g, _)| range.contains(g)).take(limit).collect()
     }
 
     fn schema(&self) -> Schema {
@@ -96,6 +130,23 @@ impl Store for MemStore {
 
     fn index_entries(&self, model: TableId, index: &str) -> Vec<(Key, Key)> {
         self.index_scan(model, index, &KeyRange::all())
+    }
+
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount {
+        self.sums.get(&(model, sum.to_string(), group.clone())).copied().unwrap_or_default()
+    }
+
+    fn set_sum_total(&mut self, model: TableId, sum: &str, group: &Key, total: Amount) {
+        let id = (model, sum.to_string(), group.clone());
+        if total.is_zero() {
+            self.sums.remove(&id);
+        } else {
+            self.sums.insert(id, total);
+        }
+    }
+
+    fn sum_totals(&self, model: TableId, sum: &str) -> Vec<(Key, Amount)> {
+        self.sums.iter().filter(|((m, s, _), _)| *m == model && s == sum).map(|((_, _, g), t)| (g.clone(), *t)).collect()
     }
 
     fn table_version(&self, table: &Table) -> Option<u64> {
@@ -162,7 +213,7 @@ impl Store for MemStore {
     }
 
     fn item_refs(&self, c: &str) -> u64 {
-        self.item_refs.get(c).copied().unwrap_or(0)
+        self.item_refs.get(c).copied().unwrap_or_default()
     }
 
     fn set_item_refs(&mut self, c: &str, n: u64) {

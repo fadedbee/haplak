@@ -23,6 +23,13 @@ view-error-unavailable = هذا غير متاح الآن: يُرجى المحا�
 view-error-server = حدث خطأ ما، وقد أُبلغ عنه.
 view-error-other = تعذّرت خدمة الطلب.
 
+# Shown while a live page has lost its server and is trying to reach one again.
+view-reconnecting = جارٍ إعادة الاتصال…
+# Shown when a live page joins a node whose scripts or styles have changed since it was
+# drawn, with a button to reload it.
+view-updated = تم تحديث هذه الصفحة.
+view-reload = إعادة التحميل
+
 view-upload-ready = جاهز
 view-upload-progress = { $percent }٪
 view-upload-storing = جارٍ الحفظ على العقد الأخرى

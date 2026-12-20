@@ -111,7 +111,7 @@ async fn shown(
     let lines = read.await.map_err(unavailable)?;
     let prices: Vec<(u64, u32)> =
         lines.iter().map(|(p, n)| (p.price_pence, *n)).collect();
-    let total = Money::gbp(total(&prices) as i64);
+    let total = Money::gbp(total(&prices));
     let shown = lines
         .into_iter()
         .map(|(product, quantity)| Shown {

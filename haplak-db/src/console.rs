@@ -1,5 +1,5 @@
 //! A read-only way to look at the data, as the `mysql` and `psql` prompts are: it lists the
-//! tables, counts and shows rows by key or by an index, and follows references. It needs no
+//! tables, counts and shows rows by key or by an index, follows references, and shows sums. It needs no
 //! Rust written for the question: a [`Console`] works from [`Models`], so it knows every
 //! model's fields, indexes and references, and [`crate::core::console`] has its commands.
 //!
@@ -8,13 +8,14 @@
 //! [`crate::Database::snapshot`].
 //!
 //! A field marked `#[export(skip)]` is hidden unless asked for, and one marked `#[secret]` is
-//! never shown.
+//! never shown; nor is a sum of one, or a sum grouped by an index over one.
 
+use crate::core::amount::Amount;
 use crate::core::console::{key_bytes, key_range, key_text, may_look_up, one, rows_text, shape_text, shown, table, withheld, Command, List, Shown, HELP};
 use crate::core::envelope::{KeyRange, TableId};
 use crate::core::fields::{IndexInfo, Shape};
 use crate::core::key::{decode_key, Key};
-use crate::core::schema::{ModelDef, Schema};
+use crate::core::schema::{ModelDef, Schema, SumDef};
 use crate::core::store::{Row, Snapshot};
 use crate::model::{ModelCodec, Models};
 use crate::core::upgrade::{Formats, Held, Holds};
@@ -110,6 +111,33 @@ pub struct ShownRow {
     /// References inside its fields (a basket's `lines.product`): the path to each, the model
     /// it names, and its key.
     pub inside: Vec<(String, String, String)>,
+}
+
+/// One of a model's sums.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownSum {
+    pub name: String,
+    /// The index that groups it.
+    pub by: Option<String>,
+    /// Why its totals aren't shown: it adds up a field that isn't shown, is grouped by an index
+    /// that isn't, or is still being built.
+    pub withheld: Option<String>,
+    /// The whole table's total, for a sum without `by`.
+    pub total: Option<Amount>,
+    /// For a grouped one, its first groups (their keys as they are typed) with their totals.
+    pub groups: Vec<(String, Amount)>,
+    /// Whether it has more groups than those.
+    pub more: bool,
+}
+
+/// What a sum's name says it adds up, when it is a field: its recorded `over`, or the field
+/// it is named after.
+fn summed_field<'n>(name: &'n str, def: &'n SumDef) -> Option<&'n str> {
+    match &def.over {
+        Some(over) if over.starts_with("by(") => None,
+        Some(over) => Some(over),
+        None => Some(def.by.as_deref().and_then(|by| name.strip_suffix(by)?.strip_suffix("_by_")).unwrap_or(name)),
+    }
 }
 
 /// Some rows of one model.
@@ -308,6 +336,71 @@ impl<'a, S: Snapshot> Console<'a, S> {
         refs.into_iter().map(|i| Ok((i.to_string(), rows(i)?))).collect()
     }
 
+    /// The recorded sum `name` of `codec`, and the index that groups it, if it may be read.
+    fn sum_def(&self, codec: &'a ModelCodec, name: &str) -> Result<(&SumDef, Option<&'a IndexInfo>), String> {
+        let sums = &self.recorded.models[&codec.id].sums;
+        let Some(def) = sums.get(name) else {
+            let names: Vec<&str> = sums.keys().map(String::as_str).collect();
+            return Err(if names.is_empty() { format!("{} has no sums", codec.name) } else { format!("{} has no sum {name}: it has {}", codec.name, names.join(", ")) });
+        };
+        let field = summed_field(name, def).and_then(|f| codec.fields.fields.iter().find(|d| d.name == f));
+        if field.is_some_and(|f| withheld(f, self.show_hidden).is_some()) {
+            return Err(format!("{}'s sum {name} adds up a field that isn't shown", codec.name));
+        }
+        let by = match &def.by {
+            Some(by) => Some(self.index(codec, by).map_err(|e| format!("{}'s sum {name} is grouped by its index {by}, which can't be used: {e}", codec.name))?),
+            None => None,
+        };
+        if def.building {
+            return Err(format!("{}'s sum {name} doesn't cover the table yet: its migration hasn't finished", codec.name));
+        }
+        Ok((def, by))
+    }
+
+    /// The total of sum `sum` of `model`: over the whole table, or, for a grouped sum, for the
+    /// group `key` (or over the groups in a range).
+    pub fn sum(&self, model: &str, sum: &str, key: Option<&str>) -> Result<Amount, String> {
+        let codec = self.model(model)?;
+        match (self.sum_def(codec, sum)?, key) {
+            ((_, None), None) => Ok(self.snapshot.sum_total(codec.id, sum, &Key::default())),
+            ((_, Some(by)), Some(key)) => {
+                let range = key_range(&self.resolved(&by.key, 0), key)?;
+                Ok(self.snapshot.sum_groups(codec.id, sum, &range, usize::MAX).iter().map(|(_, t)| t).sum())
+            }
+            ((_, None), Some(_)) => Err(format!("{}'s sum {sum} isn't grouped: sum {} {sum}", codec.name, codec.name)),
+            ((_, Some(by)), None) => Err(format!("{}'s sum {sum} is grouped by {}: sum_by {} {sum} KEY, or sums_by {} {sum}", codec.name, by.name, codec.name, codec.name)),
+        }
+    }
+
+    /// The first `limit` groups of grouped sum `sum` of `model` in `range`, their keys as they
+    /// are typed, with their totals, and whether there are more.
+    pub fn sums_by(&self, model: &str, sum: &str, range: &str, limit: usize) -> Result<(Vec<(String, Amount)>, bool), String> {
+        let codec = self.model(model)?;
+        let (_, by) = self.sum_def(codec, sum)?;
+        let by = by.ok_or_else(|| format!("{}'s sum {sum} isn't grouped: sum {} {sum}", codec.name, codec.name))?;
+        let shape = self.resolved(&by.key, 0);
+        let mut groups = self.snapshot.sum_groups(codec.id, sum, &key_range(&shape, range)?, limit.saturating_add(1));
+        let more = groups.len() > limit;
+        groups.truncate(limit);
+        Ok((groups.into_iter().map(|(k, t)| (self.typed(&shape, &k), t)).collect(), more))
+    }
+
+    /// Every sum of `model`, with its total, or its first `limit` groups.
+    pub fn sums(&self, model: &str, limit: usize) -> Result<Vec<ShownSum>, String> {
+        let codec = self.model(model)?;
+        let mut out = Vec::new();
+        for (name, def) in &self.recorded.models[&codec.id].sums {
+            let mut shown = ShownSum { name: name.clone(), by: def.by.clone(), withheld: None, total: None, groups: Vec::new(), more: false };
+            match self.sum_def(codec, name) {
+                Err(why) => shown.withheld = Some(why),
+                Ok((_, None)) => shown.total = Some(self.sum(model, name, None)?),
+                Ok((_, Some(_))) => (shown.groups, shown.more) = self.sums_by(model, name, "..", limit)?,
+            }
+            out.push(shown);
+        }
+        Ok(out)
+    }
+
     /// The checked references to `model`: each one's model, and the index it is looked up by.
     pub fn referring(&self, model: &str) -> Result<Vec<(String, String)>, String> {
         let id = self.model(model)?.id;
@@ -366,6 +459,18 @@ impl<'a, S: Snapshot> Console<'a, S> {
             out += "\n\n";
             out += &table(&["index".into(), "over".into(), String::new()], &codec.indexes.iter().map(line).collect::<Vec<_>>());
         }
+        if !recorded.sums.is_empty() {
+            let line = |(name, def): (&String, &SumDef)| {
+                let adds = match summed_field(name, def) {
+                    Some(field) => field.to_string(),
+                    None => "a function of the row".to_string(),
+                };
+                let notes = if def.building { "still being built" } else { "" };
+                vec![name.clone(), adds, def.by.clone().unwrap_or_else(|| "the whole table".into()), notes.to_string()]
+            };
+            out += "\n\n";
+            out += &table(&["sum".into(), "adds up".into(), "by".into(), String::new()], &recorded.sums.iter().map(line).collect::<Vec<_>>());
+        }
         Ok(out)
     }
 
@@ -414,6 +519,18 @@ impl<'a, S: Snapshot> Console<'a, S> {
             Command::BelongingTo { model, key, other } => {
                 let all = self.belonging_to(model, key, other, usize::MAX)?;
                 all.iter().map(|(index, rows)| format!("through {index}:\n\n{}", self.listed(rows))).collect::<Vec<_>>().join("\n\n")
+            }
+            Command::Sum { model, sum, key } => self.sum(model, sum, key.as_deref())?.to_string(),
+            Command::SumsBy { model, sum, range } => {
+                let (groups, _) = self.sums_by(model, sum, range, usize::MAX)?;
+                if groups.is_empty() {
+                    return Ok("no groups".into());
+                }
+                let codec = self.model(model)?;
+                let by = self.recorded.models[&codec.id].sums[sum.as_str()].by.clone().unwrap_or_default();
+                let rows: Vec<Vec<String>> = groups.iter().map(|(k, t)| vec![k.clone(), t.to_string()]).collect();
+                let n = groups.len();
+                format!("{}\n\n{n} group{}", table(&[by, "total".into()], &rows), if n == 1 { "" } else { "s" })
             }
         })
     }

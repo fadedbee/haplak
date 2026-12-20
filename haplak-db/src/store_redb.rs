@@ -15,13 +15,15 @@
 //! | `digest` | `"rolling"` | the rolling digest after `next_slot` slots (32 bytes) |
 //! | `outcomes` | the command's key | its slot, index and outcome (JSON) |
 //! | `outcome_order` | global index | the command's key (to forget the oldest) |
+//! | `sums` | model id (`u32`, big-endian), sum name (`u16` length, then the name), group key (none for a sum without `by`) | its total (24 bytes: see `Amount::to_bytes`; never 0) |
 //!
 //! The core's traits cannot fail, so a redb error is kept (the first one) and reads return
 //! nothing after it. Whoever uses the store must check [`RedbStore::error`] before
 //! committing, and abandon the transaction if there is one: decisions taken after an error
 //! are never committed.
 
-use crate::core::envelope::{EntryRange, KeyRange, TableId};
+use crate::core::amount::Amount;
+use crate::core::envelope::{End, EntryRange, KeyRange, TableId};
 use crate::core::key::Key;
 use crate::core::rowcodec;
 use crate::core::schema::{ModelDef, Schema};
@@ -47,6 +49,8 @@ pub(crate) const BLOB_REFS: TableDefinition<&[u8], &[u8]> = TableDefinition::new
 /// Each row that holds blobs (its model id, 4 bytes big-endian, then its key), and
 /// their commitments (32 bytes each, in order).
 pub(crate) const ROW_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:row_items");
+/// Each sum's totals: see [`sum_prefix`].
+pub(crate) const SUMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:sums");
 
 pub const FORMAT_KEY: &str = "format";
 /// The log's format ([`crate::core::envelope::FORMAT`]), as the code that made the file writes
@@ -59,7 +63,7 @@ pub(crate) const ABORTED_FROM: &str = "aborted_from";
 
 /// The on-disk format of the database file (its tables and row layout). Earlier formats
 /// were earlier versions' (see [`crate::STARTS_AFRESH`]).
-pub const DB_FORMAT: u64 = 5;
+pub const DB_FORMAT: u64 = 6;
 
 /// A commitment's 32 bytes, from its hex (which `apply` has checked).
 fn commitment_bytes(hex: &str) -> [u8; 32] {
@@ -72,6 +76,16 @@ fn commitment_bytes(hex: &str) -> [u8; 32] {
 
 fn row_items_key(model: TableId, key: &Key) -> Vec<u8> {
     [model.to_be_bytes().as_slice(), key.as_bytes()].concat()
+}
+
+/// The start of every key of sum `sum` of `model` in [`SUMS`]: the model id (4 bytes,
+/// big-endian), the name's length (2 bytes, big-endian) and the name. The group's key follows.
+pub(crate) fn sum_prefix(model: TableId, sum: &str) -> Vec<u8> {
+    [model.to_be_bytes().as_slice(), &(sum.len() as u16).to_be_bytes(), sum.as_bytes()].concat()
+}
+
+fn total_of(bytes: &[u8]) -> Amount {
+    Amount::from_bytes(bytes).unwrap_or_default()
 }
 
 fn rows_name(model: TableId) -> String {
@@ -154,6 +168,72 @@ impl<'t> RedbStore<'t> {
     }
 }
 
+/// The primary keys of the first (or last) `limit` rows of `t` in `range`.
+fn edge_keys_of<T: ReadableTable<&'static [u8], &'static [u8]>>(t: &T, range: &KeyRange, end: End, limit: usize) -> Result<Vec<Key>, redb::Error> {
+    let rows = t.range(bounds(range))?;
+    let mut out = Vec::new();
+    match end {
+        End::First => {
+            for item in rows.take(limit) {
+                out.push(Key(item?.0.value().to_vec()));
+            }
+        }
+        End::Last => {
+            for item in rows.rev().take(limit) {
+                out.push(Key(item?.0.value().to_vec()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The first (or last) `limit` entries of the multimap `t` in `range`, as `(key, value)`.
+fn edge_entries_of<T: ReadableMultimapTable<&'static [u8], &'static [u8]>>(t: &T, range: &EntryRange, end: End, limit: usize) -> Result<Vec<(Key, Key)>, redb::Error> {
+    let mut out = Vec::new();
+    if range.keys().is_empty() || limit == 0 {
+        return Ok(out);
+    }
+    // Entries outside the part of a key's values the range covers are stepped over.
+    let take = |k: &[u8], v: &[u8], out: &mut Vec<(Key, Key)>| -> bool {
+        let (outside, past) = match end {
+            End::First => (range.starts_after(k, v), range.ends_before(k, v)),
+            End::Last => (range.ends_before(k, v), range.starts_after(k, v)),
+        };
+        if outside {
+            return true;
+        }
+        if past {
+            return false;
+        }
+        out.push((Key(k.to_vec()), Key(v.to_vec())));
+        out.len() < limit
+    };
+    let keys = t.range(bounds(range.keys()))?;
+    match end {
+        End::First => {
+            for item in keys {
+                let (k, values) = item?;
+                for v in values {
+                    if !take(k.value(), v?.value(), &mut out) {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        End::Last => {
+            for item in keys.rev() {
+                let (k, values) = item?;
+                for v in values.rev() {
+                    if !take(k.value(), v?.value(), &mut out) {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Store for RedbStore<'_> {
     fn get(&self, model: TableId, key: &Key) -> Option<Row> {
         if self.error.failed() {
@@ -231,6 +311,74 @@ impl Store for RedbStore<'_> {
                 for v in values {
                     out.push((Key(k.value().to_vec()), Key(v?.value().to_vec())));
                 }
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    fn edge_keys(&self, model: TableId, range: &KeyRange, end: End, limit: usize) -> Vec<Key> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let name = rows_name(model);
+        let r = (|| -> Result<Vec<Key>, redb::Error> {
+            let t = self.txn.open_table(TableDefinition::<&[u8], &[u8]>::new(&name))?;
+            edge_keys_of(&t, range, end, limit)
+        })();
+        self.error.keep(r)
+    }
+
+    fn edge_entries(&self, model: TableId, index: &str, range: &EntryRange, end: End, limit: usize) -> Vec<(Key, Key)> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let name = index_name(model, index);
+        let r = (|| -> Result<Vec<(Key, Key)>, redb::Error> {
+            let t = self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name))?;
+            edge_entries_of(&t, range, end, limit)
+        })();
+        self.error.keep(r)
+    }
+
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount {
+        if self.error.failed() {
+            return Amount::ZERO;
+        }
+        let r = (|| -> Result<Amount, redb::Error> {
+            let t = self.txn.open_table(SUMS)?;
+            let k = [sum_prefix(model, sum).as_slice(), group.as_bytes()].concat();
+            Ok(t.get(k.as_slice())?.map_or(Amount::ZERO, |v| total_of(v.value())))
+        })();
+        self.error.keep(r)
+    }
+
+    fn set_sum_total(&mut self, model: TableId, sum: &str, group: &Key, total: Amount) {
+        let r = (|| -> Result<(), redb::Error> {
+            let mut t = self.txn.open_table(SUMS)?;
+            let k = [sum_prefix(model, sum).as_slice(), group.as_bytes()].concat();
+            if total.is_zero() {
+                t.remove(k.as_slice())?;
+            } else {
+                t.insert(k.as_slice(), total.to_bytes().as_slice())?;
+            }
+            Ok(())
+        })();
+        self.error.keep(r)
+    }
+
+    fn sum_totals(&self, model: TableId, sum: &str) -> Vec<(Key, Amount)> {
+        if self.error.failed() {
+            return Vec::new();
+        }
+        let r = (|| -> Result<Vec<(Key, Amount)>, redb::Error> {
+            let t = self.txn.open_table(SUMS)?;
+            let prefix = sum_prefix(model, sum);
+            let mut out = Vec::new();
+            for item in t.range(prefix.as_slice()..)? {
+                let (k, v) = item?;
+                let Some(group) = k.value().strip_prefix(prefix.as_slice()) else { break };
+                out.push((Key(group.to_vec()), total_of(v.value())));
             }
             Ok(out)
         })();
@@ -609,6 +757,28 @@ impl Snapshot for RedbSnapshot {
     }
 
     /// Nor here: redb keeps how many values each key of a multimap has.
+    fn index_groups(&self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, u64)> {
+        let name = index_name(model, index);
+        let t = match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
+            Err(e) => return self.error.keep::<Vec<(Key, u64)>, _>(Err(e)),
+        };
+        let r = (|| -> Result<Vec<(Key, u64)>, redb::Error> {
+            let mut out = Vec::new();
+            for item in t.range(bounds(range))? {
+                if out.len() == limit {
+                    break;
+                }
+                let (k, values) = item?;
+                out.push((Key(k.value().to_vec()), values.len()));
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
+    }
+
+    /// Nor here: redb keeps how many values each key of a multimap has.
     fn key_count(&self, model: TableId, index: &str, key: &Key) -> u64 {
         let name = index_name(model, index);
         match self.txn.open_multimap_table(MultimapTableDefinition::<&[u8], &[u8]>::new(&name)) {
@@ -616,6 +786,41 @@ impl Snapshot for RedbSnapshot {
             Err(TableError::TableDoesNotExist(_)) => 0,
             Err(e) => self.error.keep::<u64, _>(Err(e)),
         }
+    }
+
+    fn sum_total(&self, model: TableId, sum: &str, group: &Key) -> Amount {
+        let t = match self.txn.open_table(SUMS) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Amount::ZERO,
+            Err(e) => return self.error.keep::<Amount, _>(Err(e)),
+        };
+        let k = [sum_prefix(model, sum).as_slice(), group.as_bytes()].concat();
+        self.error.keep(t.get(k.as_slice()).map(|v| v.map_or(Amount::ZERO, |v| total_of(v.value()))))
+    }
+
+    fn sum_groups(&self, model: TableId, sum: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Amount)> {
+        let t = match self.txn.open_table(SUMS) {
+            Ok(t) => t,
+            Err(TableError::TableDoesNotExist(_)) => return Vec::new(),
+            Err(e) => return self.error.keep::<Vec<(Key, Amount)>, _>(Err(e)),
+        };
+        let prefix = sum_prefix(model, sum);
+        let at = |k: &Option<Key>| k.as_ref().map(|k| [prefix.as_slice(), k.as_bytes()].concat());
+        let (from, to) = (at(&range.from).unwrap_or_else(|| prefix.clone()), at(&range.to));
+        let r = (|| -> Result<Vec<(Key, Amount)>, redb::Error> {
+            let mut out = Vec::new();
+            for item in t.range(from.as_slice()..)? {
+                let (k, v) = item?;
+                let k = k.value();
+                if out.len() == limit || to.as_deref().is_some_and(|to| k >= to) {
+                    break;
+                }
+                let Some(group) = k.strip_prefix(prefix.as_slice()) else { break };
+                out.push((Key(group.to_vec()), total_of(v.value())));
+            }
+            Ok(out)
+        })();
+        self.error.keep(r)
     }
 
     fn schema(&self) -> Schema {

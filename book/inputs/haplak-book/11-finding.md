@@ -5,11 +5,13 @@ looking for a teapot. In this chapter the catalogue shows a page at a time, and 
 gets a search box that finds products as the customer types. Both are built from the two
 things Chapter 3 introduced, keys kept in order and scans over a range of them, plus two
 new ones: a scan that stops early, and an index of only some of the rows. The stock page learns how many of each product have been
-sold, from an index with an entry for every line of every order. You'll also see how big a
-table can sensibly get, and what grows with it.
+sold, from an index with an entry for every line of every order, and each day's takings, from
+totals the database keeps as orders are placed. You'll also see how big a table can sensibly
+get, and what grows with it.
 
 ::: note
-This chapter adds a table and an index, so start its shop with `./run.sh --fresh`.
+This chapter adds a table and an index, and a field to `Order`, so start its shop with
+`./run.sh --fresh`.
 :::
 
 ## Indexes and Ranges
@@ -178,7 +180,55 @@ it:
 
 This reads one index range per product, and every order in it: fine for a shop's stock page,
 but a shop with thousands of products and millions of orders would keep a running count
-instead, in a row of its own, updated in the transaction that places each order.
+instead, in a row of its own, updated in the transaction that places each order. (A sum, next,
+adds up one value per row, so it can't count each line's quantity under its own product.)
+
+## Adding Up: Each Day's Takings
+
+The stock page also shows the last week's takings: what each day's orders came to. Adding up
+the orders whenever the page is drawn would read every order of the week, and a page showing
+a year would read a year's. Instead, the database keeps the totals (as SQL's `SUM`\index{sum}
+would work them out), changing them as each order is written. `Order` asks for them:
+
+```{.rust include="ch11/src/models/order.rs" anchor="order"}
+```
+
+`#[sum(by = placed_on)]` on `total_pence` keeps a total of the orders' `total_pence` for each
+key of the index `placed_on`: one total for each day. The day is a field of its own, as an
+index key, like everything a transaction writes, is decided before the transaction commits
+(`placed_at` is filled in only as the cluster agrees to the order). The checkout gives it the
+day it already reads from the cluster's clock to check the card. A plain `#[sum]` keeps one
+total for the whole table, and a field can have both.
+
+Each sum gets a constant in `OrderSum`, named after its field and its index:
+`OrderSum::total_pence_by_placed_on`. `tx.sums_by` reads the totals for a range of days:
+
+```{.rust include="ch11/src/pages/stock.rs" anchor="takings"}
+```
+
+1. The sum: a `Sum<Order, Date, u128>`, whose groups are days and whose totals are `u128`s.
+2. The totals from `from` on, the earliest first, seven at most. A day without orders has no
+   total, so it isn't in the list.
+
+A total is of the next wider type than its field, of the same signedness: `total_pence` is a
+`u64`, so its totals are `u128`s, which no number of orders could fill. A `u32`'s totals are
+`u64`s, and an `i16`'s are `i32`s. A `u128` or an `i128` has nothing wider, so its totals are
+of its own type. Where a total could pass what its type holds (a `u16` total of `u8`s fills
+after a few hundred rows), the database refuses the write that would take it there, on every
+node, so a total is always right: the write fails with `Error::SumOverflow`, naming the sum. Floats can't be summed: their total would depend on the
+order they were added in, which differs between nodes (keep money in whole pence, as the shop
+does).
+
+Reading a sum costs the same however many orders there are, and orders placed at once on
+different nodes don't conflict over the total they all add to: the database adds each in as
+it applies it. `tx.sum` reads a whole-table sum, and `tx.sum_by` one group's total. An average
+is a sum divided by a count: `tx.sum_by(OrderSum::total_pence_by_placed_on, &day)` divided by
+`tx.count_by(OrderIndex::placed_on, &day)` is the day's average order.
+
+A sum, like an index, is part of its model. Adding one to a table that already has rows is a
+migration (Chapter 14), and until it finishes, reading the sum fails with
+`Error::SumBuilding`. A new version can't change what a sum adds up, or how it groups: give it
+a new name instead.
 
 ## How Big Can a Table Get?
 
@@ -190,16 +240,18 @@ page and each transaction reads:
   `first_n_by` and `last_n_by` read what they return. A catalogue of a million products
   pages as fast as one of eight.
 - **So does counting.** `count`, `count_by` (the rows with one key in an index) and
-  `is_empty` read a number the database keeps, not the rows.
+  `is_empty` read a number the database keeps, not the rows. `min_by` and `max_by` (SQL's
+  `MIN` and `MAX`: the smallest and largest key in a range of an index) read one key.
 - **Anything that reads a whole table grows with it.** `all` and a full `range` are fine for
   the products, and a mistake on a table of orders that grows every day. Chapter 8's stock
   page reads every product, which is fine for hundreds; Chapter 14 gives it an index.
-- **Adding up grows too.** There's no `SUM`: a total of every order's price reads every order.
-  Keep a total you show often in a row of its own, changed in the transaction that changes
-  what it totals.
-- **A transaction that scans a large range conflicts with writes anywhere in it.** Keep the
-  ranges a transaction scans small, or read with `read` first and write only what you
-  decided.
+- **So does adding up, with a sum.** `sum`, `sum_by` and `sums_by` read totals the database
+  keeps ("Adding Up: Each Day's Takings"), not the rows they add up.
+- **A transaction that scans a large range conflicts with writes anywhere in it.** A page
+  (`first_n_by`, `last_n_by`, `first_by` and `last_by`) is a narrow read: it conflicts only
+  with a write that would change what it returned. A full `range`, or `all`, conflicts with
+  a write anywhere in its range: keep those small in a transaction that writes, or read with
+  `read` first and write only what you decided.
 
 Chapter 20 shows how to measure a cluster's disk use and start-up time as its tables grow.
 
@@ -281,7 +333,9 @@ given its key and its id) rather than at a row number, so that ties across pages
 skipped nor repeated; `last_n_by` is the same from the other end. An index can be of what a
 function makes of a row, and leave some rows out. Reading a page or a row costs the same whatever a table's size;
 reading a whole table grows with it. An index can hold many entries for one row, one for each
-line of an order, so the orders naming a product are found without reading the rest. Search
+line of an order, so the orders naming a product are found without reading the rest. A sum
+keeps a total of a field, for the whole table or for each key of an index, as rows are
+written, so the takings of each day are read without reading the orders. Search
 is a table of words the shop keeps itself, in
 the same transactions that write the products, and a prefix of a word is a range of keys.
 

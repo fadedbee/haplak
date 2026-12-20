@@ -1,5 +1,5 @@
 # Written by haplak-mux (or a direct-form app's package): do not edit. Each line is
-# one ufw rule; each app's peer-port rules are marked haplak:<package>, and replaced
+# one ufw rule; each app's own rules are marked haplak:<package>, and replaced
 # whenever an app is installed or removed.
 allow 22/tcp
 allow 53

@@ -26,7 +26,7 @@ fn with_schema(db: redb::Database) -> redb::Database {
 
 #[test]
 fn redb_matches_the_in_memory_store() {
-    let mut commands = 0;
+    let (mut commands, mut totals) = (0, 0);
     for seed in 0..150 {
         let (log, history, _) = random_log(seed, 40 + seed % 50);
         let expected = history.last().unwrap();
@@ -58,8 +58,10 @@ fn redb_matches_the_in_memory_store() {
         assert_eq!(contents(&snap), contents(expected), "seed {seed}");
         assert_eq!(snap.error(), None);
         commands += log.len();
+        totals += ITEM_SUMS.iter().map(|s| snap.sum_groups(ITEM, s, &haplak_db::KeyRange::all(), usize::MAX).len()).sum::<usize>();
     }
     assert!(commands > 4_000, "{commands} commands");
+    assert!(totals > 300, "{totals} sums' totals compared");
 }
 
 /// A transaction runs on a redb snapshot exactly as on an in-memory one.

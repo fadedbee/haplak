@@ -99,7 +99,7 @@ mod tests {
     use crate::core::schema::Schema;
 
     fn put(k: u32, v: &str) -> Envelope {
-        Envelope::new(vec![], vec![Write::Put { model: 1, key: k.to_key(), value: Value::Json(v.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Default::default() }])
+        Envelope::new(vec![], vec![Write::Put { model: 1, key: k.to_key(), value: Value::Json(v.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Default::default(), sums: Default::default() }])
     }
 
     #[test]

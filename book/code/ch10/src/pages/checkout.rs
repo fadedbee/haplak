@@ -75,7 +75,7 @@ impl LiveView<App> for Checkout {
 
 impl Checkout {
     fn total(&self) -> Money {
-        Money::gbp(self.total_pence as i64)
+        Money::gbp(self.total_pence)
     }
 
     // ANCHOR: place
@@ -120,7 +120,7 @@ impl Checkout {
         let listed: Vec<String> = lines
             .iter()
             .map(|l| {
-                let price = Money::gbp(l.price_pence as i64);
+                let price = Money::gbp(l.price_pence);
                 let line = msg!(
                     "app-basket-line",
                     quantity = l.quantity,
@@ -134,7 +134,7 @@ impl Checkout {
             name: customer.display_name.clone(),
             number: String::new(),
             lines: listed.join("\n"),
-            total: Money::gbp(shown as i64),
+            total: Money::gbp(shown),
         };
         let subject = msg!("app-mail-order-subject", shop = crate::NAME);
         let mail = Mail::new(&fields.email, &lang.t(&subject), "")

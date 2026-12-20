@@ -7,7 +7,7 @@
 //! It is JSON, so haplak-consensus's log (`log/*.jsonl`) stays readable:
 //!
 //! ```json
-//! {"format":5,
+//! {"format":6,
 //!  "reads":[{"get":{"model":1,"key":"0000002a","version":17}}],
 //!  "writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"},
 //!                    "indexes":[{"index":"tag","key":"07"}]}}]}
@@ -23,6 +23,7 @@
 //!
 //! Pure: no IO, clocks or threads.
 
+use crate::core::amount::Amount;
 use super::key::Key;
 use super::schema::ModelDef;
 use base64::Engine;
@@ -33,7 +34,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// The envelope format this code writes and applies. The rules for validating and
 /// applying are a protocol: a node meeting another format stops rather than guess.
 /// (Formats before this were earlier versions': see [`crate::STARTS_AFRESH`].)
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
+
+/// The most entries an [`Read::Edge`] records: a longer limited scan is recorded as a
+/// [`Read::Scan`], as is every whole one.
+pub const EDGE_LIMIT: usize = 100;
 
 /// A model's id: unique within a database.
 pub type TableId = u32;
@@ -119,6 +124,9 @@ impl KeyRange {
     }
 }
 
+/// An index's entry: its key, and its row's primary key.
+pub type Entry = (Key, Key);
+
 /// The part of an index a scan covers. An index's entries are in order of their key, and, for
 /// equal keys, of their rows' primary keys, so a scan may start or end at an entry: part of
 /// the way through the rows that share a key.
@@ -174,6 +182,20 @@ impl EntryRange {
     pub fn contains(&self, key: &Key, primary: &Key) -> bool {
         !self.starts_after(key.as_bytes(), primary.as_bytes()) && !self.ends_before(key.as_bytes(), primary.as_bytes())
     }
+
+    /// The entries it starts at (inclusive) and ends at (exclusive), if it starts or ends part of
+    /// the way through a key's rows: with [`EntryRange::keys`], all it is.
+    pub fn bounds(&self) -> (Option<&Entry>, Option<&Entry>) {
+        (self.from.as_ref(), self.to.as_ref())
+    }
+}
+
+/// Which end of a range a limited scan read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    First,
+    Last,
 }
 
 /// One of a row's secondary keys.
@@ -212,6 +234,49 @@ pub enum Read {
         of: Option<IndexKey>,
         seen: u64,
     },
+    /// A limited scan, from one `end` of a model's rows (`index` is `None`) or of one of its
+    /// indexes, over `range` (and, for an index, from the entry `from` to the entry `to`, as
+    /// [`EntryRange`] says): it holds if the first (or last) `limit` entries there are still
+    /// `seen`, the primary keys, and `keys`, their index keys (none for a model's rows). Fewer
+    /// than `limit` means there were no more. So, unlike a scan, it doesn't mind a write further
+    /// in, or outside the range; the rows it returned are read as `Get`s beside it.
+    Edge {
+        model: TableId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<String>,
+        #[serde(default)]
+        range: KeyRange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<(Key, Key)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<(Key, Key)>,
+        end: End,
+        limit: u32,
+        seen: Vec<Key>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keys: Vec<Key>,
+    },
+    /// The total of one of a model's sums, for the whole table, or (with `of`) for the group
+    /// with that key in the sum's `by` index: it holds if the total is still `seen`, written
+    /// as a decimal string (JSON readers lose digits past 2^53). So, like a count, it doesn't
+    /// mind writes that leave the total as it was.
+    Sum {
+        model: TableId,
+        sum: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        of: Option<Key>,
+        seen: String,
+    },
+}
+
+impl Read {
+    /// An [`Read::Edge`]'s entries, as the range it covers: `None` for any other read.
+    pub fn edge_range(&self) -> Option<EntryRange> {
+        match self {
+            Read::Edge { range, from, to, .. } => Some(EntryRange::new(range.clone(), from.clone(), to.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// Where a write has times to fill in with its slot's, each a placeholder as wide as a
@@ -255,6 +320,11 @@ pub enum Write {
         /// Where its agreed times go.
         #[serde(default, skip_serializing_if = "Stamps::is_empty")]
         stamps: Stamps,
+        /// The row's value for each of the model's sums (computed by the submitter, as its
+        /// index keys are), which the applier adds to the totals: of the sum's type (`of`), which
+        /// every node checks.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sums: BTreeMap<String, Amount>,
     },
     /// Remove the row under `key`, if any.
     Remove { model: TableId, key: Key },
@@ -373,6 +443,18 @@ mod tests {
                 Read::Scan { model: 1, index: Some("tag".into()), range: KeyRange::only(&7u8.to_key()), since: 20 },
                 Read::Count { model: 1, of: None, seen: 3 },
                 Read::Count { model: 1, of: Some(IndexKey { index: "tag".into(), key: 7u8.to_key() }), seen: 0 },
+                Read::Edge { model: 1, index: None, range: KeyRange::all(), from: None, to: None, end: End::First, limit: 2, seen: vec![1u8.to_key()], keys: vec![] },
+                Read::Edge {
+                    model: 1,
+                    index: Some("tag".into()),
+                    range: KeyRange::all(),
+                    from: Some((7u8.to_key(), 1u8.to_key())),
+                    to: None,
+                    end: End::Last,
+                    limit: 1,
+                    seen: vec![2u8.to_key()],
+                    keys: vec![9u8.to_key()],
+                },
             ],
             vec![
                 Write::Put {
@@ -383,8 +465,9 @@ mod tests {
                     model_version: 2,
                     items: vec!["ab".repeat(32)],
                     stamps: Stamps { value: vec![5], keys: vec![(0, 0)] },
+                    sums: BTreeMap::from([("spent".to_string(), crate::core::amount::Amount::from(-250))]),
                 },
-                Write::Put { model: 3, key: 1u8.to_key(), value: Value::Postcard(vec![0, 1, 255]), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default() },
+                Write::Put { model: 3, key: 1u8.to_key(), value: Value::Postcard(vec![0, 1, 255]), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums: Default::default() },
                 Write::Remove { model: 2, key: "bob".to_key() },
             ],
         )
@@ -404,31 +487,31 @@ mod tests {
     fn the_log_line_is_readable() {
         let e = Envelope::new(
             vec![Read::Get { model: 1, key: 42u32.to_key(), version: Some(17) }],
-            vec![Write::Put { model: 1, key: 42u32.to_key(), value: Value::Json(r#"{"n":3}"#.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default() }],
+            vec![Write::Put { model: 1, key: 42u32.to_key(), value: Value::Json(r#"{"n":3}"#.into()), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums: Default::default() }],
         );
         assert_eq!(
             e.encode(),
-            r#"{"format":5,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"}}}]}"#
+            r#"{"format":6,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"}}}]}"#
         );
         let schema = crate::core::schema::Schema::new().model(1, "Item", 2, &[("tag", false)]);
         assert_eq!(
             Envelope::define(schema.models).encode(),
-            r#"{"format":5,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
+            r#"{"format":6,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
         );
     }
 
     #[test]
     fn other_formats_stop_the_node_and_anything_else_is_malformed() {
-        assert_eq!(Envelope::decode(r#"{"format":6,"writes":[]}"#), Err(DecodeError::UnknownFormat(6)));
-        assert_eq!(Envelope::decode(r#"{"format":5}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
+        assert_eq!(Envelope::decode(r#"{"format":7,"writes":[]}"#), Err(DecodeError::UnknownFormat(7)));
+        assert_eq!(Envelope::decode(r#"{"format":6}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
         // Earlier versions' formats are refused, whatever is in them.
-        for old in [r#"{"format":1}"#, r#"{"format":2,"writes":[]}"#, r#"{"format":3,"writes":[]}"#, r#"{"format":1,"extra":1}"#] {
-            assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=4))), "{old}");
+        for old in [r#"{"format":1}"#, r#"{"format":2,"writes":[]}"#, r#"{"format":5,"writes":[]}"#, r#"{"format":1,"extra":1}"#] {
+            assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=5))), "{old}");
         }
         // A newer format may have fields this code doesn't know: still "unknown", not "malformed".
         assert_eq!(Envelope::decode(r#"{"format":9,"writes":[],"new":true}"#), Err(DecodeError::UnknownFormat(9)));
-        for bad in ["hello", "{}", r#"{"format":5,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
-                    r#"{"format":5,"writes":[{"put":{"model":1,"key":"zz","value":{"json":"1"}}}]}"#] {
+        for bad in ["hello", "{}", r#"{"format":6,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
+                    r#"{"format":6,"writes":[{"put":{"model":1,"key":"zz","value":{"json":"1"}}}]}"#] {
             assert!(matches!(Envelope::decode(bad), Err(DecodeError::Malformed(_))), "{bad}");
         }
     }

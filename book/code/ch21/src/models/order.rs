@@ -2,7 +2,7 @@
 
 use super::Product;
 use haplak::auth::User;
-use haplak::db::{AgreedTime, Ref};
+use haplak::db::{AgreedTime, Date, Ref};
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: order
@@ -18,9 +18,15 @@ pub struct Order {
     /// `Option<Ref>` is cleared when the row it names is removed.)
     pub customer: Option<Ref<User>>,
     pub lines: Vec<OrderLine>,
+    /// What it cost. The database keeps each day's total of these (a
+    /// sum, by the day it was placed): the takings.
+    #[sum(by = placed_on)]
     pub total_pence: u64,
     /// When the cluster agreed to it: filled in by the database.
     pub placed_at: AgreedTime,
+    /// The day it was placed (in UTC), decided before its transaction.
+    #[index]
+    pub placed_on: Date,
     /// The card payment's reference, from the card check: a key in the
     /// card processor's system, which no node can see, so a plain `String`
     /// that nothing checks.

@@ -30,11 +30,48 @@ pub enum Arg {
     Message(Box<Message>),
 }
 
-/// An amount of money, in the currency's minor unit (pence).
+/// An amount of money, in the currency's minor unit (pence): an `i128`, so that any whole
+/// number of pence a program keeps fits, and any total of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Money {
-    pub minor: i64,
+    pub minor: i128,
     pub currency: Currency,
+}
+
+/// A whole number of a currency's minor unit, of any integer type: what [`Money::gbp`] takes.
+pub trait MinorUnits {
+    /// As an `i128`: exactly, but for a `u128` past `i128::MAX` (1.7 × 10^38), which is
+    /// `i128::MAX`.
+    fn minor_units(self) -> i128;
+}
+
+macro_rules! minor_units {
+    ($($t:ty),*) => {$(
+        impl MinorUnits for $t {
+            fn minor_units(self) -> i128 {
+                i128::from(self)
+            }
+        }
+    )*};
+}
+minor_units!(u8, u16, u32, u64, i8, i16, i32, i64, i128);
+
+impl MinorUnits for u128 {
+    fn minor_units(self) -> i128 {
+        i128::try_from(self).unwrap_or(i128::MAX)
+    }
+}
+
+impl MinorUnits for usize {
+    fn minor_units(self) -> i128 {
+        (self as u128).minor_units()
+    }
+}
+
+impl MinorUnits for isize {
+    fn minor_units(self) -> i128 {
+        self as i128
+    }
 }
 
 /// An ISO 4217 currency, by its code, with two minor digits.
@@ -50,9 +87,10 @@ impl Currency {
 }
 
 impl Money {
-    /// An amount in pounds sterling, in pence.
-    pub fn gbp(pence: i64) -> Money {
-        Money { minor: pence, currency: Currency::GBP }
+    /// An amount in pounds sterling, in pence of any integer type: `Money::gbp(price_pence)`
+    /// for a `u64`, or `Money::gbp(total)` for a sum's `u128` total.
+    pub fn gbp(pence: impl MinorUnits) -> Money {
+        Money { minor: pence.minor_units(), currency: Currency::GBP }
     }
 }
 
@@ -195,5 +233,14 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), m);
         assert_eq!(serde_json::to_string(&Message::new("done")).unwrap(), r#"{"key":"done"}"#);
+    }
+
+    #[test]
+    fn money_takes_pence_of_any_integer_type() {
+        assert_eq!(Money::gbp(250u64), Money::gbp(250i32));
+        assert_eq!(Money::gbp(u64::MAX).minor, i128::from(u64::MAX));
+        assert_eq!(Money::gbp(-5i8).minor, -5);
+        assert_eq!(Money::gbp(u128::MAX).minor, i128::MAX, "as far as it goes");
+        assert_eq!(Money::gbp(i128::MIN).minor, i128::MIN);
     }
 }

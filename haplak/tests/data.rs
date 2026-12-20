@@ -18,6 +18,13 @@ struct Order {
     #[index]
     #[export(skip)]
     address: String,
+    #[sum]
+    #[sum(by = customer)]
+    pence: i64,
+    /// Not for showing, so nor is its sum.
+    #[export(skip)]
+    #[sum]
+    discount_pence: i64,
 }
 
 struct State {
@@ -64,7 +71,7 @@ async fn admins_look_at_the_data_and_no_one_else() {
             let bob = tx.get_by(UserIndex::username, "bob")?.unwrap();
             for i in 1..=30 {
                 let customer = Ref::of(if i % 10 == 0 { &bob } else { &ann });
-                tx.insert_serial(|id| Order { id, customer, code: format!("<code {i}>"), address: "1 Secret Street".into() })?;
+                tx.insert_serial(|id| Order { id, customer, code: format!("<code {i}>"), address: "1 Secret Street".into(), pence: i, discount_pence: 1_000_000 })?;
             }
             Ok(bob.id)
         })
@@ -95,6 +102,10 @@ async fn admins_look_at_the_data_and_no_one_else() {
     assert!(html.contains("(hidden)") && !html.contains("Secret Street"), "{html}");
     assert!(html.contains(r#"href="/admin/data/Order?key=30""#) && html.contains(&format!("href=\"/admin/data/User?key={bobs}\"")), "{html}");
     assert!(html.contains(r#"<option value="customer_code""#) && !html.contains(r#"<option value="address""#), "{html}");
+    // Its sums: the whole table's total, each customer's, and one that isn't shown.
+    assert!(html.contains("<h2>Sums</h2>") && html.contains(">465<"), "1 + 2 + .. + 30: {html}");
+    assert!(html.contains(&format!("customer {bobs}")) && html.contains(">60<"), "10 + 20 + 30: {html}");
+    assert!(html.contains("Not shown: Order&#39;s sum discount_pence adds up a field that isn&#39;t shown.") && !html.contains("30000000"), "{html}");
     orders.patch("/admin/data/Order?shown=50").await.unwrap();
     assert!(orders.html().contains("&lt;code 1&gt;") && !orders.html().contains("Show more"));
 
@@ -110,6 +121,7 @@ async fn admins_look_at_the_data_and_no_one_else() {
     // One row, where it leads, and what leads to it.
     let html = page("/admin/data/Order?key=10").await.html();
     assert!(html.contains(&format!("href=\"/admin/data/User?key={bobs}\"")) && html.contains("(hidden)"), "{html}");
+    assert!(!html.contains("<h2>Sums</h2>"), "a row's page has no sums: {html}");
     let html = page(&format!("/admin/data/User?key={bobs}")).await.html();
     assert!(html.contains("bob") && html.contains("(secret)") && !html.contains("argon2"), "{html}");
     assert!(html.contains(&format!("href=\"/admin/data/Order?by=customer&amp;range={bobs}\"")), "{html}");

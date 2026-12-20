@@ -4,7 +4,7 @@
 use crate::core::checkout::order_lines;
 use crate::models::{Basket, Order, OrderLine};
 use haplak::auth::User;
-use haplak::db::{AgreedTime, Database, Error, Freshness, Ref, Tx};
+use haplak::db::{AgreedTime, Date, Database, Error, Freshness, Ref, Tx};
 use haplak::mail::Mail;
 use haplak::msg;
 use haplak::view::{Lang, Money, TextTemplate};
@@ -18,6 +18,9 @@ pub struct Placing {
     /// The lines the customer was shown, and agreed to buy.
     pub lines: Vec<OrderLine>,
     pub total_pence: u64,
+    /// The day it's placed, from the cluster's clock: decided before the
+    /// transaction, like the rest.
+    pub placed_on: Date,
     pub payment: String,
     /// The confirmation: its id chosen, but not its text, which names the
     /// order's number.
@@ -49,6 +52,7 @@ pub async fn place(
                 lines: now,
                 total_pence: placing.total_pence,
                 placed_at: AgreedTime::on_commit(), // <4>
+                placed_on: placing.placed_on,
                 payment: placing.payment.clone(),
             })?;
             tx.delete::<Basket, _>(&placing.basket)?; // <5>

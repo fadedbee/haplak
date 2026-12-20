@@ -6,6 +6,8 @@
 //! files the same way (they can't use this crate, so they repeat
 //! [`fingerprinted`]; the apps' tests check the two agree).
 
+use std::collections::{HashMap, HashSet};
+
 /// How many hex digits of the SHA-256 a fingerprint keeps.
 pub const HASH_LEN: usize = 12;
 
@@ -150,10 +152,59 @@ pub fn choose(accept_encoding: Option<&str>, offered: &[Encoding]) -> Encoding {
     best.0
 }
 
+/// Whether a page was drawn by another build: one of the scripts and stylesheets it tracks
+/// (`tracked`, as the browser resolved them: `http://host/assets/app-<hash>.css`) is on this
+/// node's `host` (or names none), under a prefix this node serves assets at, but isn't a path
+/// served there now (`served`: each prefix, and its current fingerprinted paths). Files
+/// elsewhere (another host, or a path no prefix covers) say nothing.
+pub fn page_is_stale<'a>(tracked: impl IntoIterator<Item = &'a str>, host: Option<&str>, served: &HashMap<String, HashSet<String>>) -> bool {
+    tracked.into_iter().any(|url| {
+        let rest = match url.split_once("://") {
+            Some((_, rest)) => rest,
+            None => url.strip_prefix("//").unwrap_or(url),
+        };
+        let path = if url.starts_with('/') && !url.starts_with("//") {
+            url
+        } else {
+            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            if host.is_some_and(|h| !h.eq_ignore_ascii_case(authority)) {
+                return false;
+            }
+            path
+        };
+        let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+        served.iter().any(|(prefix, paths)| path.strip_prefix(prefix.as_str()).is_some_and(|p| p.starts_with('/')) && !paths.contains(path))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Encoding::*;
+
+    #[test]
+    fn a_page_is_stale_when_its_files_are_not_this_builds() {
+        let served: HashMap<String, HashSet<String>> = [
+            ("/assets".to_string(), HashSet::from(["/assets/app-0123456789ab.css".to_string()])),
+            ("/haplak-view".to_string(), HashSet::from(["/haplak-view/app-aaaaaaaaaaaa.js".to_string()])),
+        ]
+        .into();
+        let host = Some("mail.example.com");
+        let stale = |urls: &[&str]| page_is_stale(urls.iter().copied(), host, &served);
+        // This build's files, however the browser wrote them.
+        assert!(!stale(&["http://mail.example.com/assets/app-0123456789ab.css", "https://mail.example.com/haplak-view/app-aaaaaaaaaaaa.js?x=1"]));
+        assert!(!stale(&["/assets/app-0123456789ab.css", "//mail.example.com/haplak-view/app-aaaaaaaaaaaa.js#top"]));
+        assert!(!stale(&[]));
+        // Another build's: a fingerprint this node doesn't serve, or a file it no longer has.
+        assert!(stale(&["http://mail.example.com/assets/app-ffffffffffff.css"]));
+        assert!(stale(&["http://mail.example.com/assets/app-0123456789ab.css", "http://mail.example.com/haplak-view/gone-aaaaaaaaaaaa.js"]));
+        assert!(stale(&["/haplak-view/app-bbbbbbbbbbbb.js"]));
+        // Files that aren't this node's to judge: another host, or no prefix covering them.
+        assert!(!stale(&["https://cdn.example.net/assets/app-ffffffffffff.css"]));
+        assert!(!stale(&["http://mail.example.com/vendor/x.js", "http://mail.example.com/assetsx/app.css"]));
+        // No Host known: the path alone decides.
+        assert!(page_is_stale(["http://anywhere/assets/app-ffffffffffff.css"], None, &served));
+    }
 
     const H: &str = "0123456789ab";
 

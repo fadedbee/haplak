@@ -37,7 +37,8 @@
 //! Blob fields (see [`crate::Blob`]): writing a row names its new uploads in the transaction,
 //! so every node keeps them; a blob no row names any more is deleted by the background sweep.
 
-use crate::core::envelope::{EntryRange, KeyRange, TableId};
+use crate::core::amount::Amount;
+use crate::core::envelope::{End, EntryRange, KeyRange, TableId};
 use crate::core::key::{Key, ToKey};
 use crate::core::schema::Schema;
 use crate::core::txn::{RowView, RawTx, RawTxError};
@@ -46,7 +47,8 @@ use crate::core::envelope::IndexKey;
 use crate::core::key::Key as RowKey;
 use crate::core::schema::OnDelete;
 use crate::core::time::ClusterTime;
-use crate::model::{decode, encode, encode_row, Encoded, IndexOn, Model, Models};
+use crate::model::{decode, encode, encode_row, Encoded, Index, IndexOn, Model, Models, Sum};
+use serde::de::DeserializeOwned;
 use crate::store_redb::RedbSnapshot;
 use crate::Error;
 use std::borrow::Borrow;
@@ -68,6 +70,21 @@ pub struct Tx<'s> {
 
 /// A key range as haplak-db's: an inclusive end becomes an exclusive one just past it
 /// (keys are prefix-free, so `k` followed by `00` is the next possible key).
+/// A total as the sum's type has it: every node refuses a write that would take a total past
+/// its type, so this fails only for a sum whose type changed under the same name, which a new
+/// version can't do.
+fn total<M: Model, G: ?Sized, T: TryFrom<Amount>>(sum: &Sum<M, G, T>, total: Amount) -> Result<T, Error> {
+    T::try_from(total).map_err(|_| Error::Invalid(format!("{}'s sum {} has a total of {total}, which its type can't hold", M::NAME, sum.name())))
+}
+
+/// A key of `M`'s index `index`, decoded as a `K`.
+fn key_of<M: Model, K: DeserializeOwned>(index: &str, key: &Key) -> Result<K, Error> {
+    let info = M::index_infos().into_iter().find(|i| i.name == index);
+    let info = info.ok_or_else(|| Error::Invalid(format!("{} doesn't describe its index {index}", M::NAME)))?;
+    let json = crate::core::key::decode_key(key, &info.key).map_err(Error::Invalid)?;
+    serde_json::from_value(json).map_err(|e| Error::Invalid(format!("{}'s index {index}: {e}", M::NAME)))
+}
+
 pub(crate) fn key_range<K: ToKey>(range: &impl RangeBounds<K>) -> KeyRange {
     let after = |k: &K| {
         let mut b = k.to_key().0;
@@ -219,6 +236,10 @@ impl<'s> Tx<'s> {
     fn carry<M: Model>(&mut self, m: &M) {
         let held = m.blob_commitments().iter().map(haplak_consensus::Commitment::hex).collect();
         self.txn.declare_items(M::TABLE_ID, m.primary_key().to_key(), held);
+        let sums = m.sum_values();
+        if !sums.is_empty() {
+            self.txn.declare_sums(M::TABLE_ID, m.primary_key().to_key(), sums);
+        }
         for item in m.blob_items() {
             if !self.items.iter().any(|i| i.c == item.c) {
                 self.items.push(item);
@@ -343,8 +364,10 @@ impl<'s> Tx<'s> {
     }
 
     /// The first `limit` rows whose primary key lies in `range`, in key order: a page.
-    /// Only those rows are read, but the read covers the whole range, so in a `write` a
-    /// change anywhere in `range` conflicts with it.
+    /// Only those rows are read. In a `write`, a page of at most
+    /// [`crate::core::envelope::EDGE_LIMIT`] rows conflicts only if what it returned would
+    /// change (a row before or among them added, removed or changed); a longer one, or one
+    /// beside the transaction's own writes to the model, conflicts with any write to the model.
     pub fn first_n<M: Model>(&mut self, range: impl RangeBounds<M::Key>, limit: usize) -> Result<Vec<M>, Error> {
         self.known::<M>()?;
         let found = self.txn.scan_first(M::TABLE_ID, &key_range(&range), limit);
@@ -354,8 +377,8 @@ impl<'s> Tx<'s> {
     /// The first `limit` rows whose key in index `index` lies in `range`, in that key's
     /// order (and by primary key among equal ones): a page. The next one starts after the last
     /// row of this one, `tx.first_n_by(ProductIndex::price.after(&price, &id), .., 20)`, so rows
-    /// that share a key are neither repeated nor missed ([`crate::Index::after`]). As
-    /// [`Tx::first_n`], the read covers the whole range.
+    /// that share a key are neither repeated nor missed ([`crate::Index::after`]). It conflicts
+    /// as [`Tx::first_n`] does.
     pub fn first_n_by<I: IndexOn>(&mut self, index: I, range: impl RangeBounds<I::Key>, limit: usize) -> Result<Vec<I::Model>, Error> {
         self.ready(&index)?;
         let found = self.txn.index_scan_first(I::Model::TABLE_ID, index.name(), &index.entries(key_range(&range)), limit);
@@ -364,8 +387,8 @@ impl<'s> Tx<'s> {
 
     /// The last `limit` rows whose primary key lies in `range`, the last first (so the newest
     /// first, for a serial key): `tx.last_n::<Order>(.., 20)` is the twenty newest orders, and
-    /// `tx.last_n::<Order>(..oldest_shown, 20)` the page after it. Only those rows are read, but
-    /// the read covers the whole range, as [`Tx::first_n`]'s does.
+    /// `tx.last_n::<Order>(..oldest_shown, 20)` the page after it. Only those rows are read, and
+    /// it conflicts as [`Tx::first_n`] does.
     pub fn last_n<M: Model>(&mut self, range: impl RangeBounds<M::Key>, limit: usize) -> Result<Vec<M>, Error> {
         self.known::<M>()?;
         let found = self.txn.scan_last(M::TABLE_ID, &key_range(&range), limit);
@@ -376,37 +399,81 @@ impl<'s> Tx<'s> {
     /// among equal keys, the largest primary key first). A customer's twenty newest orders are
     /// `tx.last_n_by(OrderIndex::customer.only(&ann), .., 20)`, and the next twenty
     /// `tx.last_n_by(OrderIndex::customer.only(&ann), ..oldest_shown, 20)`. (Where the rows have
-    /// many keys, not one, [`crate::Index::before`] is where the next page starts.) The read
-    /// covers the whole range.
+    /// many keys, not one, [`crate::Index::before`] is where the next page starts.) It conflicts
+    /// as [`Tx::first_n`] does.
     pub fn last_n_by<I: IndexOn>(&mut self, index: I, range: impl RangeBounds<I::Key>, limit: usize) -> Result<Vec<I::Model>, Error> {
         self.ready(&index)?;
         let found = self.txn.index_scan_last(I::Model::TABLE_ID, index.name(), &index.entries(key_range(&range)), limit);
         Self::rows(found.into_iter().map(|(_, _, r)| r))
     }
 
-    /// The row with the smallest primary key. As [`Tx::last`], the read covers the whole table.
+    /// The row with the smallest primary key. In a `write`, it conflicts only if another row
+    /// becomes the first, or this one changes.
     pub fn first<M: Model>(&mut self) -> Result<Option<M>, Error> {
         Ok(self.first_n(.., 1)?.pop())
     }
 
     /// The row whose key in index `index` is the smallest in `range` (SQL's `MIN`): the
-    /// cheapest product, say. The read covers the whole range.
+    /// cheapest product, say. In a `write`, it conflicts only if another row becomes the first,
+    /// or this one changes. [`Tx::min_by`] gives the key alone.
     pub fn first_by<I: IndexOn>(&mut self, index: I, range: impl RangeBounds<I::Key>) -> Result<Option<I::Model>, Error> {
         Ok(self.first_n_by(index, range, 1)?.pop())
     }
 
     /// The row with the largest primary key (the newest, for a serial key), by reading
-    /// backwards. The read covers the whole table, so in a `write` any change to it
-    /// conflicts.
+    /// backwards. In a `write`, it conflicts only if another row becomes the last, or this one
+    /// changes.
     pub fn last<M: Model>(&mut self) -> Result<Option<M>, Error> {
         Ok(self.last_n(.., 1)?.pop())
     }
 
     /// The row whose key in index `index` is the largest in `range` (SQL's `MAX`; among equal
-    /// ones, the one with the largest primary key): the latest order of a customer, say. As
-    /// [`Tx::last`], the read covers the whole range.
+    /// ones, the one with the largest primary key): the latest order of a customer, say. It
+    /// conflicts as [`Tx::last`] does. [`Tx::max_by`] gives the key alone.
     pub fn last_by<I: IndexOn>(&mut self, index: I, range: impl RangeBounds<I::Key>) -> Result<Option<I::Model>, Error> {
         Ok(self.last_n_by(index, range, 1)?.pop())
+    }
+
+    /// The smallest key of index `index` in `range` (SQL's `MIN`), without reading a row: the
+    /// lowest price, say, `tx.min_by(ProductIndex::price, ..)`. In a `write`, it conflicts only
+    /// if the smallest key changes. For an index the model describes (as `#[haplak_db::model]`
+    /// does), not one narrowed to some of its rows.
+    pub fn min_by<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>) -> Result<Option<K>, Error> {
+        self.end_key(index, range, End::First)
+    }
+
+    /// The largest key of index `index` in `range` (SQL's `MAX`), as [`Tx::min_by`].
+    pub fn max_by<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>) -> Result<Option<K>, Error> {
+        self.end_key(index, range, End::Last)
+    }
+
+    fn end_key<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>, end: End) -> Result<Option<K>, Error> {
+        self.ready(&index)?;
+        let found = self.txn.index_ends(M::TABLE_ID, index.name(), &index.entries(key_range(&range)), end, 1);
+        let Some((key, _)) = found.into_iter().next() else { return Ok(None) };
+        key_of::<M, K>(index.name(), &key).map(Some)
+    }
+
+    /// Each key of an index in a range, in key order, with how many rows have it (SQL's
+    /// `COUNT(*) .. GROUP BY`): the sales of each product, for a dashboard. At most `limit` of
+    /// them, a page, as [`Tx::first_n_by`] is a page of rows; the next page starts after the
+    /// last key shown. The numbers are kept, so no row is read. In a `write`, it conflicts as a
+    /// scan of the range does: it's meant for `read`.
+    pub fn groups_by<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>, limit: usize) -> Result<Vec<(K, usize)>, Error> {
+        self.ready(&index)?;
+        let groups = self.txn.groups(M::TABLE_ID, index.name(), &key_range(&range), limit);
+        groups.into_iter().map(|(k, n)| Ok((key_of::<M, K>(index.name(), &k)?, n as usize))).collect()
+    }
+
+    /// Each group of a grouped sum in a range, in key order, with its total (SQL's `SUM ..
+    /// GROUP BY`): each day's takings, `tx.sums_by(OrderSum::total_pence_by_placed_day, .., 31)`.
+    /// A group no row adds to isn't listed. As [`Tx::groups_by`], a page of at most `limit`,
+    /// read without reading rows, and conflicting in a `write` as a scan does.
+    pub fn sums_by<M: Model, G: ToKey + DeserializeOwned, T: TryFrom<Amount>>(&mut self, sum: Sum<M, G, T>, range: impl RangeBounds<G>, limit: usize) -> Result<Vec<(G, T)>, Error> {
+        self.sum_ready(&sum)?;
+        let by = sum.by().ok_or_else(|| Error::Invalid(format!("{}'s sum {} isn't grouped: use tx.sum", M::NAME, sum.name())))?;
+        let groups = self.txn.sum_groups(M::TABLE_ID, sum.name(), by, &key_range(&range), limit);
+        groups.into_iter().map(|(k, t)| Ok((key_of::<M, G>(by, &k)?, total(&sum, t)?))).collect()
     }
 
     /// Every row, in key order.
@@ -436,6 +503,38 @@ impl<'s> Tx<'s> {
         };
         let of = IndexKey { index: index.name().to_string(), key: whole.clone() };
         Ok(self.txn.count(I::Model::TABLE_ID, Some(&of)) as usize)
+    }
+
+    /// The total of a sum over the whole table (SQL's `SUM`): `tx.sum(OrderSum::total_pence)`.
+    /// The database keeps it, so no row is read, however many there are. In a `write`, it
+    /// conflicts only if the total has changed. An average is this over [`Tx::count`], rounded
+    /// as the app chooses.
+    pub fn sum<M: Model, T: TryFrom<Amount>>(&mut self, sum: Sum<M, (), T>) -> Result<T, Error> {
+        self.sum_ready(&sum)?;
+        total(&sum, self.txn.sum(M::TABLE_ID, sum.name(), None))
+    }
+
+    /// The total of a grouped sum for one group (SQL's `SUM .. GROUP BY`, for one key): a
+    /// day's takings are `tx.sum_by(OrderSum::total_pence_by_placed_day, &day)`. As
+    /// [`Tx::sum`], the database keeps it; a group no row is in has a total of 0. An average
+    /// is this over [`Tx::count_by`] on the same index and key.
+    pub fn sum_by<M: Model, G, Q: ToKey + ?Sized, T: TryFrom<Amount>>(&mut self, sum: Sum<M, G, T>, group: &Q) -> Result<T, Error>
+    where
+        G: ToKey + Borrow<Q> + ?Sized,
+    {
+        self.sum_ready(&sum)?;
+        let by = sum.by().ok_or_else(|| Error::Invalid(format!("{}'s sum {} isn't grouped: use tx.sum", M::NAME, sum.name())))?;
+        let of = IndexKey { index: by.to_string(), key: group.to_key() };
+        total(&sum, self.txn.sum(M::TABLE_ID, sum.name(), Some(&of)))
+    }
+
+    /// Whether a sum can be read: its model is one of these, and it covers the table.
+    fn sum_ready<M: Model, G: ?Sized, T>(&self, sum: &Sum<M, G, T>) -> Result<(), Error> {
+        self.known::<M>()?;
+        if self.recorded.models.get(&M::TABLE_ID).and_then(|d| d.sums.get(sum.name())).is_some_and(|s| s.building) {
+            return Err(Error::SumBuilding { model: M::NAME.to_string(), sum: sum.name().to_string() });
+        }
+        Ok(())
     }
 
     /// Whether there are no rows.

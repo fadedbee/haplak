@@ -22,6 +22,13 @@ view-error-unavailable = This is unavailable just now: please try again shortly.
 view-error-server = Something went wrong. It has been reported.
 view-error-other = The request couldn't be served.
 
+# Shown while a live page has lost its server and is trying to reach one again.
+view-reconnecting = Reconnecting…
+# Shown when a live page joins a node whose scripts or styles have changed since it was
+# drawn, with a button to reload it.
+view-updated = This page has been updated.
+view-reload = Reload
+
 view-upload-ready = ready
 view-upload-progress = { $percent }%
 view-upload-storing = storing on other nodes

@@ -70,8 +70,23 @@ inside the root layout. The page carries:
 - the view's container, `<div id="phx-..." data-phx-main data-phx-session="TOKEN">`,
   where the token (signed with the app's secret) names the view's
   `live_session`;
+- after it, a notice, `<div class="haplak-reconnecting" role="status">`, saying (in the
+  viewer's language) that the page is reconnecting. It's hidden until the client marks the
+  container `phx-client-error` (its connection failed, and it's trying again), then shown
+  after two seconds. Without it, a page whose node has stopped looks just as it did. An app's
+  stylesheet may restyle `.haplak-reconnecting`;
+- after that, a hidden notice, `<div class="haplak-updated" role="status" hidden>`, saying
+  that the page has been updated, with a Reload button. `app.js` marks every script and
+  stylesheet the page loads `phx-track-static`, so each join names them. If one is under a
+  prefix the node serves assets at (`/haplak-view/`, `/assets/`) but isn't a file it serves
+  now (the node was rebuilt or upgraded since the page was drawn), the join still succeeds
+  (keeping anything typed, through LiveView's form recovery) and its reply carries the event
+  `haplak:stale`, on which `app.js` shows the notice. It never reloads by itself, as that
+  would lose what was typed but not sent. Restyle it as `.haplak-updated`;
 - a `<meta name="csrf-token">`;
-- the scripts, served by haplak-view from `/haplak-view/`.
+- the scripts, and the stylesheet for that notice, served by haplak-view from
+  `/haplak-view/` (files, not inline, as the default Content-Security-Policy allows only the
+  site's own).
 
 ### 2. Joining, over the WebSocket
 

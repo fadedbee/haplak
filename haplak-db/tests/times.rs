@@ -203,7 +203,7 @@ fn a_bad_place_is_invalid_and_stops_nothing() {
     let put = |key: u64, stamps: Stamps| {
         let value = Value::Json(format!("{{\"id\":{key}}}"));
         let indexes = vec![IndexKey { index: "placed_at".into(), key: 5u64.to_key() }];
-        Envelope::new(vec![], vec![Write::Put { model: 1, key: key.to_key(), value, indexes, model_version: 1, items: vec![], stamps }])
+        Envelope::new(vec![], vec![Write::Put { model: 1, key: key.to_key(), value, indexes, model_version: 1, items: vec![], stamps, sums: Default::default() }])
     };
     for (n, stamps) in [(0, (vec![0], vec![])), (1, (vec![u32::MAX], vec![])), (2, (vec![], vec![(0, 0)])), (3, (vec![], vec![(9, 0)]))] {
         let got = db.submit(&put(n, Stamps { value: stamps.0, keys: stamps.1 }), &format!("bad-{n}")).unwrap();

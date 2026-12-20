@@ -155,6 +155,7 @@ HTTPS is served only when the config has a `tls` object, or the command line has
 | `ca_file` | `--tls-ca-file` | none | Extra root certificates to trust for the ACME server (a test server) |
 | `dns_wait_ms` | `--tls-dns-wait-ms` | `30000` | How long to wait for every node to serve a challenge |
 | `retry_ms` | `--tls-retry-ms` | `600000` | How long after a failed order to try again, doubling up to a day |
+| `names_delay_ms` | `--tls-names-delay-ms` | `600000` | How long after the app changes the certificate's names to order one with them, so that several changes make one order |
 
 ## `app`: The Shop's Own Settings
 
@@ -191,7 +192,8 @@ from these (Chapter 20), and keeps them in its `deploy.json`.
 | `zone` | `--zone` | (required; with `--staging`, production's sibling) | The domain the cluster serves |
 | `staging` | `--staging` | off | The `staging-` package: a cluster of its own, with its own zone, secrets and ports |
 | `form` | `--direct` | `mux` | `mux`: behind haplak-mux; `direct`: the nodes bind ports 53, 80 and 443 themselves |
-| `port_base` | `--port-base` | from a hash of the package's name | The first of the app's ten ports: its peer port, then HTTP, HTTPS and DNS on loopback |
+| `port_base` | `--port-base` | from a hash of the package's name | The first of the app's ten ports (twenty with `--ports`): its peer port, then HTTP, HTTPS and DNS on loopback |
+| `ports` | `--ports` | none | Public TCP ports the app serves whole, beside 53, 80 and 443 (a mail server's `25,110,143,465,587,993,995`); behind haplak-mux, only one app on a host may claim a port |
 | `acme` | `--acme` | `production` | Certificates from Let's Encrypt (`production`), its ACME test server (`staging`), or `none` |
 | `agree_tos` | `--agree-tos` | off | Agree to Let's Encrypt's terms, as certificates need |
 | `contact` | `--contact` | none | `mailto:` addresses Let's Encrypt may write to |

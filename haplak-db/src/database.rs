@@ -124,7 +124,7 @@ pub enum Error {
     Referenced { model: String, by: String, count: usize },
     /// The transaction conflicted `max_retries + 1` times; `read` is the last read that
     /// failed. (PostgreSQL calls this a `serialization_failure`, SQLSTATE 40001.)
-    Conflict { read: Read },
+    Conflict { read: Box<Read> },
     /// No outcome within the time allowed: the transaction may still commit. Ask again
     /// with [`Database::outcome`].
     OutcomeUnknown { key: String },
@@ -149,6 +149,11 @@ pub enum Error {
     ReadOnly,
     /// A query on a secondary index that a migration is still building.
     IndexBuilding { model: String, index: String },
+    /// A read of a sum that a migration is still building.
+    SumBuilding { model: String, sum: String },
+    /// A write would have taken a total of sum `sum` of `model` past what its type holds (a
+    /// `u16` total of `u8`s, say, past 65,535): nothing was written.
+    SumOverflow { model: String, sum: String },
     Encode(String),
     Decode(String),
     /// The transaction was rejected as invalid (a bug, or a model unknown to the log).
@@ -216,6 +221,8 @@ impl std::fmt::Display for Error {
             Error::NoUpgrade { model, from, to } => f.write_str(&crate::core::upgrade::no_upgrade(model, *from, *to)),
             Error::ReadOnly => write!(f, "a read cannot write"),
             Error::IndexBuilding { model, index } => write!(f, "{model}'s index {index} is still being built: migrate {model}"),
+            Error::SumBuilding { model, sum } => write!(f, "{model}'s sum {sum} is still being built: migrate {model}"),
+            Error::SumOverflow { model, sum } => write!(f, "{model}'s sum {sum} would have a total its type can't hold"),
             Error::Encode(e) => write!(f, "encoding: {e}"),
             Error::Decode(e) => write!(f, "decoding: {e}"),
             Error::Invalid(e) => write!(f, "invalid transaction: {e}"),
@@ -798,7 +805,7 @@ impl Database {
                 Outcome::Conflict { read } => {
                     conflicts += 1;
                     if conflicts > self.config.max_retries || Instant::now() >= deadline {
-                        return Err(Error::Conflict { read });
+                        return Err(Error::Conflict { read: Box::new(read) });
                     }
                 }
                 Outcome::UniqueViolation { model, index } => {
@@ -810,6 +817,9 @@ impl Database {
                 }
                 Outcome::SchemaMismatch { model } => {
                     return Err(Error::SchemaMismatch { model: name(model) });
+                }
+                Outcome::SumOverflow { model, sum } => {
+                    return Err(Error::SumOverflow { model: name(model), sum });
                 }
                 Outcome::Invalid { reason } => {
                     return Err(Error::Invalid(reason));

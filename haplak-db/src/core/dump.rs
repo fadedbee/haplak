@@ -55,7 +55,7 @@ pub fn kind_of(name: &str) -> Option<Kind> {
         "haplak_db:meta" | "haplak_db:table_versions" => plain(Ty::Str, Ty::U64),
         "haplak_db:schema" => plain(Ty::U32, Ty::Bytes),
         "haplak_db:digest" | "haplak_db:outcomes" => plain(Ty::Str, Ty::Bytes),
-        "haplak_db:blob_refs" | "haplak_db:row_items" => plain(Ty::Bytes, Ty::Bytes),
+        "haplak_db:blob_refs" | "haplak_db:row_items" | "haplak_db:sums" => plain(Ty::Bytes, Ty::Bytes),
         "haplak_db:outcome_order" => plain(Ty::U64, Ty::Str),
         "haplak_db:schema_history" => plain(Ty::U32Pair, Ty::Bytes),
         "haplak_db:aborted" => plain(Ty::U64, Ty::Bytes),

@@ -19,6 +19,13 @@ view-error-unavailable = Ce service est momentanément indisponible : veuillez r
 view-error-server = Une erreur s'est produite. Elle a été signalée.
 view-error-other = La requête n'a pas pu être traitée.
 
+# Shown while a live page has lost its server and is trying to reach one again.
+view-reconnecting = Reconnexion…
+# Shown when a live page joins a node whose scripts or styles have changed since it was
+# drawn, with a button to reload it.
+view-updated = Cette page a été mise à jour.
+view-reload = Recharger
+
 view-upload-ready = prêt
 view-upload-progress = { $percent }{"\u00A0"}%
 view-upload-storing = enregistrement sur les autres nœuds

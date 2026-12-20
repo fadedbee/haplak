@@ -83,7 +83,7 @@ pub use crate::rate::{Limits, RateLimit};
 pub use crate::core::rendered::{Comprehension, Dynamic, Rendered};
 pub use crate::core::template::{FlashGroup, FormProblem, Input, Navigate, Patch, Template, TextTemplate};
 pub use crate::live_view::{Gone, LiveContext, LiveView, Mailbox, Nav, Refusal, Session};
-pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIVEVIEW_VERSION, LOCALE_KEY, Live, LiveSession, PHOENIX_VERSION, Page, ZONE_KEY, client_addr, default_layout, request_lang};
+pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIVEVIEW_VERSION, LOCALE_KEY, Live, LiveSession, PHOENIX_VERSION, Page, RECONNECTING_CLASS, UPDATED_CLASS, ZONE_KEY, client_addr, default_layout, request_lang};
 pub use crate::session_cookie::{ISSUED_KEY, SessionCookie};
 pub use crate::core::upload::{Entry, EntryMeta, EntryState, UploadConfig};
 pub use crate::upload::{LiveFileInput, LiveImgPreview, MakeWriter, TempFiles, TempUpload, UploadChanged, UploadRef, UploadWriter};

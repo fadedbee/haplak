@@ -56,9 +56,9 @@ Draft note) would keep reads close to each customer.
   for reports (Appendix D).
 - **No full-text search** with stemming and ranking: the shop's search is a word index of
   its own (Chapter 11). *Instead:* a search service fed by the export stream.
-- **No sums or averages:** counting rows reads one number at any size, but adding up a field
-  reads every row (Chapter 11). *Instead:* keep the total in a row of its own, changed in the
-  same transactions (a hot row, if they're many), or work it out from an export.
+- **Sums are declared, not ad hoc:** a total is kept only of a whole-number field (or of what
+  a function makes of a row), grouped by at most one index, declared on the model (Chapter
+  11). *Instead,* for any other total: work it out from an export.
 - **Nested references are refused, never cleared:** a `Ref` inside a `Vec` or a struct,
   like an order line's product, is checked, but removing the row it names can only be
   refused, since there's no field to set to `None` (Chapter 13). Its struct must be

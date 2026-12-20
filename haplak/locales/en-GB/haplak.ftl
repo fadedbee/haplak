@@ -113,6 +113,13 @@ haplak-data-no-table = There is no table { $model }.
 haplak-data-no-row = There is no row { $key }.
 haplak-data-problem = That can't be shown: { $error }.
 haplak-data-forbidden = Only admins may look at the data.
+haplak-data-sums = Sums
+haplak-data-sum = Sum
+haplak-data-sum-group = Group
+haplak-data-sum-total = Total
+haplak-data-sum-withheld = Not shown: { $why }.
+haplak-data-sum-no-groups = No groups yet.
+haplak-data-sum-more = (only the first { $shown } groups are shown)
 
 # The database's refusals that a user's action can cause (haplak_db::Error::message).
 haplak-db-foreign-key-violation = That refers to a { $model } that no longer exists.

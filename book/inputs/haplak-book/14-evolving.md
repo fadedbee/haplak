@@ -8,7 +8,14 @@ to the new shape. Then you'll upgrade a running cluster to the new code one node
 without the shop ever stopping, and see the one rule that makes that safe.
 
 This is the first change you can make to a running shop without `--fresh`: run this chapter's
-code on Chapter 13's data, and the products are migrated.
+code on Chapter 13's data, and the products are migrated. If you're running the book's stages
+rather than your own app, each stage keeps its data in its own `.haplak/dev/`, so copy
+Chapter 13's into this stage's directory before you first run it (a copy leaves the `ch13`
+stage able to open its own, which this chapter's migration would change):
+
+```console
+$ cp -r ../ch13/.haplak .
+```
 
 ## When a Model Needs a New Shape
 

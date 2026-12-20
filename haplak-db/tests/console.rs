@@ -20,6 +20,10 @@ struct User {
     email: String,
     #[secret]
     password_hash: String,
+    /// A secret's sum is never shown either.
+    #[secret]
+    #[sum]
+    balance_pence: i64,
 }
 
 /// Postcard, so nothing in the file is readable without its types.
@@ -32,6 +36,9 @@ struct Order {
     placed_at: AgreedTime,
     lines: Vec<Line>,
     referrer: Option<Id<User>>,
+    #[sum]
+    #[sum(by = customer)]
+    total_pence: i64,
 }
 
 #[haplak_db::embedded]
@@ -69,7 +76,7 @@ fn it_answers_about_a_stopped_nodes_file() {
     let dir = temp_dir("console");
     let path = dir.join("db.redb");
     let db = Database::open(single_node(&dir, free_port()), models(), DbConfig { path: path.clone(), ..DbConfig::default() }).unwrap();
-    let user = |id, name: &str| User { id, name: name.into(), email: format!("{name}@example.com"), password_hash: "argon2id$x".into() };
+    let user = |id, name: &str| User { id, name: name.into(), email: format!("{name}@example.com"), password_hash: "argon2id$x".into(), balance_pence: 5 };
     db.write(|tx| {
         let ann = tx.insert_serial(|id| user(id, "ann"))?;
         let bob = tx.insert_serial(|id| user(id, "bob"))?;
@@ -79,7 +86,8 @@ fn it_answers_about_a_stopped_nodes_file() {
         tx.insert(teapot.clone())?;
         tx.insert(cosy.clone())?;
         for (who, what) in [(&ann, &teapot), (&bob, &cosy), (&ann, &cosy)] {
-            tx.insert_serial(|id| Order { id, customer: Ref::of(who), placed_at: AgreedTime::on_commit(), lines: vec![Line { product: Ref::of(what), quantity: 2 }], referrer: Some(Id::new(99)) })?;
+            let total_pence = 2 * what.price_pence as i64;
+            tx.insert_serial(|id| Order { id, customer: Ref::of(who), placed_at: AgreedTime::on_commit(), lines: vec![Line { product: Ref::of(what), quantity: 2 }], referrer: Some(Id::new(99)), total_pence })?;
         }
         Ok(())
     })
@@ -124,8 +132,8 @@ fn it_answers_about_a_stopped_nodes_file() {
 
     // References: in a field, inside one, and back again.
     let order = said("get Order 3");
-    assert!(order.contains("customer   1  -> User 1") && order.contains(r#"lines.product  -> Product "a cosy, red""#), "{order}");
-    assert!(order.contains("placed_at  20"), "a time is shown as one: {order}");
+    assert!(order.contains("customer     1  -> User 1") && order.contains(r#"lines.product  -> Product "a cosy, red""#), "{order}");
+    assert!(order.contains("placed_at    20"), "a time is shown as one: {order}");
     assert!(said("follow Order 3 customer").starts_with("User 1\n"));
     assert!(said("follow Order 3 lines.product").contains("900"));
     assert_eq!(said("follow Order 3 referrer"), "User 99\n\nno User 99", "an Id may outlive its row");
@@ -139,6 +147,19 @@ fn it_answers_about_a_stopped_nodes_file() {
     for part in ["version 1", "names a User, on_delete restrict", "customer, placed_at", "AgreedTime", "primary key, serial"] {
         assert!(described.contains(part), "{part}: {described}");
     }
+    // Sums: the whole table's, a customer's (or a range of customers'), and each customer's.
+    assert_eq!((said("sum Order total_pence"), said("sum_by Order total_pence_by_customer 1"), said("sum_by Order total_pence_by_customer 1..=2")), ("8400".into(), "6600".into(), "8400".into()));
+    let each = said("sums_by Order total_pence_by_customer");
+    assert!(each.lines().any(|l| l.split_whitespace().eq(["1", "6600"])) && each.ends_with("2 groups"), "{each}");
+    assert!(refused("sum Order total_pence_by_customer").contains("sum_by Order total_pence_by_customer KEY"));
+    assert!(refused("sum_by Order total_pence 1").contains("isn't grouped"));
+    assert!(refused("sum Order spent").contains("no sum spent: it has total_pence, total_pence_by_customer"));
+    assert!(refused("sum User balance_pence").contains("isn't shown"));
+    assert!(ask("sum User balance_pence", true).is_err(), "a secret's sum, even with hidden fields shown");
+    assert!(described.contains("total_pence_by_customer  total_pence  customer"), "{described}");
+    let sums = Console::new(&models, file.snapshot()).sums("Order", 1).unwrap();
+    assert_eq!((sums[0].total, sums[1].groups.clone(), sums[1].more), (Some(8400.into()), vec![("1".to_string(), 6600.into())], true));
+    assert!(Console::new(&models, file.snapshot()).sums("User", 9).unwrap()[0].withheld.is_some());
     assert_eq!(said("get User 77"), "no User 77");
     assert!(refused("get Nothing 1").contains("no table Nothing: there are"));
     assert!(refused("first 1 User name a").contains("no index name"));

@@ -16,14 +16,19 @@
 //! A key's read is recorded once, the first time it is read from the snapshot; a key this
 //! transaction has already written is read from its own writes, which records nothing.
 //! Scans record the model (or index) and range, with the snapshot's `applied_index`; counts
-//! record the number seen.
+//! record the number seen. A limited scan of at most [`EDGE_LIMIT`] entries, in a transaction
+//! that hasn't written that model, records instead the entries it saw (an
+//! [`Read::Edge`]), and a read of each row it returns: so it conflicts only if those change,
+//! not with every write to the model. (With the transaction's own writes, the rows before them
+//! would decide the answer too, so it records a scan, as before.)
 //!
 //! This layer is byte-level: keys are [`Key`]s and values [`Value`]s. The typed API
 //! (step 3 of the plan) is built on it.
 //!
 //! Pure: no IO, clocks or threads.
 
-use super::envelope::{EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write};
+use crate::core::amount::Amount;
+use super::envelope::{End, EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write, EDGE_LIMIT};
 use super::key::Key;
 use super::store::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,11 +64,13 @@ pub struct RawTx<'s, S: Snapshot> {
     items: BTreeMap<(TableId, Key), Vec<String>>,
     /// Where each row written has agreed times to fill in, likewise.
     stamps: BTreeMap<(TableId, Key), Stamps>,
+    /// Each row written's value for each of its model's sums, likewise.
+    sums: BTreeMap<(TableId, Key), BTreeMap<String, Amount>>,
 }
 
 impl<'s, S: Snapshot> RawTx<'s, S> {
     pub fn new(snap: &'s S) -> Self {
-        RawTx { snap, reads: Vec::new(), read_keys: BTreeSet::new(), writes: BTreeMap::new(), versions: BTreeMap::new(), items: BTreeMap::new(), stamps: BTreeMap::new() }
+        RawTx { snap, reads: Vec::new(), read_keys: BTreeSet::new(), writes: BTreeMap::new(), versions: BTreeMap::new(), items: BTreeMap::new(), stamps: BTreeMap::new(), sums: BTreeMap::new() }
     }
 
     /// Declares the blobs (commitments, as hex) the row last written under `key` holds: the
@@ -77,6 +84,12 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// Declares where the row last written under `key` has agreed times to fill in.
     pub fn declare_stamps(&mut self, model: TableId, key: Key, stamps: Stamps) {
         self.stamps.insert((model, key), stamps);
+    }
+
+    /// Declares the row last written under `key`'s value for each of its model's sums: the
+    /// write carries them, and every node adds them to the totals.
+    pub fn declare_sums(&mut self, model: TableId, key: Key, sums: BTreeMap<String, Amount>) {
+        self.sums.insert((model, key), sums);
     }
 
     /// Rows of `model` written by this transaction are of model version `version`.
@@ -125,6 +138,95 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
         n
     }
 
+    /// The total of sum `sum` of `model` (or, with `of`, of the group with that key of the
+    /// sum's `by` index, `of.index`), as this transaction would leave it. Reads no row but those
+    /// the transaction has written.
+    ///
+    /// Recorded as the total the snapshot has, which must still be right where the
+    /// transaction commits; as for `count`, what the transaction's own writes add to it depends
+    /// on what each row was before them, so those rows are read too.
+    pub fn sum(&mut self, model: TableId, sum: &str, of: Option<&IndexKey>) -> Amount {
+        let seen = self.snap.sum_total(model, sum, of.map_or(&Key::default(), |ik| &ik.key));
+        self.reads.push(Read::Sum { model, sum: sum.to_string(), of: of.map(|ik| ik.key.clone()), seen: seen.to_string() });
+        // What a row adds: its value, once for the whole table, or once for each entry it has
+        // with the group's key.
+        let adds = |indexes: &[IndexKey], value: Option<Amount>| -> Amount {
+            let times = match of {
+                None => 1,
+                Some(ik) => indexes.iter().filter(|e| *e == ik).count(),
+            };
+            value.unwrap_or_default().times(times)
+        };
+        let written: Vec<(Key, Amount)> = self
+            .writes
+            .iter()
+            .filter(|((m, _), _)| *m == model)
+            .map(|((m, key), w)| {
+                let value = self.sums.get(&(*m, key.clone())).and_then(|s| s.get(sum)).copied();
+                (key.clone(), w.as_ref().map_or(Amount::ZERO, |w| adds(&w.indexes, value)))
+            })
+            .collect();
+        let mut total = seen;
+        for (key, added) in written {
+            let before = self.snap.get(model, &key);
+            if self.read_keys.insert((model, key.clone())) {
+                self.reads.push(Read::Get { model, key: key.clone(), version: before.as_ref().map(|r| r.version) });
+            }
+            total += added - before.map_or(Amount::ZERO, |b| adds(&b.indexes, b.sums.get(sum).copied()));
+        }
+        total
+    }
+
+    /// The first `limit` keys of `index` in `range`, in key order, each with how many rows
+    /// have it, as this transaction would leave them. Reads no row but those the transaction
+    /// has written. Recorded as a scan of the index over `range`.
+    pub fn groups(&mut self, model: TableId, index: &str, range: &KeyRange, limit: usize) -> Vec<(Key, u64)> {
+        self.reads.push(Read::Scan { model, index: Some(index.to_string()), range: range.clone(), since: self.snap.applied_index() });
+        if !self.writes.keys().any(|(m, _)| *m == model) {
+            return self.snap.index_groups(model, index, range, limit);
+        }
+        // Its own writes may add groups, or empty them: every group in the range, then those.
+        let mut counts: BTreeMap<Key, i64> = self.snap.index_groups(model, index, range, usize::MAX).into_iter().map(|(k, n)| (k, n as i64)).collect();
+        let entries = |indexes: &[IndexKey]| indexes.iter().filter(|ik| ik.index == index && range.contains(&ik.key)).map(|ik| ik.key.clone()).collect::<Vec<_>>();
+        for ((m, key), w) in self.writes.iter().filter(|((m, _), _)| *m == model) {
+            for k in self.snap.get(*m, key).map(|b| entries(&b.indexes)).unwrap_or_default() {
+                *counts.entry(k).or_default() -= 1;
+            }
+            for k in w.as_ref().map(|w| entries(&w.indexes)).unwrap_or_default() {
+                *counts.entry(k).or_default() += 1;
+            }
+        }
+        counts.into_iter().filter(|(_, n)| *n > 0).take(limit).map(|(k, n)| (k, n as u64)).collect()
+    }
+
+    /// The first `limit` groups of sum `sum` of `model` (grouped by index `by`) with keys in
+    /// `range` and a total, in key order, with their totals, as this transaction would leave
+    /// them. Recorded as a scan of the index over `range`, so any write to the model conflicts
+    /// with it.
+    pub fn sum_groups(&mut self, model: TableId, sum: &str, by: &str, range: &KeyRange, limit: usize) -> Vec<(Key, Amount)> {
+        self.reads.push(Read::Scan { model, index: Some(by.to_string()), range: range.clone(), since: self.snap.applied_index() });
+        if !self.writes.keys().any(|(m, _)| *m == model) {
+            return self.snap.sum_groups(model, sum, range, limit);
+        }
+        let mut totals: BTreeMap<Key, Amount> = self.snap.sum_groups(model, sum, range, usize::MAX).into_iter().collect();
+        let groups = |indexes: &[IndexKey]| indexes.iter().filter(|ik| ik.index == by && range.contains(&ik.key)).map(|ik| ik.key.clone()).collect::<Vec<_>>();
+        for ((m, key), w) in self.writes.iter().filter(|((m, _), _)| *m == model) {
+            if let Some(before) = self.snap.get(*m, key) {
+                let v = before.sums.get(sum).copied().unwrap_or_default();
+                for g in groups(&before.indexes) {
+                    *totals.entry(g).or_default() -= v;
+                }
+            }
+            if let Some(w) = w {
+                let v = self.sums.get(&(*m, key.clone())).and_then(|s| s.get(sum)).copied().unwrap_or_default();
+                for g in groups(&w.indexes) {
+                    *totals.entry(g).or_default() += v;
+                }
+            }
+        }
+        totals.into_iter().filter(|(_, t)| !t.is_zero()).take(limit).collect()
+    }
+
     /// Whether a row exists, as this transaction would leave it, without recording a read:
     /// for checks that the applier makes again, which shouldn't make the transaction
     /// conflict with every change to the row.
@@ -149,6 +251,9 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// that needs. It is recorded as a read of the whole `range`, as `scan` is, so a write
     /// anywhere in it conflicts: the rows after the first `limit` decided which those were.
     pub fn scan_first(&mut self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, RowView)> {
+        if self.edges(model, limit) {
+            return self.rows_edge(model, range, End::First, limit);
+        }
         self.reads.push(Read::Scan { model, index: None, range: range.clone(), since: self.snap.applied_index() });
         // This transaction's writes in the range may remove rows the snapshot gives, so ask
         // it for that many more.
@@ -173,6 +278,9 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// The last `limit` of [`RawTx::scan`]'s rows, the last first, reading no more of the
     /// snapshot than that needs. Recorded as a read of the whole `range`, as `scan` is.
     pub fn scan_last(&mut self, model: TableId, range: &KeyRange, limit: usize) -> Vec<(Key, RowView)> {
+        if self.edges(model, limit) {
+            return self.rows_edge(model, range, End::Last, limit);
+        }
         self.reads.push(Read::Scan { model, index: None, range: range.clone(), since: self.snap.applied_index() });
         let own = self.writes.keys().filter(|(m, k)| *m == model && range.contains(k)).count();
         let mut rows: BTreeMap<Key, RowView> = self
@@ -205,6 +313,10 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// The last `limit` of an index's entries in `range`, the last first. Recorded as a read of
     /// every key in `range`, as `index_scan` is.
     pub fn index_scan_last(&mut self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key, RowView)> {
+        if self.edges(model, limit) {
+            let entries = self.index_edge(model, index, range, End::Last, limit);
+            return self.rows_of(model, entries);
+        }
         self.reads.push(Read::Scan { model, index: Some(index.to_string()), range: range.keys().clone(), since: self.snap.applied_index() });
         let own = self.entries_replaced(model, index, range);
         let mut found: BTreeMap<(Key, Key), RowView> = BTreeMap::new();
@@ -235,6 +347,10 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// reading only those rows from the snapshot. Recorded as a read of every key in `range`,
     /// as `index_scan` is.
     pub fn index_scan_first(&mut self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key, RowView)> {
+        if self.edges(model, limit) {
+            let entries = self.index_edge(model, index, range, End::First, limit);
+            return self.rows_of(model, entries);
+        }
         self.reads.push(Read::Scan { model, index: Some(index.to_string()), range: range.keys().clone(), since: self.snap.applied_index() });
         let mine = |m: &TableId, k: &Key| *m == model && self.writes.contains_key(&(model, k.clone()));
         let own = self.entries_replaced(model, index, range);
@@ -255,6 +371,80 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
             }
         }
         found.into_iter().take(limit).map(|((sk, pk), v)| (sk, pk, v)).collect()
+    }
+
+    /// The first (or last) `limit` entries of an index in `range`, as `(secondary key, primary
+    /// key)`, without their rows: the smallest (or largest) keys. Recorded as an edge where it
+    /// can be, else as a scan, as [`RawTx::index_scan_first`] is.
+    pub fn index_ends(&mut self, model: TableId, index: &str, range: &EntryRange, end: End, limit: usize) -> Vec<(Key, Key)> {
+        if self.edges(model, limit) {
+            return self.index_edge(model, index, range, end, limit);
+        }
+        let found = match end {
+            End::First => self.index_scan_first(model, index, range, limit),
+            End::Last => self.index_scan_last(model, index, range, limit),
+        };
+        found.into_iter().map(|(sk, pk, _)| (sk, pk)).collect()
+    }
+
+    /// Whether a scan of `limit` entries of `model` can be recorded as an edge: not too many,
+    /// and no row of the model written by this transaction.
+    fn edges(&self, model: TableId, limit: usize) -> bool {
+        limit <= EDGE_LIMIT && !self.writes.keys().any(|(m, _)| *m == model)
+    }
+
+    /// Records a read of a row the snapshot has, at `version`, unless one is recorded already.
+    fn note_get(&mut self, model: TableId, key: &Key, version: u64) {
+        if self.read_keys.insert((model, key.clone())) {
+            self.reads.push(Read::Get { model, key: key.clone(), version: Some(version) });
+        }
+    }
+
+    /// A limited scan of a model's rows, recorded as an edge and a read of each row.
+    fn rows_edge(&mut self, model: TableId, range: &KeyRange, end: End, limit: usize) -> Vec<(Key, RowView)> {
+        let rows = match end {
+            End::First => self.snap.scan_first(model, range, limit),
+            End::Last => self.snap.scan_last(model, range, limit),
+        };
+        let seen = rows.iter().map(|(k, _)| k.clone()).collect();
+        self.reads.push(Read::Edge { model, index: None, range: range.clone(), from: None, to: None, end, limit: limit as u32, seen, keys: Vec::new() });
+        for (k, r) in &rows {
+            self.note_get(model, k, r.version);
+        }
+        rows.into_iter().map(|(k, r)| (k, RowView { value: r.value, indexes: r.indexes, model_version: r.model_version })).collect()
+    }
+
+    /// A limited scan of an index's entries, recorded as an edge.
+    fn index_edge(&mut self, model: TableId, index: &str, range: &EntryRange, end: End, limit: usize) -> Vec<(Key, Key)> {
+        let entries = match end {
+            End::First => self.snap.index_scan_first(model, index, range, limit),
+            End::Last => self.snap.index_scan_last(model, index, range, limit),
+        };
+        let (from, to) = range.bounds();
+        self.reads.push(Read::Edge {
+            model,
+            index: Some(index.to_string()),
+            range: range.keys().clone(),
+            from: from.cloned(),
+            to: to.cloned(),
+            end,
+            limit: limit as u32,
+            seen: entries.iter().map(|(_, pk)| pk.clone()).collect(),
+            keys: entries.iter().map(|(sk, _)| sk.clone()).collect(),
+        });
+        entries
+    }
+
+    /// The rows of an edge's entries, each read recorded.
+    fn rows_of(&mut self, model: TableId, entries: Vec<(Key, Key)>) -> Vec<(Key, Key, RowView)> {
+        let mut out = Vec::new();
+        for (sk, pk) in entries {
+            if let Some(r) = self.snap.get(model, &pk) {
+                self.note_get(model, &pk, r.version);
+                out.push((sk, pk, RowView { value: r.value, indexes: r.indexes, model_version: r.model_version }));
+            }
+        }
+        out
     }
 
     pub fn insert(&mut self, model: TableId, key: Key, value: Value, indexes: Vec<IndexKey>) -> Result<(), RawTxError> {
@@ -297,15 +487,15 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
         if self.writes.is_empty() {
             return None;
         }
-        let (mut items, mut stamps) = (self.items, self.stamps);
+        let (mut items, mut stamps, mut sums) = (self.items, self.stamps, self.sums);
         let writes = self
             .writes
             .into_iter()
             .map(|((model, key), w)| match w {
                 Some(RowView { value, indexes, .. }) => {
                     let id = (model, key.clone());
-                    let (items, stamps) = (items.remove(&id).unwrap_or_default(), stamps.remove(&id).unwrap_or_default());
-                    Write::Put { model, key, value, indexes, model_version: self.versions.get(&model).copied().unwrap_or(0), items, stamps }
+                    let (items, stamps, sums) = (items.remove(&id).unwrap_or_default(), stamps.remove(&id).unwrap_or_default(), sums.remove(&id).unwrap_or_default());
+                    Write::Put { model, key, value, indexes, model_version: self.versions.get(&model).copied().unwrap_or(0), items, stamps, sums }
                 }
                 None => Write::Remove { model, key },
             })
@@ -323,9 +513,11 @@ mod tests {
     use crate::core::schema::Schema;
 
     const ITEM: TableId = 1;
+    /// Another model, for a write beside reads of `ITEM`.
+    const ITEM2: TableId = 2;
 
     fn schema() -> Schema {
-        Schema::new().model(ITEM, "Item", 1, &[("tag", false)])
+        Schema::new().model(ITEM, "Item", 1, &[("tag", false)]).model(ITEM2, "Note", 1, &[])
     }
 
     fn v(s: &str) -> Value {
@@ -376,6 +568,47 @@ mod tests {
         assert_eq!(tagged, vec![("y".to_key(), 9u32.to_key()), ("y".to_key(), 3u32.to_key()), ("x".to_key(), 4u32.to_key())]);
         let env = t.finish().unwrap();
         assert!(env.reads.iter().any(|r| matches!(r, Read::Scan { index: None, range, .. } if *range == KeyRange::all())), "the whole range is read");
+    }
+
+    #[test]
+    fn a_short_scan_records_what_it_saw_and_conflicts_only_if_that_changes() {
+        let mut s = store_with(&[(1, "a", "x"), (2, "b", "x"), (3, "c", "y"), (4, "d", "x"), (5, "e", "x")]);
+        let read_then_write = |s: &MemStore, f: &dyn Fn(&mut RawTx<MemStore>)| {
+            let mut t = RawTx::new(s);
+            f(&mut t);
+            t.put(ITEM2, 1u32.to_key(), v("seen"), vec![]);
+            t.finish().unwrap()
+        };
+        // The two newest rows, the first "x" in the index, and its smallest key alone.
+        let newest = read_then_write(&s, &|t| assert_eq!(t.scan_last(ITEM, &KeyRange::all(), 2).len(), 2));
+        let first_x = read_then_write(&s, &|t| assert_eq!(t.index_scan_first(ITEM, "tag", &KeyRange::only(&"x".to_key()).into(), 1).len(), 1));
+        let smallest = read_then_write(&s, &|t| assert_eq!(t.index_ends(ITEM, "tag", &KeyRange::all().into(), End::First, 1), vec![("x".to_key(), 1u32.to_key())]));
+        assert!(newest.reads.iter().any(|r| matches!(r, Read::Edge { end: End::Last, seen, .. } if *seen == vec![5u32.to_key(), 4u32.to_key()])));
+        assert_eq!(newest.reads.iter().filter(|r| matches!(r, Read::Get { .. })).count(), 2, "each row returned is read");
+        assert!(smallest.reads.iter().all(|r| matches!(r, Read::Edge { .. })), "the key alone reads no row");
+        // A row changed in the middle conflicts with none of them; the first "x" changing does.
+        let put = |k: u32, val: &str, tg: &str| {
+            let empty = MemStore::default();
+            let mut t = RawTx::new(&empty);
+            t.put(ITEM, k.to_key(), v(val), tag(tg));
+            t.finish().unwrap()
+        };
+        assert_eq!(apply(&mut s, 1, 0, &put(3, "c2", "y")), Outcome::Committed);
+        for e in [&newest, &first_x, &smallest] {
+            assert_eq!(apply(&mut s.clone(), 2, 0, e), Outcome::Committed);
+        }
+        assert_eq!(apply(&mut s, 2, 0, &put(1, "a2", "z")), Outcome::Committed);
+        assert!(matches!(apply(&mut s.clone(), 3, 0, &first_x), Outcome::Conflict { .. }));
+        assert!(matches!(apply(&mut s.clone(), 3, 0, &smallest), Outcome::Conflict { .. }));
+        assert_eq!(apply(&mut s.clone(), 3, 0, &newest), Outcome::Committed);
+        // A longer scan, or one beside the transaction's own writes to the model, is a scan.
+        let mut t = RawTx::new(&s);
+        t.scan_first(ITEM, &KeyRange::all(), EDGE_LIMIT + 1);
+        t.put(ITEM, 7u32.to_key(), v("g"), vec![]);
+        t.scan_first(ITEM, &KeyRange::all(), 2);
+        let e = t.finish().unwrap();
+        assert_eq!(e.reads.iter().filter(|r| matches!(r, Read::Scan { .. })).count(), 2);
+        assert!(!e.reads.iter().any(|r| matches!(r, Read::Edge { .. })));
     }
 
     #[test]

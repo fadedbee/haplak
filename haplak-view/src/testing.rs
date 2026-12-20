@@ -85,6 +85,24 @@ fn attr_after<'a>(html: &'a str, after: &str, name: &str) -> Option<&'a str> {
     Some(&rest[i..i + end])
 }
 
+/// The page's scripts and stylesheets, as the browser resolves them (`http://addr/...`): what
+/// `app.js` marks `phx-track-static`, so each join names them.
+fn tracked_files(html: &str, addr: SocketAddr) -> Vec<String> {
+    let mut found = Vec::new();
+    for (tag, attr) in [("<script", "src"), ("<link", "href")] {
+        for (i, _) in html.match_indices(tag) {
+            let el = &html[i..i + html[i..].find('>').unwrap_or(html.len() - i)];
+            if tag == "<link" && !el.contains("stylesheet") {
+                continue;
+            }
+            if let Some(url) = attr_after(el, tag, attr) {
+                found.push(if url.starts_with('/') && !url.starts_with("//") { format!("http://{addr}{url}") } else { url.to_string() });
+            }
+        }
+    }
+    found
+}
+
 /// A file for [`LiveClient::upload`].
 #[derive(Clone, Copy, Debug)]
 pub struct TestFile<'a> {
@@ -129,6 +147,8 @@ pub struct LiveClient {
     next_file: u64,
     /// Events pushed for the page's hooks, not yet taken.
     events: Vec<(String, Value)>,
+    /// The page's scripts and stylesheets, named on each join.
+    tracked: Vec<String>,
 }
 
 impl LiveClient {
@@ -170,6 +190,7 @@ impl LiveClient {
             to_follow: None,
             next_file: 0,
             events: Vec::new(),
+            tracked: tracked_files(&page.body, addr),
         };
         match c.join(json!({"url": format!("http://{addr}{path}")}), None).await? {
             Outcome::Stayed => Ok(c),
@@ -183,6 +204,18 @@ impl LiveClient {
         self.tree = ClientTree::new(json!({"s": [""]}));
         let url = format!("http://{}{}", self.addr, self.url);
         self.join(json!({"url": url}), None).await
+    }
+
+    /// Replaces the scripts and stylesheets named on later joins, as if the page had been drawn
+    /// by another build (the node then pushes `haplak:stale`, which [`Self::take_events`] gives).
+    pub fn track_static(&mut self, urls: Vec<String>) {
+        self.tracked = urls;
+    }
+
+    /// The scripts and stylesheets named on each join: those of the page, until
+    /// [`Self::track_static`].
+    pub fn tracked(&self) -> &[String] {
+        &self.tracked
     }
 
     /// The view's HTML, as the browser has it.
@@ -312,7 +345,7 @@ impl LiveClient {
         let mut payload = how;
         payload["session"] = json!(self.session);
         payload["static"] = Value::Null;
-        payload["params"] = json!({"_mounts": 0});
+        payload["params"] = json!({"_mounts": 0, "_track_static": self.tracked});
         payload["flash"] = flash.map_or(Value::Null, |f| json!(f));
         let jr = self.take_ref();
         self.join_ref = jr.clone();

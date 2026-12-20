@@ -54,3 +54,18 @@
   </tbody>
 </table>
 <p :if={@more.is_some()}><.patch to={@more.as_deref().unwrap_or("")}>{t("haplak-data-more")}</.patch></p>
+<section :if={!@sums.is_empty()}>
+  <h2>{t("haplak-data-sums")}</h2>
+  <table class="data">
+    <thead>
+      <tr><th>{t("haplak-data-sum")}</th><th>{t("haplak-data-sum-group")}</th><th>{t("haplak-data-sum-total")}</th></tr>
+    </thead>
+    <tbody>
+      <tr :for={s <- &@sums}>
+        <th scope="row">{&s.name}</th>
+        <td>{&s.group}</td>
+        <td class={if s.muted { "muted" } else { "" }}>{&s.total}</td>
+      </tr>
+    </tbody>
+  </table>
+</section>

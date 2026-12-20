@@ -3,7 +3,7 @@
 <ul :if={!@lines.is_empty()} class="products">
   <li :for={line <- &@lines} :key={line.product}>
     {t("app-basket-line", quantity = line.quantity, name = &line.name,
-       price = Money::gbp(line.price_pence as i64))}
+       price = Money::gbp(line.price_pence))}
   </li>
 </ul>
 <form :if={!@lines.is_empty()} phx-change="check" phx-submit="place">
