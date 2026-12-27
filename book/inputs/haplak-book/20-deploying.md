@@ -122,7 +122,8 @@ starts:
 ```
 
 1. The node's settings, completed and checked, as when it starts.
-2. The names on this node's certificate: the shop's, and its own.
+2. The names the config gives this node's certificate: the shop's, and its own. As it starts,
+   the node adds `*.live.kettle-and-crumb.example`, for live pages that move (below).
 3. Let's Encrypt's production server: certificates browsers trust.
 4. The route the node gives haplak-mux (`shop route`, next), with its pages on loopback.
 
@@ -170,8 +171,9 @@ the name it's for, and passes the connection to the app that claims it:
 - **HTTPS:** the name a browser asks for in its TLS hello (SNI), sent before anything is
   encrypted. The mux never decrypts: the certificate and its key stay with the node.
 - **HTTP:** the request's `Host`.
-- **DNS:** the name a query asks about, so a resolver asking for `www.kettle-and-crumb.example`
-  reaches the shop's DNS, and so does Let's Encrypt, checking a challenge.
+- **DNS:** the name a query asks about, so a resolver asking for
+  `www.kettle-and-crumb.example` reaches the shop's DNS, and so does Let's Encrypt, checking
+  a challenge.
 
 Before the connection's own bytes, the mux sends a *PROXY protocol* header saying whose
 connection it is, so the shop sees each visitor's address (to limit sign-in attempts, say),
@@ -242,15 +244,18 @@ build's output.
 
 The nodes serve the domain's DNS themselves. Each answers for `kettle-and-crumb.example`
 (and `www.`) with the addresses of the nodes it has heard from in the last 2.5 seconds, so
-browsers are sent only to nodes that are up; `node0.` to `node2.` name each node, up or not;
-and `leader.` names the node currently leading the cluster, for operators.
+browsers are sent only to nodes that are up: its own address first, then the others, nearest
+first (a later section says why). `node0.` to `node2.` name each node, up or not; `leader.`
+names the node currently leading the cluster, for operators; and any name under `live.` is
+answered as the shop's own, for live pages that move (below).
 
 You can give a node a name of your own choosing as well, such as where it is: with
 `--host 192.0.2.10,ny`, node 0 is also `ny.kettle-and-crumb.example`, the status page and
 its log call it `ny`, and `deploy.sh ny` deploys it. The shop does without.
 
 For any of these names to work, the domain above yours must send DNS queries for your domain
-to your nodes. Where you registered the domain, add the records `deploy/production/README.md` lists:
+to your nodes. Where you registered the domain, add the records
+`deploy/production/README.md` lists:
 
 ```{.text include="ch20/deploy/production/README.md" from="    kettle-and-crumb.example.  NS    node0" to="    node2."}
 ```
@@ -261,10 +266,19 @@ in a domain `node0` serves. Registrars call these "custom name servers" or "glue
 and some want the names registered as "hosts" first.
 
 Answers carry a five-second lifetime, so a node that stops is out of the answers within
-about eight seconds. Resolvers and browsers may keep an answer longer, so a customer whose browser
-was talking to that node may see a failed page or two before it's sent to another; an open
-live page keeps trying to reconnect, and does once the browser's lookup gives it a node that's
-up.
+about eight seconds. Resolvers and browsers may keep an answer longer, so a customer whose
+browser was talking to that node may see a failed page or two before it's sent to another.
+
+An open live page doesn't wait for that. When its connection goes, it tries the shop's name
+once, then a name no one has asked for before, such as
+`t17982750123.live.kettle-and-crumb.example`. No resolver has an answer for it yet, so the
+question reaches the nodes, and they answer with the ones that are up. A node that's stopping
+(for a deployment, say) tells its pages to leave first, naming the other nodes. The page's
+session goes with it, in a signed ticket, because the browser sends the shop's cookie only to
+the shop's own name. In trials with Chromium and Firefox, a page whose node stopped was
+talking to another within half a second, and one whose node vanished (its machine lost power,
+or its network) within about seven. Pages move only between the shop's names, and only with a
+valid ticket; `"rehome": false` in the config turns it off.
 
 You can try the cluster's DNS on your laptop. Start three nodes with DNS on a high port, and
 ask one:
@@ -296,8 +310,9 @@ certificate from then on. Its plain HTTP port sends every request to HTTPS on 44
 `/up`, for `shop status`), and the session cookie gets `Secure`, so browsers never send it
 unencrypted.
 
-Each node's certificate names the shop (`kettle-and-crumb.example` and `www.`) and the node
-itself (`node0.`), and its key never leaves the node. Renewal comes two thirds of the way
+Each node's certificate names the shop (`kettle-and-crumb.example` and `www.`), the node
+itself (`node0.`) and `*.live.kettle-and-crumb.example` (for the names live pages move by),
+and its key never leaves the node. Renewal comes two thirds of the way
 through a certificate's life, or when Let's Encrypt says (it may ask for early renewal when
 it must revoke certificates).
 
@@ -516,11 +531,21 @@ each host's public ports change hands during its turn.
 
 ## Answering with the Nearest Nodes
 
+Each node puts its own address first in its answer, then the other nodes that are up, nearest
+first by the round trips it measures to each. Many resolvers ask the name server that answers
+them quickest, and a customer's resolver is usually near the customer, so a customer in
+Sydney is likelier to be sent to a node in Sydney than to one in Frankfurt. Likelier, and no
+more: some resolvers ask every name server in turn, some shuffle the addresses in an answer,
+and a company's resolver or a VPN may be far from the person using it. Every node that's up
+stays in the answer, so a browser always has others to try.
+
+A node that can't serve (cut off from the others, or catching up) puts itself last, and so
+does one that's stopping.
+
 ::: {.note title="Draft"}
-The cluster's DNS answers with every node that's up, so a customer in Sydney may be sent to a
-node in Frankfurt. Answering with the nodes nearest the asker (by the resolver's address, or
-the client subnet it passes on) would send each customer to the closest node. This section
-will show it once the cluster's DNS can.
+Answering by the asker's own address (the resolver's, or the client subnet it passes on)
+would send each customer to the closest node more surely. This section will show it once the
+cluster's DNS can.
 :::
 
 ## A Five-Node Shop on Four Continents

@@ -14,7 +14,7 @@ fn app() -> haplak::App {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_api_pages_through_the_catalogue() {
     let cluster =
-        haplak::testing::cluster("ch15-api", 1, app, shop::router).await;
+        haplak::testing::cluster("ch17-api", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let get = |path: String| async move {
         let reply = http(addr, "GET", &path, None, &[]).await.unwrap();
@@ -36,7 +36,9 @@ async fn the_api_pages_through_the_catalogue() {
     assert!(second["next"].is_null());
 
     let (_, teapot) = get("/api/products/1".into()).await;
-    assert_eq!(teapot.unwrap()["price_pence"], 2400);
+    let teapot = teapot.unwrap();
+    assert_eq!(teapot["price_pence"], 2400);
+    assert_eq!(teapot["available"], 6);
     assert_eq!(get("/api/products/99".into()).await.0, 404);
     assert_eq!(get("/api/products/coffee-maker".into()).await.0, 400);
     cluster.stop().await;
@@ -46,7 +48,7 @@ async fn the_api_pages_through_the_catalogue() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sitemap_and_feed_name_every_product_and_the_newest() {
     let cluster =
-        haplak::testing::cluster("ch15-feeds", 1, app, shop::router).await;
+        haplak::testing::cluster("ch17-feeds", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let map = http(addr, "GET", "/sitemap.xml", None, &[])
         .await
@@ -80,7 +82,7 @@ async fn the_sitemap_and_feed_name_every_product_and_the_newest() {
 #[tokio::test(flavor = "multi_thread")]
 async fn admins_can_download_an_export() {
     let cluster =
-        haplak::testing::cluster("ch15-export", 1, app, shop::router).await;
+        haplak::testing::cluster("ch17-export", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let path = "/admin/export?format=postgres";
     let ann = common::customer(&cluster, 0, "ann").await;

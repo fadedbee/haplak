@@ -3,7 +3,7 @@
 # ANCHOR: name
 app-name = Kettle & Crumb
 # ANCHOR_END: name
-app-served-by = Served by node { $node }
+app-served-by = Served by { $node }
 app-nav-home = Home
 app-nav-products = Shop
 app-nav-basket = Basket
@@ -65,8 +65,16 @@ app-stock-help =
     (Anyone can use these buttons until the shop has staff accounts.)
 app-stock-less = One fewer
 app-stock-more = One more
+app-stock-total = { $total } in the shop, { $held ->
+    [0] none of them in baskets
+    [one] one of them in a basket
+   *[other] { $held } of them in baskets
+}.
 # ANCHOR: problems
 app-stock-below-none = There are none left to take away.
+app-stock-held =
+    Baskets hold the rest: none can be taken away until they're bought or
+    put back.
 app-not-changed =
     That couldn't be changed just now: the shop can't reach enough of its
     servers. Try again in a moment.
@@ -100,6 +108,8 @@ app-form-stock-bad = Give a whole number, 0 or more.
 
 app-basket-add = Put one in the basket
 app-sold-out = Sorry: someone else has just taken the last one.
+app-form-expired =
+    That page had been open too long, so nothing was changed. Try again.
 app-basket-title = Your basket
 app-basket-heading = Your basket
 app-basket-empty = Your basket is empty.

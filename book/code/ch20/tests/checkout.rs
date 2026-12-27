@@ -4,7 +4,9 @@
 
 mod common;
 
+use haplak::db::Freshness;
 use haplak::testing::{Cluster, LiveClient, Outcome, http};
+use shop::models::Stock;
 use std::time::Duration;
 
 fn app() -> haplak::App {
@@ -49,7 +51,7 @@ const GOOD: &str = "4242 4242 4242 4242";
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_is_placed_and_confirmed_once() {
     let cluster =
-        haplak::testing::cluster("ch09-order", 3, app, shop::router).await;
+        haplak::testing::cluster("ch20-order", 3, app, shop::router).await;
     let addr = cluster.addr(0);
     let session = ready(&cluster).await;
 
@@ -66,6 +68,14 @@ async fn an_order_is_placed_and_confirmed_once() {
     );
     let basket = http(addr, "GET", "/basket", Some(&session), &[]).await;
     assert!(basket.unwrap().body.contains("Your basket is empty."));
+
+    // The towel it held is sold: gone from the stock, as from the basket.
+    let read = cluster.nodes[0]
+        .context
+        .db
+        .read(Freshness::Latest, |tx| tx.get::<Stock, _>(&8));
+    let towel = read.unwrap().unwrap();
+    assert_eq!((towel.stock, towel.held), (19, 0)); // <1>
 
     // The confirmation: sent by one node of the three, once.
     let mut sent = Vec::new();
@@ -92,7 +102,7 @@ async fn an_order_is_placed_and_confirmed_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn orders_are_numbered_and_private() {
     let cluster =
-        haplak::testing::cluster("ch09-ids", 3, app, shop::router).await;
+        haplak::testing::cluster("ch20-ids", 3, app, shop::router).await;
     let ann = ready_on(&cluster, 0, "ann").await;
     let bob = ready_on(&cluster, 1, "bob").await;
     let ann_form = form(GOOD);
@@ -136,7 +146,7 @@ async fn orders_are_numbered_and_private() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_declined_card_or_a_changed_basket_is_refused() {
     let cluster =
-        haplak::testing::cluster("ch09-back", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-back", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let session = ready(&cluster).await;
 
@@ -167,7 +177,7 @@ async fn a_declined_card_or_a_changed_basket_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn checking_out_is_for_logged_in_customers() {
     let cluster =
-        haplak::testing::cluster("ch09-login", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-login", 1, app, shop::router).await;
     let away = http(cluster.addr(0), "GET", "/checkout", None, &[]).await;
     assert_eq!(away.unwrap().location(), Some("/login"));
     cluster.stop().await;

@@ -40,6 +40,7 @@ impl ProductFields {
     }
 
     /// A form filled in with a product, for changing it.
+    /// (The page doesn't show its stock, and saving doesn't change it.)
     pub fn form(product: &Product) -> Form {
         Form::with(&[
             ("code", &product.code),

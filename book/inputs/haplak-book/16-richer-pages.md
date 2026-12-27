@@ -37,7 +37,7 @@ now a change everywhere it's shown, which a test checks:
 ::: {.sidebar .rustaceans title="Why a struct per component?"}
 In Phoenix, a function component is a function of its assigns. Here it's a struct, because a
 struct's fields are checked by the compiler: a template can't pass a product where a price is
-wanted, or forget a field. The struct can borrow (`&'a Product`), so showing a component
+wanted, or forget a field. The struct can borrow (`&'a Stock`), so showing a component
 copies nothing.
 :::
 
@@ -83,8 +83,9 @@ dozen rows: cheap. What reaches the browser is cheaper still. The list is *keyed
 the `<li>`), so when it grows from four products to eight, haplak-view compares the old list
 with the new one and sends the four new entries in full, and the four the browser already has
 as references to them; the browser adds the new ones below the others.
-And because the page watches the products (Chapter 4), a stock change anywhere redraws one
-line on every page showing that product, however many products it shows.
+And because the page watches the products and what baskets hold of them (Chapter 6), a teapot
+put in a basket anywhere redraws one line on every page showing that teapot, however many
+products it shows.
 
 ```{.rust include="ch16/tests/richer.rs" anchor="more"}
 ```

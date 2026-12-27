@@ -316,6 +316,61 @@ fn deleting_a_row_deletes_the_rows_that_cascade_from_it() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// During a rolling upgrade, older code doesn't define the models a newer release added. It
+/// still finds their rows that refer to a row it deletes, from the recorded models, and names
+/// them: a `"restrict"` refuses as usual, and a `"cascade"` or `"set_null"` it can't carry out
+/// is refused, saying why, rather than left for the applier (whose refusal named neither).
+#[test]
+fn older_code_deleting_what_a_newer_models_rows_name_is_refused_by_name() {
+    let dir = temp_dir("refs-older");
+    let port = free_port();
+    let open = |models: Models| Database::open(single_node(&dir, port), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap();
+    // The newer release: products restrict their category; a report goes with its moderator;
+    // a pin is cleared when its comment goes.
+    let newer = Models::new().define::<User>().unwrap().define::<Category>().unwrap().define::<Product>().unwrap().define::<Comment>().unwrap().define::<Report>().unwrap().define::<Pin>().unwrap();
+    let db = open(newer);
+    let to = |id: u64| -> Ref<Comment> { serde_json::from_value(id.into()).unwrap() };
+    db.write(|tx| {
+        for name in ["ann", "mod"] {
+            tx.insert(user(name, None))?;
+        }
+        tx.insert(Category { name: "pots".into() })?;
+        tx.insert(Product { code: "teapot".into(), category: reference("pots") })?;
+        for id in [1, 2, 3] {
+            tx.insert(Comment { id, author: reference("ann"), answers: None })?;
+        }
+        tx.insert(Pin { place: 1, comment: Some(to(1)) })?;
+        tx.insert(Report { id: 1, comment: to(3), moderator: Some(reference("mod")) })
+    })
+    .unwrap();
+    db.shutdown().unwrap();
+
+    // The older release defines users, categories and comments, but not products, reports or pins.
+    let db = open(Models::new().define::<User>().unwrap().define::<Category>().unwrap().define::<Comment>().unwrap());
+    let e = db.write(|tx| tx.delete::<Category, _>("pots")).unwrap_err();
+    assert_eq!(e, Error::Referenced { model: "Category".into(), by: "Product".into(), count: 1 });
+    assert_eq!(e.to_string(), "Category: 1 Product rows refer to it");
+
+    let e = db.write(|tx| tx.delete::<User, _>("mod")).unwrap_err().to_string();
+    assert_eq!(
+        e,
+        "invalid transaction: User can't be deleted: deleting it would delete 1 Report row (through Report's moderator), \
+         but this code doesn't define Report. Deploy code that defines Report to every node first"
+    );
+    let e = db.write(|tx| tx.delete::<Comment, _>(&1u64)).unwrap_err().to_string();
+    assert!(e.contains("deleting it would clear the reference of 1 Pin row (through Pin's comment)"), "{e}");
+    // With no rows of them referring, the delete goes ahead.
+    db.write(|tx| tx.delete::<Comment, _>(&2u64)).unwrap();
+    db.read(Freshness::Latest, |tx| {
+        assert_eq!(tx.all::<Comment>()?.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(tx.count::<User>()?, 2);
+        Ok(())
+    })
+    .unwrap();
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Version 1 of a note: its author unchecked, and not a secondary key.
 mod v1 {
     use haplak_db::Id;

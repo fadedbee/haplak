@@ -35,6 +35,7 @@ the fields marked `#[export(skip)]` too, though never those marked `#[secret]`.
 | `secret_file` | `--app-secret-file` | `secret` | The file holding the secret every node signs cookies and forms with (the same on every node) |
 | `base_url` | `--base-url` | the address a request came to | The site's address, for links in emails |
 | `proxy_protocol` | `--proxy-protocol` | off | Every HTTP and HTTPS connection starts with a PROXY protocol header giving the client's address, as haplak-mux sends; one without is refused |
+| `rehome` | `--rehome` | `auto` | Whether a live page whose node has gone may move to another node: `auto` (with `node.dns` and `tls`), `true` (with `node.dns`, with or without HTTPS), `false`, or a list of every node's address (a cluster on one machine). With DNS, the certificate also carries `*.live.<zone>` |
 | `app` | the app's own | the app's defaults | The app's own settings (below) |
 
 ## `node`: The Node and Its Peers

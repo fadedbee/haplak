@@ -45,7 +45,7 @@ const ANN: &[(&str, &str)] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_made_on_one_node_works_on_every_node() {
     let cluster =
-        haplak::testing::cluster("ch07-nodes", 3, app, shop::router).await;
+        haplak::testing::cluster("ch16-nodes", 3, app, shop::router).await;
     let registered = post(cluster.addr(0), "/register", None, ANN).await;
     assert_eq!(registered.location(), Some("/"));
 
@@ -58,7 +58,7 @@ async fn a_session_made_on_one_node_works_on_every_node() {
     let home = http(cluster.addr(1), "GET", "/", Some(&session), &[]).await;
     let home = home.unwrap().body;
     assert!(home.contains("Logged in as ann"), "{home}");
-    assert!(home.contains("Served by node 1"), "{home}");
+    assert!(home.contains("Served by node1"), "{home}");
     cluster.stop().await;
 }
 // ANCHOR_END: nodes
@@ -67,7 +67,7 @@ async fn a_session_made_on_one_node_works_on_every_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_basket_is_kept_when_its_visitor_logs_in() {
     let cluster =
-        haplak::testing::cluster("ch07-basket", 1, app, shop::router).await;
+        haplak::testing::cluster("ch16-kept", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     post(addr, "/register", None, ANN).await;
 
@@ -88,7 +88,7 @@ async fn a_basket_is_kept_when_its_visitor_logs_in() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_account_page_is_for_logged_in_customers() {
     let cluster =
-        haplak::testing::cluster("ch07-account", 1, app, shop::router)
+        haplak::testing::cluster("ch16-account", 1, app, shop::router)
             .await;
     let addr = cluster.addr(0);
     let away = http(addr, "GET", "/account", None, &[]).await.unwrap();
@@ -98,7 +98,7 @@ async fn the_account_page_is_for_logged_in_customers() {
     let account = http(addr, "GET", "/account", Some(&session), &[]).await;
     let account = account.unwrap().body;
     assert!(account.contains("Change your password"), "{account}");
-    assert!(account.contains("Served by node 0"), "{account}");
+    assert!(account.contains("Served by node0"), "{account}");
 
     // A wrong password is turned away.
     let wrong = [("username", "ann"), ("password", "wrong horse")];

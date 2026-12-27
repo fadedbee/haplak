@@ -106,37 +106,55 @@ pub struct Loan {
 
 // ANCHOR: reading_list
 /// A member's named list of books to read.
-#[haplak_db::model(table_id = 6, version = 1)]
+#[haplak_db::model(table_id = 6, version = 1, index(fields(owner, name), unique))]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReadingList {
-    #[primary_key]
-    pub key: (u64, String), // (member id, list name)
+    #[primary_key(serial)]
+    pub id: u64,
     #[reference(on_delete = "cascade")]
     pub owner: Ref<Member>,
-    pub entries: Vec<Entry>,
+    pub name: String, // a member's lists have different names: ReadingListIndex::owner_name
 }
 
-#[haplak_db::embedded] // so the Refs inside are checked too
+/// One book on a reading list: a row of its own, keyed by both.
+#[haplak_db::model(table_id = 9, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub book: Ref<Book>, // indexed as "entries.book"
+pub struct ReadingListEntry {
+    #[primary_key]
+    #[reference(on_delete = "cascade")] // deleting a list deletes its entries
+    pub list: Ref<ReadingList>,
+    #[primary_key]
+    pub book: Ref<Book>, // a book is on a list once
     pub note: String,
 }
 // ANCHOR_END: reading_list
 
 // ANCHOR: fine
-#[haplak_db::model(table_id = 7, version = 1, encoding = "postcard")]
+#[haplak_db::model(
+    table_id = 7,
+    version = 1,
+    encoding = "postcard",
+    sum(value = Fine::owed, by = member, name = "owed") // FineSum::owed: what each member owes
+)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Fine {
     #[primary_key(serial)]
     pub id: u64,
     pub member: Ref<Member>,
     pub loan: Id<Loan>, // unchecked: the fine outlives the loan
+    #[sum] // FineSum::pence: the total of every fine, paid or not
     pub pence: i64,
     pub issued_on: Date,
     pub paid_at: Option<ExternalTime>, // by the card provider's clock
     #[not_a_time] // a duration, though its name looks like a time
     pub late_ms: u64,
+}
+
+impl Fine {
+    /// What is still to pay.
+    fn owed(&self) -> i64 {
+        if self.paid_at.is_none() { self.pence } else { 0 }
+    }
 }
 // ANCHOR_END: fine
 
@@ -163,6 +181,60 @@ pub fn words(text: &str) -> u32 {
     text.split_whitespace().count() as u32
 }
 // ANCHOR_END: review
+
+// ANCHOR: talk
+/// An evening talk at a branch, with so many seats.
+#[haplak_db::model(table_id = 10, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Talk {
+    #[primary_key(serial)]
+    pub id: u64,
+    pub branch: Ref<Branch>,
+    pub title: String,
+    #[index]
+    pub starts_at: ClusterTime,
+    #[at_least(BookingSum::seats_by_talk)] // never fewer than its bookings take
+    pub seats: u32,
+}
+
+/// The seats a member has booked at a talk.
+#[haplak_db::model(table_id = 11, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Booking {
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub talk: Ref<Talk>,
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub member: Ref<Member>,
+    #[sum(by = talk)] // BookingSum::seats_by_talk: each talk's total
+    pub seats: u32,
+}
+// ANCHOR_END: talk
+
+// ANCHOR: views
+/// A talk, with how many of its seats are booked and free.
+#[haplak_db::db_view(of = Talk)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TalkSeats {
+    #[row]
+    pub talk: Talk,
+    #[sum(BookingSum::seats_by_talk)]
+    pub booked: u32,
+    #[value(talk.seats - booked)]
+    pub free: u32,
+}
+
+/// A member, with what they owe.
+#[haplak_db::db_view(of = Member)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    #[row]
+    pub member: Member,
+    #[sum(FineSum::owed)]
+    pub owed: i64,
+}
+// ANCHOR_END: views
 
 /// Version 1 of the models that changed, as the first release stored them.
 pub mod v1 {

@@ -1,5 +1,5 @@
 <header class="bar">
-  <.navigate to={&paths::home()}>
+  <.navigate to={&paths::home()} class="logo">
     <img src={haplak::asset!("logo.svg")} alt="" width="32" height="32">
     <strong>{t("app-name")}</strong>
   </.navigate>
@@ -33,4 +33,4 @@
 </header>
 <.flash_group flash={@flash}/>
 <main>{@inner}</main>
-<footer class="muted">{t("app-served-by", node = @node)}</footer>
+<footer class="muted haplak-served-by">{t("app-served-by", node = @node)}</footer>

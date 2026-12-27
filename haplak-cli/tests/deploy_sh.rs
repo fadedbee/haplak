@@ -7,7 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const PROGRAMS: [&str; 13] = ["ssh", "scp", "sudo", "haplak", "dpkg-deb", "dpkg", "apt-get", "systemctl", "runuser", "install", "journalctl", "sleep", "ufw"];
+const PROGRAMS: [&str; 14] = ["haplak-mux", "ssh", "scp", "sudo", "haplak", "dpkg-deb", "dpkg", "apt-get", "systemctl", "runuser", "install", "journalctl", "sleep", "ufw"];
 
 /// An app's directory, and its pretend hosts, 192.0.2.0 to 192.0.2.(n-1).
 struct World {
@@ -17,6 +17,10 @@ struct World {
 
 impl World {
     fn new(name: &str, nodes: usize) -> World {
+        World::of_form(name, nodes, false)
+    }
+
+    fn of_form(name: &str, nodes: usize, direct: bool) -> World {
         let dir = std::env::temp_dir().join(format!("haplak-deploy-sh-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let world = World { dir, nodes };
@@ -28,15 +32,49 @@ impl World {
             symlink(world.dir.join("stand-in.sh"), world.dir.join("bin").join(p)).unwrap();
         }
         std::fs::write(world.dir.join("Cargo.toml"), "[package]\nname = \"shop\"\n").unwrap();
-        let mut args: Vec<String> = ["deploy", "init", "--zone", "shop.example", "--acme", "none", "--dir", world.dir.to_str().unwrap()].map(String::from).into();
         for i in 0..nodes {
             std::fs::create_dir(world.host(i)).unwrap();
-            args.extend(["--host".into(), format!("192.0.2.{i}")]);
         }
-        assert!(Command::new(env!("CARGO_BIN_EXE_haplak")).args(args).output().unwrap().status.success());
+        world.init(direct);
         std::fs::copy(world.dir.join("deploy/production/node-secret"), world.dir.join("first-cluster")).unwrap();
         world.release("1", "0", "yes", "no");
         world
+    }
+
+    /// `haplak deploy init`.
+    fn init(&self, direct: bool) {
+        let mut args: Vec<String> = ["deploy", "init", "--zone", "shop.example", "--acme", "none", "--dir", self.dir.to_str().unwrap()].map(String::from).into();
+        for i in 0..self.nodes {
+            args.extend(["--host".into(), format!("192.0.2.{i}")]);
+        }
+        if direct {
+            args.push("--direct".into());
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_haplak")).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// A world whose nodes all run release 1 in direct form, with their firewalls on, and
+    /// whose deployment has since been written again without --direct.
+    fn leaving_direct(name: &str, nodes: usize) -> World {
+        let world = World::of_form(name, nodes, true);
+        world.ok(&["--firewall"]);
+        world.clear();
+        let production = world.dir.join("deploy/production");
+        for f in ["deploy.json", "deploy.sh", "host.sh", "README.md", ".gitignore", "firewall.ufw"] {
+            std::fs::remove_file(production.join(f)).unwrap();
+        }
+        for i in 0..nodes {
+            assert!(world.read(i, "etc/haplak/shop/route.json").contains("direct"));
+            std::fs::remove_file(production.join(format!("n{i}/config.json"))).unwrap();
+        }
+        world.init(false);
+        world
+    }
+
+    /// Whether haplak-mux has node `i`'s ports.
+    fn behind_mux(&self, i: usize) -> bool {
+        self.host(i).join("mux-on").exists()
     }
 
     /// A world whose nodes all run release 1.
@@ -236,6 +274,59 @@ fn a_program_that_does_not_serve_is_put_back() {
     world.touch(1, "apt-fails");
     world.refuses(&[], "node 1 has its old program back, and serves");
     assert_eq!(world.running(), ["2", "1", "1"]);
+}
+
+#[test]
+fn a_direct_form_cluster_moves_behind_the_mux() {
+    let world = World::leaving_direct("to-mux", 3);
+    world.release("2", "0", "yes", "no");
+    let shown = world.ok(&[]);
+    assert_eq!(shown.matches("changing from direct form to haplak-mux").count(), 3, "{shown}");
+    assert_eq!(world.running(), ["2", "2", "2"]);
+    assert!(world.trace().iter().all(|t| t.0 >= 2), "never two down: {:?}", world.trace());
+    for i in 0..3 {
+        assert!(world.behind_mux(i) && world.read(i, "etc/haplak/shop/route.json").contains("mux"));
+        // Its firewall is still on, though this deploy didn't say --firewall.
+        assert!(world.read(i, "firewall").contains("mux"));
+        assert!(!world.host(i).join("etc/haplak/shop/firewall.ufw").exists());
+    }
+    // The next is an ordinary deploy.
+    world.release("3", "0", "yes", "no");
+    assert!(!world.ok(&[]).contains("direct form"));
+    assert_eq!(world.running(), ["3", "3", "3"]);
+}
+
+#[test]
+fn a_move_behind_the_mux_that_fails_is_put_back() {
+    let world = World::leaving_direct("to-mux-putback", 3);
+    world.release("2", "0", "no", "no");
+    world.refuses(&[], "node 0 has its old program back, and serves");
+    assert_eq!(world.running(), ["1", "1", "1"]);
+    assert!(!world.behind_mux(0) && world.read(0, "etc/haplak/shop/route.json").contains("direct"));
+    assert!(world.host(0).join("etc/haplak/shop/firewall.ufw").exists());
+    // Tried again, with haplak-mux installed there already, but stopped.
+    world.release("3", "0", "yes", "no");
+    world.ok(&[]);
+    assert_eq!(world.running(), ["3", "3", "3"]);
+    assert!((0..3).all(|i| world.behind_mux(i)));
+}
+
+#[test]
+fn a_wipe_moves_a_direct_form_cluster_behind_the_mux() {
+    let world = World::leaving_direct("to-mux-wipe", 5);
+    let secret = world.secret();
+    // The new cluster never serves: all is as it was.
+    world.release("2", "30", "no", "no");
+    let (ok, shown) = world.run(&["wipe"], Some("shop.example"));
+    assert!(!ok && shown.contains("the old data is back on every node"), "{shown}");
+    assert_eq!((world.running(), world.secret()), (vec!["1".into(); 5], secret.clone()));
+    assert!((0..5).all(|i| !world.behind_mux(i) && world.read(i, "etc/haplak/shop/route.json").contains("direct")));
+    world.release("3", "30", "yes", "no");
+    let (ok, shown) = world.run(&["wipe"], Some("shop.example"));
+    assert!(ok, "{shown}");
+    assert_eq!(world.running(), ["3"; 5]);
+    assert_ne!(world.secret(), secret);
+    assert!((0..5).all(|i| world.behind_mux(i) && world.read(i, "firewall").contains("mux")));
 }
 
 #[test]

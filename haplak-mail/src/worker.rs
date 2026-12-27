@@ -2,15 +2,16 @@
 //! due (see [`crate::core::outbox`]).
 //!
 //! It looks every second, and at once whenever the outbox changes. It claims an email (a
-//! transaction), opens its content, sends it, and records the outcome (another), erasing the
+//! transaction), sends what it says, and records the outcome (another), deleting its
 //! content once it is sent or given up on. Delivery is at least once: a node that dies
 //! after sending but before recording leaves its claim to expire, and another sends it
 //! again, with the same `Message-ID`.
 
 use crate::core::message::{Outgoing, message_id};
-use crate::core::outbox::{Email, EmailIndex};
+use crate::core::outbox::{Email, EmailContent, EmailIndex};
+use crate::mail::clear;
 use crate::transport::Transport;
-use haplak_db::{Database, Error, Freshness};
+use haplak_db::{Database, Error, Freshness, Id};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -94,10 +95,10 @@ impl Worker {
                 return Err(haplak_db::refused("mail-not-due")); // another node took it
             }
             e.claim(me, now);
-            tx.update(e.clone())?;
-            Ok(e)
+            tx.update(e)?;
+            tx.get::<EmailContent, _>(&Id::<Email>::new(id.to_string()))
         });
-        let e = match claimed {
+        let content = match claimed {
             Ok(c) => c.value,
             Err(Error::Refused(_)) => return,
             Err(err) => {
@@ -105,7 +106,7 @@ impl Worker {
                 return;
             }
         };
-        let outcome = e.content.map(|c| {
+        let outcome = content.map(|c| {
             let mail = Outgoing { message_id: message_id(id, &self.from), from: self.from.clone(), to: c.to, subject: c.subject, text: c.text, html: c.html };
             self.transport.send(&mail)
         });
@@ -124,7 +125,7 @@ impl Worker {
                 None => e.forgotten(),
             }
             if e.done() {
-                e.content = None;
+                clear(tx, id)?;
             }
             tx.update(e)?;
             Ok(())

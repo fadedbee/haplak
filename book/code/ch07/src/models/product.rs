@@ -1,5 +1,6 @@
 //! A product the shop sells.
 
+use super::BasketLineSum;
 use haplak::view::Money;
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +19,12 @@ pub struct Product {
     /// Its price, in pence.
     #[index] // <5>
     pub price_pence: u64,
-    /// How many the shop has.
+    // ANCHOR: stock
+    /// How many the shop has, on its shelves or in baskets: never fewer
+    /// than its basket lines hold.
+    #[at_least(BasketLineSum::quantity_by_product)]
     pub stock: u32,
+    // ANCHOR_END: stock
     pub description: String,
 }
 // ANCHOR_END: product

@@ -22,6 +22,7 @@ impl LiveView<App> for Forget {
         let problem = match params.value("problem") {
             "confirm" => Some(msg!("app-forget-confirm-wrong")),
             "admin" => Some(msg!("app-forget-admin")),
+            "expired" => Some(msg!("app-form-expired")),
             "unavailable" => Some(msg!("app-not-changed")),
             _ => None,
         };

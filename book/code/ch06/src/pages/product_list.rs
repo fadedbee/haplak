@@ -1,10 +1,10 @@
-//! Everything the shop sells, cheapest first, kept up to date as products
-//! change on any node.
+//! Everything the shop sells, cheapest first, with how many are left to
+//! buy, kept up to date as products and baskets change on any node.
 
 use super::unavailable;
 use crate::App;
 use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::models::{ProductIndex, Stock};
 use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[derive(haplak::Template)]
 #[template("product_list.heex")]
 pub struct ProductList {
-    products: Vec<Product>,
+    products: Vec<Stock>,
 }
 
 /// A letter to the page: some product has changed.
@@ -29,7 +29,7 @@ impl LiveView<App> for ProductList {
         ctx.set_title(ctx.t(&msg!("app-products-title")));
         let db = ctx.state().db.clone();
         if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = db.watch::<Product>(..)
+            && let Ok(watch) = db.watch::<Stock>(..)
         {
             watch.forward(move |_| mailbox.send(Changed).is_ok());
         }
@@ -55,12 +55,15 @@ impl LiveView<App> for ProductList {
     }
 }
 
+// ANCHOR: cheapest
 /// Every product, cheapest first, as this node has them.
 async fn cheapest_first(
     db: &Arc<Database>,
-) -> Result<Vec<Product>, haplak::db::Error> {
+) -> Result<Vec<Stock>, haplak::db::Error> {
     db.read_async(Freshness::Local, |tx| {
-        tx.range_by(ProductIndex::price_pence, ..)
+        let products = tx.range_by(ProductIndex::price_pence, ..)?;
+        tx.views::<Stock>(products) // <1>
     })
     .await
 }
+// ANCHOR_END: cheapest

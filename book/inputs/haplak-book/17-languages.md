@@ -2,18 +2,18 @@
 
 Since Chapter 2, every word Kettle & Crumb shows has come from its message catalogue, never
 from a template or the code. That pays off now: in this chapter the shop learns French, and
-American English. You'll translate the catalogue, let customers choose their language (or have it chosen from their
-browser's), and see prices, numbers and dates take each language's own form without any code
-of yours. Emails go out in the language the customer shopped in, and forms read numbers the
-way the customer types them.
+American English. You'll translate the catalogue, let customers choose their language (or
+have it chosen from their browser's), and see prices, numbers and dates take each language's
+own form without any code of yours. Emails go out in the language the customer shopped in,
+and forms read numbers the way the customer types them.
 
 ## Message Catalogues with Fluent
 
-Each language's messages live in `locales/<language>/app.ftl`, written in *Fluent*, Mozilla's
-format for messages that vary with their arguments. French joins British English as
-`locales/fr/app.ftl`, with every message the English file has; `haplak::catalogue!()` refuses to
-build the crate if one is missing from either, or if a translation uses an argument the code
-doesn't give.
+Each language's messages live in `locales/<language>/app.ftl`, written in *Fluent*,
+Mozilla's format for messages that vary with their arguments. French joins British English
+as `locales/fr/app.ftl`, with every message the English file has; `haplak::catalogue!()`
+refuses to build the crate if one is missing from either, or if a translation uses an
+argument the code doesn't give.
 
 Most messages translate line for line. Fluent earns its keep where languages differ in
 grammar. Here are the brewing guide's messages in French:
@@ -59,9 +59,9 @@ prices are still in pounds (`£24.00`), since that's what it charges. ICU4X writ
 American way, though, so an order placed just after midnight on 28 November says
 `Nov 28, 2026, 12:30:05 AM`, not `28 Nov 2026, 00:30:05`.
 
-The code doesn't change either. The model is still `Basket`, its table `baskets`, and its page
-`/basket`: names in code are for the people who write it, words on the page for the people who
-read it, and only the catalogue needs to know they differ.
+The code doesn't change either. The models are still `Basket` and `BasketLine`, and the page
+is still `/basket`: names in code are for the people who write it, words on the page for the
+people who read it, and only the catalogue needs to know they differ.
 
 ```{.rust include="ch17/tests/languages.rs" anchor="american"}
 ```
@@ -76,9 +76,9 @@ Each request is rendered in a *locale*, chosen in this order:
    gets American English, and an Australian one (`en-AU`) gets the default;
 3. else the shop's default, British English.
 
-A shop offers the languages its own messages are written in. (haplak-view itself has Arabic and
-French messages, for its error pages and the like, but it doesn't make the shop speak Arabic:
-`haplak::App` offers only the languages in the app's own catalogue.)
+A shop offers the languages its own messages are written in. (haplak-view itself has Arabic
+and French messages, for its error pages and the like, but it doesn't make the shop speak
+Arabic: `haplak::App` offers only the languages in the app's own catalogue.)
 
 Choosing is a small form in the layout, listing them, each in its own language:
 
@@ -122,8 +122,9 @@ later pages' first render; a time in a message or a template is then shown in th
 customer in Paris sees their order placed at 15:04; the same order on an admin's screen in
 London says 14:04. Nothing in the shop's code mentions zones.
 
-The daily report (Chapter 10) is sent at seven, UTC: background work has no viewer, so it uses the
-default locale and UTC. A shop whose staff are elsewhere would keep their zone in a setting.
+The daily report (Chapter 10) is sent at seven, UTC: background work has no viewer, so it
+uses the default locale and UTC. A shop whose staff are elsewhere would keep their zone in a
+setting.
 
 ## Emails in the Reader's Language
 
@@ -134,8 +135,8 @@ subject, the greeting, every line, and the prices in French form:
 ```{.rust include="ch17/tests/languages.rs" anchor="mail"}
 ```
 
-haplak-auth's emails (confirming an address, resetting a password) do the same: each is written
-in the language of the page that asked for it.
+haplak-auth's emails (confirming an address, resetting a password) do the same: each is
+written in the language of the page that asked for it.
 
 ## Right-to-Left Pages
 
@@ -157,11 +158,11 @@ programmer. This section will show the shop in Arabic once it is.
 
 Every word the shop shows comes from its catalogue, so speaking French was a matter of
 translating one file (and haplak-auth gained French for its pages), and American English, a
-regional variant, needed only the messages that differ, borrowing the rest. The locale comes from the
-visitor's choice, kept in their session, else their browser's languages, else the default.
-Prices, numbers and dates take each locale's form, and forms read them back in it; times are
-shown in the viewer's zone; emails go out in the language the customer shopped in. Right-to-
-left languages get `dir="rtl"`, and a stylesheet in logical properties follows.
+regional variant, needed only the messages that differ, borrowing the rest. The locale comes
+from the visitor's choice, kept in their session, else their browser's languages, else the
+default. Prices, numbers and dates take each locale's form, and forms read them back in it;
+times are shown in the viewer's zone; emails go out in the language the customer shopped in.
+Right-to-left languages get `dir="rtl"`, and a stylesheet in logical properties follows.
 
 In the next chapter, you'll test the whole shop: pure code, live pages, clusters, and a script
 that drives a real cluster as its customers would.

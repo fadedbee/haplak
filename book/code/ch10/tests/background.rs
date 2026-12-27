@@ -1,5 +1,5 @@
-//! Background work: a basket left alone emptied, and its products put
-//! back; and the daily low-stock report, sent once by three nodes.
+//! Background work: a basket left alone emptied, and what it held freed;
+//! and the daily low-stock report, sent once by three nodes.
 
 mod common;
 
@@ -8,7 +8,7 @@ use haplak::db::{Database, Freshness};
 use haplak::testing::run_deadlines;
 use shop::baskets::IDLE;
 use shop::core::daily::next_morning;
-use shop::models::{Basket, Product};
+use shop::models::{Basket, Stock};
 use std::time::Duration;
 
 fn app() -> haplak::App {
@@ -29,15 +29,15 @@ async fn a_basket_left_alone_is_emptied() {
 
     let held = |db: &Database| {
         let read = db.read(Freshness::Latest, |tx| {
-            let teapot = tx.get::<Product, _>(&teapot)?.unwrap();
-            Ok((tx.all::<Basket>()?.len(), teapot.stock))
+            let teapot = tx.get::<Stock, _>(&teapot)?.unwrap();
+            Ok((tx.all::<Basket>()?.len(), teapot.available))
         });
         read.unwrap()
     };
     run_deadlines(db1, before + IDLE / 2).unwrap(); // <1>
     assert_eq!(held(db1), (1, 5));
     run_deadlines(db1, after + IDLE).unwrap();
-    assert_eq!(held(db1), (0, 6)); // back on the shelf
+    assert_eq!(held(db1), (0, 6)); // free to buy again
     cluster.stop().await;
 }
 // ANCHOR_END: idle

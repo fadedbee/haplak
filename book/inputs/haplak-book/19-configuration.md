@@ -156,7 +156,7 @@ Each is 32 random bytes from the operating system, as 64 hexadecimal digits, and
 has the same two:
 
 - **`secret`** is the app's. Every node signs with it what it hands to browsers: session
-  cookies (Chapter 7) and the tokens in forms (Chapter 5). Any node can check what any other
+  cookies (Chapter 7) and the tokens in forms (Chapter 6). Any node can check what any other
   signed, which is why a customer who logged in on node 0 is logged in on node 2.
 - **`node-secret`** is the nodes'. Every message one node sends another is signed with it
   (and in production, encrypted: Chapter 21). A message that isn't signed with it is
@@ -171,8 +171,8 @@ repository and into bug reports. The secrets themselves never should: `deploy in
 
 ::: warning
 **Changing a secret has consequences.** A new `secret` makes every session cookie and every
-open form invalid: every customer is logged out, and loses their basket (Chapter 6 keeps it
-in the session). A new `node-secret` must reach every node at once, since nodes with
+open form invalid: every customer is logged out, and loses their basket (Chapter 6 keeps its
+id in the session). A new `node-secret` must reach every node at once, since nodes with
 different ones can't hear each other: stop the cluster, change it everywhere, start it
 again. Haplak can't yet accept an old secret beside a new one while they change over.
 :::

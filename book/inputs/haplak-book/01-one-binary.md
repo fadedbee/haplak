@@ -166,9 +166,10 @@ two nodes of three and watch the shop refuse to sell.
 
 Beyond those two limits, a few kinds of application are a poor fit:
 
-- **Analytics and reporting over large data.** Haplak has no query language and no joins:
-  you read tables through their keys and indexes, in Rust. For reports, export the data to
-  PostgreSQL (Chapter 15) and query it there.
+- **Analytics and reporting over large data.** Every read goes through a key or an index:
+  in Rust, or in a small SQL-like language that compiles to the same reads (Appendix G), but
+  with no ad hoc grouping and no query planner to rescue a read that scans a whole table.
+  For reports, export the data to PostgreSQL (Chapter 15) and query it there.
 - **Pages that must work offline.** Live pages are rendered on the server, so every click is
   a round trip, and a page without a connection can't change.
 - **Clusters run by several organisations that don't trust each other.** The nodes of a

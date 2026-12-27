@@ -1,8 +1,8 @@
 //! A small app served on a real socket, driven through the protocol by the
 //! test client as the JavaScript client would drive it.
 
-use haplak_view::testing::{LiveClient, Outcome, http};
-use haplak_view::{Form, Live, Message, LiveContext, LiveSession, LiveView, Mailbox, Params, Refusal, Rendered, Session, SessionCookie, Template};
+use haplak_view::testing::{LiveClient, Outcome, http, page_ticket};
+use haplak_view::{Form, Leave, Live, Rehome, Message, LiveContext, LiveSession, LiveView, Mailbox, Params, Refusal, Rendered, Session, SessionCookie, Template};
 use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,8 @@ impl LiveView<Demo> for Counter {
                 ctx.push_navigate("/form");
             }
             "boom" => panic!("the counter blew up at {}", self.count),
+            // Waits, as a handler waiting for a card payment would.
+            "slow" => tokio::time::sleep(Duration::from_millis(1500)).await,
             // From a hook, which hears back without the page changing.
             "edited" => ctx.push_event("saved", serde_json::json!({ "length": params.value("html").len() })),
             _ => {}
@@ -202,6 +204,8 @@ async fn serve() -> (SocketAddr, Arc<Demo>) {
                 .layout(|ctx: &LiveContext<Demo>, inner| Shell { user: ctx.session().get("user").map_or("", String::as_str), inner }.render(ctx.lang()))
                 .live::<Private>("/private"),
         );
+    // The node's name, for error pages (haplak gives it).
+    live.pages().set_node("ev");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     // The app's own routes: one panics, one answers with a bare status, one says why.
@@ -392,10 +396,12 @@ async fn errors_get_a_page_in_the_layout_and_panics_are_reported() {
         assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"), "{path}");
         assert_eq!(r.header("cache-control"), Some("no-store"), "{path}");
         assert!(r.body.contains("<!doctype html>") && r.body.contains("<title>Error</title>") && r.body.contains(says), "{path}: {}", r.body);
+        // Which node drew it, as the app's layout says on live pages.
+        assert!(r.body.contains("<p class=\"haplak-served-by\">Served by ev</p>"), "{path}: {}", r.body);
     }
     // In the visitor's language.
     let fr = http_with(addr, "/nowhere", "Accept-Language: fr").await;
-    assert!(fr.contains("Cette page n&#39;existe pas."), "{fr}");
+    assert!(fr.contains("Cette page n&#39;existe pas.") && fr.contains("Servi par ev"), "{fr}");
     // A reply that says why is left alone.
     let busy = http(addr, "GET", "/busy", None, &[]).await.unwrap();
     assert_eq!((busy.status, busy.body.as_str()), (503, "busy\n"));
@@ -469,4 +475,162 @@ async fn a_page_drawn_by_another_build_is_told_so_when_it_joins() {
     c.track_static(vec!["https://cdn.example.net/haplak-view/app-000000000000.js".into()]);
     c.rejoin().await.unwrap();
     assert!(!c.take_events().iter().any(|(e, _)| e == "haplak:stale"));
+}
+
+/// A node that is stopping, or can't serve, tells its pages to leave: each is sent why, then
+/// its socket is closed, spread over two seconds; new sockets are refused until it can serve.
+#[tokio::test]
+async fn pages_told_to_leave_are_sent_why_and_new_ones_refused() {
+    let state = Arc::new(Demo::default());
+    let cookie = sessions();
+    let pages = cookie.pages().clone();
+    let live = Live::new(state, SECRET).session_cookie(cookie).live_session(LiveSession::new("public").live::<Counter>("/counter"));
+    assert_eq!((live.pages().open(), live.pages().leaving()), (0, None), "the cookie's pages are the app's");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, live.router()).await });
+
+    let mut a = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    let mut b = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert_eq!(pages.open(), 2);
+    let began = std::time::Instant::now();
+    pages.leave(Leave::CannotServe);
+    assert_eq!(a.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
+    assert_eq!(b.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
+    assert!(began.elapsed() < Duration::from_millis(2500), "within the spread");
+    assert!(pages.closed(Duration::from_secs(1)).await, "both closed");
+    // Refused while told to leave, then taken again.
+    let refused = LiveClient::connect(addr, "/counter", None).await.err().unwrap();
+    assert!(refused.contains("503"), "{refused}");
+    pages.stay();
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    pages.leave(Leave::Stopping);
+    assert_eq!(c.told_to_leave(Duration::from_secs(5)).await.unwrap(), "stopping");
+}
+
+/// Shows the host the page is at, as links made from it would name it.
+#[derive(Template)]
+#[template("tests/where.heex")]
+struct Where {
+    host: String,
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for Where {
+    async fn mount(ctx: &mut LiveContext<Demo>, _params: &Params) -> Result<Self, Refusal> {
+        Ok(Where { host: ctx.host().unwrap_or("").to_string() })
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        Template::render(self, ctx.lang())
+    }
+}
+
+/// A page moving to another node opens its socket at another of the app's names, where its
+/// cookie isn't sent: its ticket carries the session there, and the node answers with the
+/// `phoenix` protocol. Without a ticket, or from or to a name not the app's, it's refused; with
+/// another session's ticket, the page reloads.
+#[tokio::test]
+async fn a_socket_at_another_name_brings_its_session_in_a_ticket() {
+    let state = Arc::new(Demo::default());
+    let live = Live::new(state, SECRET).session_cookie(sessions()).live_session(LiveSession::new("public").live::<Where>("/where")).live_session(
+        LiveSession::new("private")
+            .on_mount(|s: &Session, _: &Demo| if s.contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/where".into())) })
+            .live::<Private>("/private"),
+    );
+    live.pages().set_rehome(Rehome {
+        live: Some("live.shop.example".into()),
+        names: vec!["shop.example".into()],
+        nodes: vec!["node1.shop.example".into()],
+        ..Rehome::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, live.router()).await });
+    let ann = logged_in("ann");
+    let page = http(addr, "GET", "/private", Some(&ann), &[]).await.unwrap();
+    let ticket = page_ticket(&page.body).expect("the page carries a ticket");
+    assert!(page.body.contains("&quot;live&quot;:&quot;live.shop.example&quot;"), "and where to move: {}", page.body);
+
+    // A fresh name, and a node's: the session from the ticket, the page's host, `phoenix`.
+    let c = LiveClient::connect_moved(addr, "/private", Some(&ann), "shop.example", "t17982750.live.shop.example", Some(&ticket)).await.unwrap();
+    assert!(c.html().contains("Hello, ann."), "{}", c.html());
+    assert_eq!(c.protocol(), Some("phoenix"));
+    let w = LiveClient::connect_moved(addr, "/where", Some(&ann), "shop.example", "node1.shop.example", Some(&ticket)).await.unwrap();
+    assert!(w.html().contains("At shop.example."), "the page's host, not the node's: {}", w.html());
+    // The page's own name: the cookie, as before.
+    let own = LiveClient::connect(addr, "/private", Some(&ann)).await.unwrap();
+    assert_eq!(own.protocol(), None);
+
+    // No ticket, a forged one, or one signed for something else: refused.
+    let forged = format!("{ticket}x");
+    for t in [None, Some(forged.as_str()), Some(ann.trim_start_matches("s="))] {
+        let refused = LiveClient::connect_moved(addr, "/private", Some(&ann), "shop.example", "t1.live.shop.example", t).await.err().unwrap();
+        assert!(refused.contains("403"), "{t:?}: {refused}");
+    }
+    // From a page not the app's (staging's), or to a name that isn't a node's: refused.
+    for (from, to) in [("staging.shop.example", "t1.live.shop.example"), ("shop.example", "staging.shop.example")] {
+        let refused = LiveClient::connect_moved(addr, "/private", Some(&ann), from, to, Some(&ticket)).await.err().unwrap();
+        assert!(refused.contains("403"), "{from} to {to}: {refused}");
+    }
+
+    // A page drawn for nobody, moving with ann's ticket (logged in since, in another tab): the
+    // page reloads, rather than show the wrong person's page.
+    let refused = LiveClient::connect_moved(addr, "/where", None, "shop.example", "t2.live.shop.example", Some(&ticket)).await.err().unwrap();
+    assert!(refused.contains("unauthorized"), "{refused}");
+}
+
+/// The node's figures, for `/metrics`: each socket that comes back after its page lost one, by
+/// why (as the page says) and by the name it came back at; and the round trips its pings time.
+#[tokio::test]
+async fn sockets_that_come_back_are_counted_and_their_round_trips_timed() {
+    use haplak_view::core::figures::{By, Why};
+    let live = Live::new(Arc::new(Demo::default()), SECRET).session_cookie(sessions()).live_session(LiveSession::new("public").live::<Where>("/where"));
+    live.pages().set_rehome(Rehome { live: Some("live.shop.example".into()), names: vec!["shop.example".into()], ..Rehome::default() });
+    let pages = live.pages().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, live.router()).await });
+    let ann = logged_in("ann");
+    let page = http(addr, "GET", "/where", Some(&ann), &[]).await.unwrap();
+    let ticket = page_ticket(&page.body).unwrap();
+
+    let mut first = LiveClient::connect(addr, "/where", Some(&ann)).await.unwrap();
+    let _own = LiveClient::connect_back(addr, "/where", Some(&ann), None, "stopping", 1).await.unwrap();
+    let _fresh = LiveClient::connect_back(addr, "/where", Some(&ann), Some(("shop.example", "t5.live.shop.example", Some(&ticket))), "lost", 3).await.unwrap();
+    let _odd = LiveClient::connect_back(addr, "/where", Some(&ann), None, "bored", 1).await.unwrap();
+    let f = pages.figures();
+    let count = |why, by| f.moves.iter().find(|m| m.why == why && m.by == by).map(|m| (m.sockets, m.tries)).unwrap();
+    assert_eq!(count(Why::Stopping, By::Own), (1, 1));
+    assert_eq!(count(Why::Lost, By::Fresh), (1, 3));
+    assert_eq!(f.moves.iter().map(|m| m.sockets).sum::<u64>(), 2, "not the first socket, nor a reason the node doesn't know");
+
+    // The first ping comes a second after the socket opens; the client answers it as it reads.
+    let began = std::time::Instant::now();
+    while pages.figures().rtt_count == 0 {
+        assert!(began.elapsed() < Duration::from_secs(5), "no round trip timed");
+        first.heartbeat().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let f = pages.figures();
+    assert!(f.rtt_sum_seconds < 1.0, "{f:?}");
+    assert_eq!(f.rtt_buckets.last().unwrap().1, f.rtt_count);
+}
+
+/// A heartbeat (the page's probe) is answered as it arrives, though a handler is busy, so a page
+/// probing its node doesn't leave a healthy one; the handler's answer still comes in turn.
+#[tokio::test]
+async fn a_heartbeat_is_answered_while_a_handler_is_busy() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    c.click_later("slow", &[]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let began = std::time::Instant::now();
+    c.heartbeat().await.unwrap();
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    let began = std::time::Instant::now();
+    c.click("inc", &[]).await.unwrap();
+    assert!(began.elapsed() > Duration::from_millis(800), "behind the slow click, in turn");
+    assert!(c.html().contains("1"), "{}", c.html());
 }

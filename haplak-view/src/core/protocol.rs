@@ -32,6 +32,12 @@ impl ChanMsg {
         json!([self.join_ref, self.msg_ref, self.topic, self.event, self.payload]).to_string()
     }
 
+    /// Whether it's the client's heartbeat (its `ping`, too): answered as it arrives, beside
+    /// whatever else the socket is doing.
+    pub fn is_heartbeat(&self) -> bool {
+        self.topic == "phoenix" && self.event == "heartbeat"
+    }
+
     /// The `phx_reply` to this message.
     pub fn reply(&self, ok: bool, response: Value) -> String {
         let status = if ok { "ok" } else { "error" };

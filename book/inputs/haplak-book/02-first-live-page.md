@@ -21,10 +21,9 @@ It installs in seconds, because it doesn't depend on the framework: the framewor
 compiled the first time you build your application.
 
 ::: {.note title="Draft"}
-Haplak 0.1.0 is on crates.io, but this book is ahead of it until the next release. Until
-then, build the creator from the workspace (`cargo build -p haplak-cli`), and give `haplak
-new` the framework's checkout: `--path ../haplak`. Everything else in this chapter is the
-same.
+This book is about Haplak 0.4.0. If that version isn't on crates.io yet, build the creator
+from the workspace instead (`cargo build -p haplak-cli`), and give `haplak new` the
+framework's checkout: `--path ../haplak`. Everything else in this chapter is the same.
 :::
 
 Now create the shop. The `minimal` starter is one page and the layout around it:
@@ -150,8 +149,11 @@ menu:
 
 The templates are *HEEx*,\index{HEEx} the template language of Phoenix LiveView, with Rust
 expressions in braces. `{t("app-name")}` is a message from the catalogue, in the viewer's
-language; `{@node}` is the layout's `node` field. The template is compiled into Rust when
-the crate is, by `#[derive(haplak::Template)]` on the struct that holds its fields:
+language; `{@node}` is the layout's `node` field, the name of the node that drew the page, so
+the footer says "Served by node0". With one node, that's all it can say; from Chapter 4 the
+shop runs on three, and the footer shows which one a page is talking to. The template is
+compiled into Rust when the crate is, by `#[derive(haplak::Template)]` on the struct that
+holds its fields:
 
 ```{.rust include="ch02/src/lib.rs" anchor="layout"}
 ```
@@ -168,15 +170,29 @@ error: templates/home.heex:5:4: no message "app-brewing-hlep" in locales/
    |            ^^^^^^^^^^^
 ```
 
-The same goes for a field the struct doesn't have, a message given the wrong arguments, or
-an asset that isn't in `assets/`.
+The same goes for a message given the wrong arguments, or an asset that isn't in `assets/`.
 
-::: {.note title="Draft"}
-Two rough edges here, which the framework should smooth before publication: a misspelt
-message is followed by a second, confusing error (`the trait bound Home: haplak::Template
-is not satisfied`), and a mistake in a Rust expression inside a template is reported at
-the `#[derive]`, without the template's line.
-:::
+A mistake in the Rust inside the braces, such as a field the struct doesn't have, is found
+by the compiler. Haplak writes each template's Rust to a file under `target/`, one
+expression to a line, each line ending with where it came from, so the compiler's error
+shows you the place. Misspell `chosen` on the last line of the template:
+
+```console
+error[E0609]: no field `chosn` on type `&Home`
+  --> target/debug/build/shop/.../haplak-templates/Home-....rs:52:7
+   |
+52 | (self.chosn.is_some()) // templates/home.heex:12:8 {@chosn.is_some()}
+   |       ^^^^^ unknown field
+   |
+help: a field with a similar name exists
+   |
+52 | (self.chosen.is_some()) // templates/home.heex:12:8 {@chosn.is_some()}
+   |           +
+```
+
+The comment at the end of the line says where to look: `templates/home.heex`, line 12,
+column 8, and the expression as you wrote it. You never edit the file under `target/`;
+fix the template, and the file is written again.
 
 ## Mount, Render and Handle Event
 
@@ -283,12 +299,9 @@ each page at its URL:
 and the layout links to them with `<.navigate to={&paths::about()}>`, as you saw. A
 `<.navigate>` link moves to the other page over the WebSocket that's already open, without
 loading a new HTML page. Since every link calls a function, renaming a route, or adding a
-parameter to one, makes every link that no longer fits a build error.
-
-::: {.note title="Draft"}
-`<.navigate>` can't take a `class` attribute yet, so the logo's link is styled through
-`.bar > a` in the stylesheet.
-:::
+parameter to one, makes every link that no longer fits a build error. Any other attribute
+goes on the link itself, so the logo's link, `class="logo"`, is styled in the stylesheet like
+any other element with a class.
 
 ## Static Assets
 

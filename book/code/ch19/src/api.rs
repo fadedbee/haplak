@@ -4,7 +4,7 @@
 use crate::App;
 use crate::core::pages::PAGE;
 use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::models::{ProductIndex, Stock};
 use haplak::axum::Router;
 use haplak::axum::extract::{Path, Query, State};
 use haplak::axum::http::StatusCode;
@@ -23,7 +23,8 @@ pub struct ApiProduct {
     pub code: String,
     pub name: String,
     pub price_pence: u64,
-    pub stock: u32,
+    /// How many can be bought now.
+    pub available: u32,
     pub description: String,
     /// No longer sold (and left out of the pages of products).
     pub discontinued: bool,
@@ -32,16 +33,17 @@ pub struct ApiProduct {
     pub picture: Option<String>,
 }
 
-impl From<Product> for ApiProduct {
-    fn from(p: Product) -> ApiProduct {
+impl From<Stock> for ApiProduct {
+    fn from(stock: Stock) -> ApiProduct {
+        let p = stock.product;
         ApiProduct {
+            available: stock.available,
             url: paths::product(p.id),
             picture: p.picture_path(),
             id: p.id,
             code: p.code,
             name: p.name,
             price_pence: p.price_pence,
-            stock: p.stock,
             description: p.description,
             discontinued: p.discontinued,
         }
@@ -85,7 +87,8 @@ async fn products(
 ) -> Response {
     let read = app.db.read_async(Freshness::Local, move |tx| {
         let rest = ProductIndex::on_sale.after(&start.after, &start.id);
-        tx.first_n_by(rest, .., PAGE + 1)
+        let rows = tx.first_n_by(rest, .., PAGE + 1)?;
+        tx.views::<Stock>(rows)
     });
     let Ok(mut rows) = read.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -108,11 +111,9 @@ async fn product(
 ) -> Response {
     let read = app
         .db
-        .read_async(Freshness::Local, move |tx| tx.get::<Product, _>(&id));
+        .read_async(Freshness::Local, move |tx| tx.get::<Stock, _>(&id));
     match read.await {
-        Ok(Some(product)) => {
-            Json(ApiProduct::from(product)).into_response()
-        }
+        Ok(Some(found)) => Json(ApiProduct::from(found)).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

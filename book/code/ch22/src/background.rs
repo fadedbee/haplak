@@ -13,18 +13,13 @@ use haplak::msg;
 use haplak::view::{Lang, TimeZone};
 
 // ANCHOR: empty
-/// Empties a basket left alone too long, putting its products back on the
-/// shelf.
+/// Empties a basket left alone too long: deletes it, and its lines with it,
+/// which frees what they held.
 pub fn empty_basket(
     tx: &mut Tx,
     basket: Basket,
     _now: ClusterTime,
 ) -> Result<(), Error> {
-    for line in &basket.lines {
-        let mut product = tx.follow(&line.product)?;
-        product.stock += line.quantity;
-        tx.update(product)?;
-    }
     tx.delete::<Basket, _>(&basket.id)?;
     Ok(())
 }
@@ -68,6 +63,7 @@ fn low_stock_report(
     lang: &Lang,
     settings: &Settings,
 ) -> Result<(), Error> {
+    // ANCHOR: query
     let low = tx.range_by(ProductIndex::stock, ..=settings.low_stock)?;
     let lines: Vec<String> = low
         .iter()
@@ -81,6 +77,7 @@ fn low_stock_report(
             lang.t(&line)
         })
         .collect();
+    // ANCHOR_END: query
     let subject = lang.t(&msg!("app-report-subject", shop = crate::NAME));
     let text = lines.join("\n");
     for admin in tx.all::<User>()?.into_iter().filter(|u| u.admin) {

@@ -188,6 +188,7 @@ impl Session {
         (0..self.envelope.to.len()).map(|i| self.replies.get(i).filter(|r| !r.is_ok()).cloned()).collect()
     }
 
+    #[allow(clippy::should_implement_trait)] // the machine's next step, not an iterator's next item
     pub fn next(&mut self) -> Action {
         loop {
             if !self.act.is_empty() {

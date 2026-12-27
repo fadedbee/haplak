@@ -45,14 +45,70 @@ impl fmt::Display for CmdId {
 /// idempotency key: a command whose key was already decided is not applied
 /// again.  `items` are the blobs it refers to (see [`super::blob`]),
 /// uploaded first, which the log names by their commitments.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// As JSON (the log's lines, and signed frames), a text that is exactly one
+/// JSON value (a haplak-db transaction, say) is written as that JSON,
+/// `"json":{"n":3}`, so a log line reads as it means; any other text is a
+/// string, `"text":"..."`.  Either is read back as exactly the text written.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Command {
     pub id: CmdId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Item>,
+}
+
+/// A [`Command`] as it is written.
+#[derive(Serialize)]
+struct CommandOut<'a> {
+    id: CmdId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json: Option<&'a serde_json::value::RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Item]>::is_empty")]
+    items: &'a [Item],
+}
+
+/// A [`Command`] as it is read: one of `json` and `text`.
+#[derive(Deserialize)]
+struct CommandIn {
+    id: CmdId,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    json: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    items: Vec<Item>,
+}
+
+impl Serialize for Command {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Only a text that is one JSON value and nothing else (no spaces around it) can be
+        // read back as itself, and only a JSON writer writes it as it is. (`null` would be
+        // read as no `json` at all.)
+        let raw = s.is_human_readable().then(|| serde_json::from_str::<&serde_json::value::RawValue>(&self.text).ok()).flatten();
+        let json = raw.filter(|raw| raw.get() == self.text && self.text != "null");
+        let text = json.is_none().then_some(self.text.as_str());
+        CommandOut { id: self.id, key: self.key.as_ref(), json, text, items: &self.items }.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Command {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Command, D::Error> {
+        let c = CommandIn::deserialize(d)?;
+        let text = match (c.json, c.text) {
+            (Some(raw), None) => Box::<str>::from(raw).into_string(),
+            (None, Some(text)) => text,
+            (Some(_), Some(_)) => return Err(serde::de::Error::custom("a command has a json or a text, not both")),
+            (None, None) => return Err(serde::de::Error::missing_field("text")),
+        };
+        Ok(Command { id: c.id, key: c.key, text, items: c.items })
+    }
 }
 
 impl Command {
@@ -146,6 +202,25 @@ pub fn valid_cluster_size(n: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_command_is_written_as_json_and_read_back_exactly() {
+        let cmd = |text: &str| Command { id: CmdId { node: 0, inc: 1, seq: 2 }, key: None, text: text.into(), items: Vec::new() };
+        let tx = r#"{"n":1.0, "a":"\u00e9"}"#;
+        assert_eq!(serde_json::to_string(&cmd(tx)).unwrap(), format!(r#"{{"id":{{"node":0,"inc":1,"seq":2}},"json":{tx}}}"#));
+        // Anything else is a string: so is JSON with spaces around it, which reading would lose.
+        assert_eq!(serde_json::to_string(&cmd(" 1")).unwrap(), r#"{"id":{"node":0,"inc":1,"seq":2},"text":" 1"}"#);
+        for text in [tx, "hello", " 1", "1 ", "", r#""quoted""#, "[1,2.50]", "null", "{bad", "1e3", "-0"] {
+            let c = cmd(text);
+            assert_eq!(serde_json::from_str::<Command>(&serde_json::to_string(&c).unwrap()).unwrap(), c, "{text:?}");
+        }
+        // Lines written before: a JSON command as a string.
+        let old: Command = serde_json::from_str(r#"{"id":{"node":0,"inc":1,"seq":2},"text":"{\"n\":1}"}"#).unwrap();
+        assert_eq!(old.text, r#"{"n":1}"#);
+        for bad in [r#"{"id":{"node":0,"inc":1,"seq":2},"text":"a","json":1}"#, r#"{"id":{"node":0,"inc":1,"seq":2}}"#] {
+            assert!(serde_json::from_str::<Command>(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn cluster_sizes_are_positive_and_odd() {

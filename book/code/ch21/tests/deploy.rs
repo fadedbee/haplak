@@ -49,8 +49,7 @@ fn staging_is_a_cluster_of_its_own() {
     let dns = staging.node.dns.as_ref().unwrap();
     assert_eq!(dns.zone, "staging-kettle-and-crumb.example");
     let route = |c: &Config| {
-        RouteConfig::of_config(&serde_json::to_value(c).unwrap())
-            .unwrap()
+        RouteConfig::of_config(&serde_json::to_value(c).unwrap()).unwrap()
     };
     let (a, b) = (route(&shop).block(), route(&staging).block());
     assert!(a.end <= b.start || b.end <= a.start, "{a:?} overlaps {b:?}");

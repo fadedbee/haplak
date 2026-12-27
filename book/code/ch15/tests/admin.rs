@@ -20,14 +20,13 @@ fn app() -> haplak::App {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_user_is_an_admin() {
     let cluster =
-        haplak::testing::cluster("ch08-first", 3, app, shop::router).await;
+        haplak::testing::cluster("ch15-first", 3, app, shop::router).await;
     let db = &cluster.nodes[2].context.db;
     let mut admin = None;
     for _ in 0..50 {
-        let read = db
-            .read(Freshness::Latest, |tx| {
-                tx.get_by(UserIndex::username, "admin")
-            });
+        let read = db.read(Freshness::Latest, |tx| {
+            tx.get_by(UserIndex::username, "admin")
+        });
         admin = read.unwrap();
         if admin.is_some() {
             break;
@@ -43,7 +42,7 @@ async fn the_first_user_is_an_admin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_admin_pages_are_for_admins_only() {
     let cluster =
-        haplak::testing::cluster("ch08-pages", 1, app, shop::router).await;
+        haplak::testing::cluster("ch15-pages", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let stock = "/admin/stock";
 
@@ -71,7 +70,7 @@ async fn the_admin_pages_are_for_admins_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn closing_registration_on_one_node_closes_it_everywhere() {
     let cluster =
-        haplak::testing::cluster("ch08-closed", 3, app, shop::router).await;
+        haplak::testing::cluster("ch15-closed", 3, app, shop::router).await;
     common::admin(&cluster, 0, "staff").await;
     let auth = &cluster.nodes[0].context.auth;
     let staff =

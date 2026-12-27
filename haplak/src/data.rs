@@ -154,7 +154,7 @@ impl TableLive {
             };
             let indexes = c.indexes(&asked.model)?.into_iter().map(|i| i.name.clone()).collect();
             let sums = if asked.key.is_none() { c.sums(&asked.model, SUM_GROUPS)? } else { Vec::new() };
-            Ok((c.count(&asked.model, None)?, c.key_field(&asked.model)?.map(String::from), indexes, sums, found))
+            Ok((c.count(&asked.model, None)?, c.key_field(&asked.model)?, indexes, sums, found))
         });
         match read.await {
             Ok((count, key_field, indexes, sums, found)) => (self.count, self.key_field, self.indexes, self.sums, self.found) = (count, key_field, indexes, sums, found),

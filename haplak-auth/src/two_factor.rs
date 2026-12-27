@@ -14,9 +14,9 @@
 //! ([`crate::Login::CodeUnavailable`]), never let in without it.
 
 use crate::auth::{Auth, Refused};
-use crate::core::models::{TwoFactor, User};
+use crate::core::models::{RecoveryCode, RecoveryCodeIndex, TwoFactor, User};
 use crate::core::totp::{self, RECOVERY_CODES};
-use haplak_db::{AgreedTime, Committed, Freshness, Ref};
+use haplak_db::{AgreedTime, Committed, Error, Freshness, Id, Ref, Tx};
 use haplak_view::{Lang, msg};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -43,6 +43,17 @@ fn new_recovery_codes() -> Vec<String> {
         used += 1;
         bytes[used - 1]
     })
+}
+
+/// Gives `t` the recovery codes with these hashes, in `tx`, in place of any it had.
+fn replace_recovery_codes(tx: &mut Tx, t: &TwoFactor, hashes: &[String]) -> Result<(), Error> {
+    for old in tx.belonging_to::<RecoveryCode>(t)? {
+        tx.delete::<RecoveryCode, _>(&(*old.two_factor.id(), old.number))?;
+    }
+    for (number, hash) in (1..).zip(hashes) {
+        tx.insert(RecoveryCode { two_factor: Ref::of(t), number, hash: hash.clone() })?;
+    }
+    Ok(())
 }
 
 /// How checking a code went, as its transaction leaves it (a wrong code is counted, so the
@@ -73,7 +84,13 @@ impl Auth {
 
     /// User `id`'s two-factor login, as this node has it.
     pub fn two_factor_of(&self, id: u64) -> Option<TwoFactor> {
-        self.db.read(Freshness::Local, move |tx| tx.get::<TwoFactor, _>(&id)).ok().flatten()
+        self.db.read(Freshness::Local, move |tx| tx.get::<TwoFactor, _>(&Id::<User>::new(id))).ok().flatten()
+    }
+
+    /// How many recovery codes user `id` has left, as this node has them.
+    pub fn recovery_codes_left(&self, id: u64) -> usize {
+        let login = Id::<TwoFactor>::new(Id::new(id));
+        self.db.read(Freshness::Local, move |tx| tx.count_by(RecoveryCodeIndex::two_factor, &login)).unwrap_or(0)
     }
 
     /// Starts turning on `me`'s two-factor login, if `password` is theirs: a new secret,
@@ -88,10 +105,10 @@ impl Auth {
             .db
             .write_async(move |tx| {
                 let user: User = tx.get(&id)?.ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
-                if tx.get::<TwoFactor, _>(&id)?.is_some_and(|t| t.confirmed) {
+                if tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.is_some_and(|t| t.confirmed) {
                     return Err(haplak_db::refused("auth-2fa-already"));
                 }
-                let row = TwoFactor { user: id, account: Ref::of(&user), secret: sealed.clone(), confirmed: false, last_step: 0, failures: 0, locked_until: None, recovery: Vec::new(), enabled_at: None };
+                let row = TwoFactor { account: Ref::of(&user), secret: sealed.clone(), confirmed: false, last_step: 0, failures: 0, locked_until: None, enabled_at: None };
                 tx.upsert(row)?;
                 Ok(())
             })
@@ -105,7 +122,7 @@ impl Auth {
     pub async fn confirm_two_factor(&self, me: &User, code: &str, lang: Option<&Lang>) -> Result<Vec<String>, Refused> {
         let row = self.db.read_async(Freshness::Latest, {
             let id = me.id;
-            move |tx| tx.get::<TwoFactor, _>(&id)
+            move |tx| tx.get::<TwoFactor, _>(&Id::<User>::new(id))
         });
         let row = row.await.map_err(Refused::Unavailable)?.filter(|t| !t.confirmed).ok_or(Refused::NotAllowed)?;
         let secret = totp::open(&self.key(), me.id, &row.secret).ok_or(Refused::NotAllowed)?;
@@ -117,14 +134,14 @@ impl Auth {
         let written = self
             .db
             .write_async(move |tx| {
-                let mut t: TwoFactor = tx.get(&id)?.ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
+                let mut t: TwoFactor = tx.get(&Id::<User>::new(id))?.ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
                 if t.confirmed || t.secret != sealed {
                     return Err(haplak_db::refused("auth-not-allowed")); // confirmed or replaced meanwhile
                 }
                 t.confirmed = true;
                 t.last_step = step;
-                t.recovery = hashes.clone();
                 t.enabled_at = Some(AgreedTime::on_commit());
+                replace_recovery_codes(tx, &t, &hashes)?;
                 tx.update(t)?;
                 if let (Some(n), Some(u)) = (&notice, tx.get::<User, _>(&id)?) {
                     n.queue(tx, &u)?;
@@ -152,7 +169,7 @@ impl Auth {
         let written = self
             .db
             .write_async(move |tx| {
-                let mut t = tx.get::<TwoFactor, _>(&id)?.filter(|t| t.confirmed).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
+                let mut t = tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.filter(|t| t.confirmed).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
                 let user = tx.get::<User, _>(&id)?.filter(|u| !u.disabled).ok_or_else(|| haplak_db::refused("auth-code-wrong"))?;
                 if t.locked_until.is_some_and(|until| until > now) {
                     return Ok(Checked::Locked);
@@ -165,8 +182,8 @@ impl Auth {
                     return Ok(Checked::Ok(user));
                 }
                 let hash = totp::recovery_hash(&typed);
-                if let Some(i) = t.recovery.iter().position(|h| *h == hash) {
-                    t.recovery.remove(i);
+                if let Some(used) = tx.belonging_to::<RecoveryCode>(&t)?.into_iter().find(|c| c.hash == hash) {
+                    tx.delete::<RecoveryCode, _>(&(*used.two_factor.id(), used.number))?;
                     t.failures = 0;
                     tx.update(t)?;
                     if let Some(n) = &notice {
@@ -215,8 +232,8 @@ impl Auth {
         let written = self
             .db
             .write_async(move |tx| {
-                if tx.get::<TwoFactor, _>(&id)?.is_some() {
-                    tx.delete::<TwoFactor, _>(&id)?;
+                if tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.is_some() {
+                    tx.delete::<TwoFactor, _>(&Id::<User>::new(id))?; // and its recovery codes
                 }
                 if let (Some(n), Some(u)) = (&notice, tx.get::<User, _>(&id)?) {
                     n.queue(tx, &u)?;
@@ -237,9 +254,8 @@ impl Auth {
         let written = self
             .db
             .write_async(move |tx| {
-                let mut t = tx.get::<TwoFactor, _>(&id)?.filter(|t| t.confirmed).ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
-                t.recovery = hashes.clone();
-                tx.update(t)
+                let t = tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.filter(|t| t.confirmed).ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
+                replace_recovery_codes(tx, &t, &hashes)
             })
             .await;
         written.map_err(Refused::from_write)?;

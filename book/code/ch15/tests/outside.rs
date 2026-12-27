@@ -36,7 +36,9 @@ async fn the_api_pages_through_the_catalogue() {
     assert!(second["next"].is_null());
 
     let (_, teapot) = get("/api/products/1".into()).await;
-    assert_eq!(teapot.unwrap()["price_pence"], 2400);
+    let teapot = teapot.unwrap();
+    assert_eq!(teapot["price_pence"], 2400);
+    assert_eq!(teapot["available"], 6);
     assert_eq!(get("/api/products/99".into()).await.0, 404);
     assert_eq!(get("/api/products/coffee-maker".into()).await.0, 400);
     cluster.stop().await;

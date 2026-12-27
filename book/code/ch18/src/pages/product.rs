@@ -5,7 +5,7 @@ use super::unavailable;
 use crate::App;
 use crate::admin::is_admin;
 use crate::core::paths;
-use crate::models::Product;
+use crate::models::Stock;
 use haplak::prelude::*;
 use haplak::view::Message;
 use std::any::Any;
@@ -13,7 +13,8 @@ use std::any::Any;
 #[derive(haplak::Template)]
 #[template("product.heex")]
 pub struct ProductPage {
-    product: Product,
+    /// The product, with how many of it baskets hold.
+    product: Stock,
     /// For the plain "put in basket" form: its token against forgery.
     csrf: String,
     /// Why the last "put in basket" failed, if it did.
@@ -35,7 +36,7 @@ impl LiveView<App> for ProductPage {
         let id: u64 = params.value("id").parse().unwrap_or(0);
         let db = ctx.state().db.clone();
         let mailbox = ctx.mailbox(); // <1>
-        let watch = db.watch::<Product>(id..=id); // <2>
+        let watch = db.watch::<Stock>(id..=id); // <2>
         if let (Some(mailbox), Ok(watch)) = (mailbox, watch) {
             watch.forward(move |_| mailbox.send(Changed).is_ok()); // <3>
         }
@@ -46,6 +47,7 @@ impl LiveView<App> for ProductPage {
         ctx.set_title(product.name.clone());
         let problem = match params.value("problem") {
             "sold-out" => Some(msg!("app-sold-out")),
+            "expired" => Some(msg!("app-form-expired")),
             "unavailable" => Some(msg!("app-not-changed")),
             _ => None,
         };
@@ -81,12 +83,15 @@ impl LiveView<App> for ProductPage {
     }
 }
 
-/// The product with this id, as this node has it.
+// ANCHOR: read
+/// The product with this id, and how many of it baskets hold, as this node
+/// has them.
 async fn read(
     db: &std::sync::Arc<haplak::db::Database>,
     id: u64,
-) -> Result<Option<Product>, Refusal> {
-    let read = db
-        .read_async(Freshness::Local, move |tx| tx.get::<Product, _>(&id));
+) -> Result<Option<Stock>, Refusal> {
+    let read =
+        db.read_async(Freshness::Local, move |tx| tx.get::<Stock, _>(&id));
     read.await.map_err(unavailable)
 }
+// ANCHOR_END: read

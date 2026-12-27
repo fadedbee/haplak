@@ -46,7 +46,7 @@ const PAGES: &[(&str, Gets, Gets, Gets)] = &[
 #[tokio::test(flavor = "multi_thread")]
 async fn every_page_answers_each_visitor_as_it_should() {
     let cluster =
-        haplak::testing::cluster("ch18-pages", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-pages", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let ann = common::customer(&cluster, 0, "ann").await;
     let staff = common::admin(&cluster, 0, "staff").await;

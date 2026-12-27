@@ -2,7 +2,7 @@
 
 Until now, everything Kettle & Crumb does happens because someone asked: a page loaded, a
 button pressed, a form posted. A shop also has work nobody asks for. A basket left alone
-all afternoon is holding stock that other customers can't buy, so it should be emptied.
+all afternoon is holding teapots that other customers can't buy, so it should be emptied.
 Every morning the staff want to know what's running low. In this chapter the shop does both,
 once each, whichever nodes are up. Along the way you'll see why a cluster has no "the"
 clock, how it agrees on the time all the same, and how a row can say when something should
@@ -59,15 +59,22 @@ on to half an hour from now:
 ```
 
 1. Half an hour from now, read before the transaction.
-2. None left on the shelf: refused, as in Chapter 6.
-3. However long the basket had left, it has half an hour again.
-4. One fewer on the shelf.
-5. Decided and applied.
+2. The basket, new, or written over the one that was there: however long it had left, it has
+   half an hour again.
+3. The line, checked against the stock as in Chapter 6.
+4. Decided and applied.
+
+Taking a product out does the same. The deadline belongs to the basket, not to each line, so
+the whole basket goes at once, half an hour after the last change to any of it.
 
 When nobody has touched a basket for half an hour, this function is given it:
 
 ```{.rust include="ch10/src/background.rs" anchor="empty"}
 ```
+
+One delete is all it takes. The basket's lines go with it, by the cascade of Chapter 6, and
+since the stock counts what baskets hold, the products they held can be bought again. Nothing
+is put back, so nothing can be forgotten, or put back twice.
 
 It runs as a transaction like any other: it reads, it writes, and it commits everywhere or
 nowhere. Deleting the row removes its deadline too. The app says which function goes with
@@ -83,18 +90,19 @@ model while the shop runs, without losing anything.
 :::
 
 What if the customer comes back at the last moment, just as their basket is being emptied?
-Two transactions then want to change the same basket, and the log puts one first. If the
+Two transactions then want to change the same basket's row (that's why `add` writes it, and
+not only the line), and the log puts one first. If the
 customer's is first, the emptying conflicts with it, looks again, and finds a basket with half
 an hour left, so there's nothing to do. If the emptying is first, the customer's runs again,
 finds no basket, and starts a new one with the product they chose.
 
-Each line's product goes back on the shelf with no check that it's still there: a line's
-`Ref` is checked by every node, so it is. The basket itself is another matter. The
-visitor's session cookie still names it after it has been emptied, and nothing can
-stop that: the cookie is in the browser, outside the database, so no node can check it or
-clear it. So the session's basket id is a plain `String`, and every page that reads it
-treats a basket that has gone as an empty one. A key that names something outside the
-database can't be a `Ref`, and the code that uses it must expect it to be gone.
+No line is left naming a basket that has gone: every node checks a line's `Ref`, and the
+cascade sees to it. The visitor's session cookie is another matter. It still names the
+basket after it has been emptied, and nothing can stop that: the cookie is in the browser,
+outside the database, so no node can check it or clear it. So the session's basket id is a
+plain `String`, and every page that reads it treats a basket that has gone as an empty one.
+A key that names something outside the database can't be a `Ref`, and the code that uses it
+must expect it to be gone.
 
 The test needn't wait half an hour. `run_deadlines` runs every deadline that would be due by a
 time you give it:
@@ -159,12 +167,15 @@ node gives the deadline its function:
 
 This one is a closure, given to the database rather than to the app, because it needs
 something the app doesn't have until it's running: the shop's messages, to write the report
-in. So the router calls it, after filling the catalogue:
+in. So the shop's start-up work (Chapter 3's `on_start`) calls it, after filling the
+catalogue:
 
-```{.rust include="ch10/src/lib.rs" anchor="schedule"}
+```{.rust include="ch10/src/lib.rs" anchor="on_start"}
 ```
 
-The report reads the products, queues the emails, and moves its own deadline on:
+The report reads the products, queues the emails, and moves its own deadline on. It goes by
+the stock, which counts what baskets hold, rather than by what's left to buy, since what the
+staff want to know is what to order more of:
 
 ```{.rust include="ch10/src/background.rs" anchor="report"}
 ```
@@ -207,18 +218,18 @@ by itself: **record what was done in the same transaction that does it.**
 
 It works only for work that is a change to the database. Sending an email isn't. A node may
 send one and crash before recording it, and then no node can tell whether it went. For work
-like that, the rule is the next best thing: **make it safe to do twice.** That's why the report
-queues its emails rather than sending them, and why haplak-mail gives each one a `Message-ID`
-that lets mail systems drop a second copy (Chapter 9).
+like that, the rule is the next best thing: **make it safe to do twice.** That's why the
+report queues its emails rather than sending them, and why haplak-mail gives each one a
+`Message-ID` that lets mail systems drop a second copy (Chapter 9).
 
 ## Summary
 
-No node's clock can be trusted alone, so the shop asks the database: `db.now()` is the time by
-the cluster's clocks, read before a transaction, for when something should happen. An
-`AgreedTime` is filled in as a transaction commits, for when something did. A `#[deadline]` on
-a row's field has the database hand the row to a function once its time passes: on one node, in
-a transaction, with the others ready to take over if that node dies. The function deletes the
-row or moves its deadline, in the same transaction as its work, so the work is done once. A
-scheduled task is the same thing, with a row that always has a next time.
+No node's clock can be trusted alone, so the shop asks the database: `db.now()` is the time
+by the cluster's clocks, read before a transaction, for when something should happen. An
+`AgreedTime` is filled in as a transaction commits, for when something did. A `#[deadline]`
+on a row's field has the database hand the row to a function once its time passes: on one
+node, in a transaction, with the others ready to take over if that node dies. The function
+deletes the row or moves its deadline, in the same transaction as its work, so the work is
+done once. A scheduled task is the same thing, with a row that always has a next time.
 
 In the next chapter, the catalogue grows: pages of products, and a search box.

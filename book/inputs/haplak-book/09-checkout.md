@@ -9,7 +9,8 @@ and the email must go once, not once per node, and not never. You'll avoid all t
 
 ## An Order Is One Transaction
 
-An order records what the customer bought, at the prices they paid:
+An order records what the customer bought, at the prices they paid. Like a basket, it's a
+row, and its lines are rows of a table of their own:
 
 ```{.rust include="ch09/src/models/order.rs" anchor="order"}
 ```
@@ -17,14 +18,18 @@ An order records what the customer bought, at the prices they paid:
 Its key is a number the database gives it as it's placed, 1, 2, 3 (a serial key, like a
 product's id in Chapter 3), which the customer sees as `#1042`.
 
-Its lines copy each product's name and price, rather than only pointing at the products,
-since a product's price may change tomorrow and the order must still say what was paid. A
-reference is for *which* product; a copy is for what it was then. Each line still names
-its product, as a `Ref<Product>` in a `#[haplak::embedded]` struct, like a basket's line
-(Chapter 6), and `customer` names a row of haplak-auth's users table, as a `Ref<User>`:
-`User` is a model like the shop's own, so the compiler knows which table each one refers
-to, and every node checks both. So a product someone has bought can't be deleted (the shop
-never deletes one anyway), and an order's page can always reach its products.
+An order's line is keyed as a basket's line is (Chapter 6), by the order it's in and the
+product bought, and it goes if its order does. It also copies the product's name and price,
+rather than only pointing at the product, since a product's price may change tomorrow and
+the order must still say what was paid. That isn't the same fact kept twice, which normal
+forms warn against: a reference is for *which* product, and a copy is for what it was then.
+`total_pence` is such a fact too: the lines add up to it, but what it records is the amount
+the customer agreed to and the card was checked for.
+
+`customer` names a row of haplak-auth's users table, as a `Ref<User>`: `User` is a model like
+the shop's own, so the compiler knows which table each reference is to, and every node checks
+them all. So a product someone has bought can't be deleted (the shop never deletes one
+anyway), and an order's line can always reach its product.
 
 `placed_at` is an `AgreedTime`, which no code of the shop's fills in. The database does, with
 the time the cluster agreed to the order, as it's placed. Chapter 10 has more to say on times.
@@ -33,7 +38,7 @@ the time the cluster agreed to the order, as it's placed. Chapter 10 has more to
 something in the processor's system, which no node can see, let alone check, so it's a
 plain `String`. A key into another system is never a `Ref`.
 
-Every top-level reference is indexed, so `customer` finds a customer's orders, for their
+Every reference is indexed, so `customer` finds a customer's orders, for their
 "Your orders" page:
 
 ```{.rust include="ch09/src/pages/order.rs" anchor="orders"}
@@ -43,38 +48,87 @@ Every top-level reference is indexed, so `customer` finds a customer's orders, f
    with no attribute, and `only` narrows it to one key. The key is an `Id<User>`, which
    `signed_in` gives: the session's user's id (a number the database gave them as they
    registered). A bare number, or a reference to another table, wouldn't compile.
-2. The last hundred of them, the last first. Rows with the same key in an index are in order of
-   their primary key, and an order's is a serial number, so the last are the newest. Only
+2. The last hundred of them, the last first. Rows with the same key in an index are in order
+   of their primary key, and an order's is a serial number, so the last are the newest. Only
    those rows are read, so the page costs the same for a customer with a thousand orders.
    (`tx.all_by(OrderIndex::customer, &me)` would return every one, oldest first.)
 
-Placing an order is one transaction, which reads the basket, writes the order, removes the
-basket, and queues the confirmation:
+An order's own page reads its lines as the basket page does:
+
+```rust
+let lines = tx.belonging_to::<OrderLine>(&order)?;
+```
+
+That works because a line refers to an order through one field only. If a model had two
+references to the same table (an order with a customer who bought it and another who
+receives it, say), `belonging_to` couldn't tell which you meant, and would return
+`Error::AmbiguousReference`: you'd name the field's index instead, with `all_by`.
+
+What a basket holds, at its products' prices now, is worked out for the checkout page, and
+never stored, so it's a plain struct, `Item`, not a model:
+
+```{.rust include="ch09/src/core/checkout.rs" anchor="items"}
+```
+
+Placing an order is one transaction, which reads the basket, writes the order and its lines,
+takes what was sold out of the stock, removes the basket, and queues the confirmation:
 
 ```{.rust include="ch09/src/orders.rs" anchor="place"}
 ```
 
-1. The basket's lines, at the products' prices now.
+1. What the basket holds, at the products' prices now.
 2. Not what the customer agreed to: refused (next section).
 3. The order's number, the next one, given by `insert_serial` as the row is inserted.
 4. When it was placed: filled in as the transaction commits, the same on every node.
-5. The basket goes, but its products don't go back on the shelf: they were taken off it when
-   they went in the basket (Chapter 6), and now they're sold.
-6. The confirmation's text, which names the order's number, so it's made here (the last
+5. Sold: the shop no longer has them. The stock counts what baskets hold (Chapter 6), so
+   putting them in the basket left it alone, and selling them is what lowers it.
+6. The order's line. It refers to an order written a moment earlier in the same transaction,
+   which is all the check needs: every reference is checked as the transaction ends.
+7. The basket goes, and its lines with it, so it no longer holds what was just sold.
+8. The confirmation's text, which names the order's number, so it's made here (the last
    section).
-7. The confirmation email, queued in the same transaction.
+9. The confirmation email, queued in the same transaction.
+
+Between steps 5 and 7, the stock may be lower than what baskets hold: if one basket holds the
+last teapot, its order takes the stock to 0 while the basket's line still says 1. That's fine
+inside the transaction. Like the references, the bound on `stock` is checked on what the
+transaction leaves behind, not on each step, and by then the basket is gone. What's left to
+buy doesn't change at all: the stock and what baskets hold both fall by the same number.
 
 Either all of it happens, on every node, or none of it does. There's no moment at which the
 order exists and the basket does too, or the email is queued for an order that didn't
 commit.
 
-The order's number comes from a counter that every checkout reads and moves on, in its
-transaction: the hot row of Chapter 6. So two checkouts at once, even on different nodes,
-take turns: one commits, and the other runs again and gets the next number. At a shop's few
-orders a minute that costs nothing you'd notice, and in return the numbers have no gaps,
-and are never given twice. A number also says roughly how many orders the shop has taken,
-which most shops don't mind; one that did would keep a random key, and add a number beside
-it.
+## Hot Rows
+
+The order's number comes from a counter, a row that every checkout reads and moves on in its
+transaction. A row that many transactions read and write is called a *hot row*.\index{hot row}
+Two checkouts at once, even on different nodes, conflict on it, so they take turns: one
+commits, and the other's closure runs again, on a fresh snapshot, and gets the next number.
+A closure that has conflicted more than `max_retries` times (five, by default) isn't run
+again: `write` gives up with `Error::Conflict`, and the page says nothing was changed.
+
+At a shop's few orders a minute that costs nothing you'd notice, and in return the numbers
+have no gaps, and are never given twice. A number also says roughly how many orders the shop
+has taken, which most shops don't mind; one that did would keep a random key, and add a
+number beside it.
+
+A sale writes its products' rows too, since it lowers their stock. So two customers buying
+teapots at the same moment conflict there as well (they already took turns at the counter),
+and so does a customer putting a teapot in their basket at the moment one is sold: `add` read
+the teapot's row, so it runs again. That's rare enough to ignore. What the shop has avoided is
+the busier case: putting products in baskets, which customers do far more often than they
+buy, writes no row that two of them share (Chapter 6).
+
+When you do meet a row that everyone writes, there are three ways out:
+
+- **Give each writer a row of its own,** and add them up when they're read, or let the
+  database keep the total, as `#[sum]` does for the basket lines. Changes to a total never
+  conflict with one another.
+- **Write it unread.** `tx.put` writes a row whatever was there, so it conflicts with nothing,
+  and the last writer wins. That suits "last seen at", but not a count.
+- **Keep it out of the transaction.** A count of page views doesn't have to be exact, so it
+  needn't slow a customer's order.
 
 ## Buying Exactly What the Page Showed
 
@@ -95,7 +149,7 @@ So the checkout page keeps the total it showed in its own state, and when the fo
 3. Placed: on to the order's page.
 
 The page's check happens on this node's snapshot, a moment before the transaction. The
-transaction then checks again, against the log, that the lines are exactly the ones the
+transaction then checks again, against the log, that the basket holds exactly the items the
 page read, so no change can slip in between: if one did, the transaction refuses, and the
 page says the basket changed. Each problem is a message for the form:
 
@@ -193,6 +247,8 @@ once:
 ```{.rust include="ch09/tests/checkout.rs" anchor="placed"}
 ```
 
+1. There were twenty towels. One is sold, so nineteen are left, and no basket holds any.
+
 Two customers checking out at once, on different nodes, get the numbers 1 and 2, each
 email naming its own. Since the numbers are easy to guess, the order's page shows an order
 only to the customer who placed it:
@@ -201,6 +257,7 @@ only to the customer who placed it:
 ```
 
 1. Someone else's order answers as if there were none, so guessing numbers reveals nothing.
+2. The lines, by the order they're in.
 
 ```{.rust include="ch09/tests/checkout.rs" anchor="numbers"}
 ```
@@ -219,12 +276,17 @@ checkout page was open, places no order and sends no email:
 
 ## Summary
 
-An order is one transaction: it reads the basket, writes the order with the prices paid
-and the next order number, removes the basket, and queues the confirmation email, whose
-text names the number. The checkout page keeps the total it
-showed, and both the page and the transaction refuse an order whose basket has changed. The card is checked before the transaction, never inside it, and the order keeps
-only the payment's reference. The confirmation is a row in an outbox, written with the
-order, and sent once, by whichever node claims it.
+An order is a row, and its lines are rows of their own, each naming its product and keeping
+the name and price it had. Placing one is one transaction: it reads the basket, writes the
+order with the next order number, and its lines with the prices paid, lowers the stock by
+what was sold, removes the basket, and queues the confirmation email, whose text names the
+number. References and bounds are checked on what a transaction leaves behind, not on its
+steps. A row that every transaction writes, as the order counter is, makes them take turns,
+which is cheap at a shop's rate; where it isn't, give each writer a row of its own. The
+checkout page keeps the total it showed, and both the page and the transaction refuse an
+order whose basket has changed. The card is checked before the transaction, never inside it,
+and the order keeps only the payment's reference. The confirmation is a row in an outbox,
+written with the order, and sent once, by whichever node claims it.
 
 In the next chapter, the shop learns about time: baskets left too long are emptied, and
 work happens on a schedule.

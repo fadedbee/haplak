@@ -1,5 +1,6 @@
 //! A read-only way to look at the data, as the `mysql` and `psql` prompts are: it lists the
-//! tables, counts and shows rows by key or by an index, follows references, and shows sums. It needs no
+//! tables, counts and shows rows by key or by an index, follows references, shows sums, and
+//! (`log`) shows the transactions in the node's log. It needs no
 //! Rust written for the question: a [`Console`] works from [`Models`], so it knows every
 //! model's fields, indexes and references, and [`crate::core::console`] has its commands.
 //!
@@ -17,10 +18,14 @@ use crate::core::fields::{IndexInfo, Shape};
 use crate::core::key::{decode_key, Key};
 use crate::core::schema::{ModelDef, Schema, SumDef};
 use crate::core::store::{Row, Snapshot};
-use crate::model::{ModelCodec, Models};
+use crate::model::{summed_field, ModelCodec, Models, ViewCodec};
 use crate::core::upgrade::{Formats, Held, Holds};
 use crate::store_redb::{RedbSnapshot, DB_FORMAT, FORMAT_KEY, LOG_FORMAT_KEY};
 use std::path::Path;
+
+mod log;
+mod select;
+pub use select::underlined;
 
 /// A stopped node's database file, open to be read.
 pub struct File {
@@ -89,6 +94,10 @@ pub struct Console<'a, S: Snapshot = RedbSnapshot> {
     snapshot: &'a S,
     recorded: Schema,
     show_hidden: bool,
+    /// The path the Rust it writes reads haplak-db by: `haplak_db`, or `haplak::db` in an app.
+    krate: &'a str,
+    /// The node's data directory, whose log `log` reads (`None`: it can't).
+    log_dir: Option<&'a Path>,
 }
 
 /// A table, for a list of them.
@@ -100,6 +109,8 @@ pub struct TableLine {
     pub rows: u64,
     /// Whether this code defines it, so its rows can be shown.
     pub known: bool,
+    /// For a view, the model it is of.
+    pub view_of: Option<String>,
 }
 
 /// One row: its key as it is typed, and its fields.
@@ -130,16 +141,6 @@ pub struct ShownSum {
     pub more: bool,
 }
 
-/// What a sum's name says it adds up, when it is a field: its recorded `over`, or the field
-/// it is named after.
-fn summed_field<'n>(name: &'n str, def: &'n SumDef) -> Option<&'n str> {
-    match &def.over {
-        Some(over) if over.starts_with("by(") => None,
-        Some(over) => Some(over),
-        None => Some(def.by.as_deref().and_then(|by| name.strip_suffix(by)?.strip_suffix("_by_")).unwrap_or(name)),
-    }
-}
-
 /// Some rows of one model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShownRows {
@@ -151,7 +152,7 @@ pub struct ShownRows {
 
 impl<'a, S: Snapshot> Console<'a, S> {
     pub fn new(models: &'a Models, snapshot: &'a S) -> Console<'a, S> {
-        Console { models, snapshot, recorded: snapshot.schema(), show_hidden: false }
+        Console { models, snapshot, recorded: snapshot.schema(), show_hidden: false, krate: "haplak_db", log_dir: None }
     }
 
     /// Shows the fields marked `#[export(skip)]` too (but never those marked `#[secret]`).
@@ -160,17 +161,52 @@ impl<'a, S: Snapshot> Console<'a, S> {
         self
     }
 
-    /// Every table in the database, by name.
+    /// The path by which the Rust that `rust` writes names haplak-db (`haplak_db` unless
+    /// changed): `haplak::db` for an app that depends on haplak.
+    pub fn crate_path(mut self, path: &'a str) -> Console<'a, S> {
+        self.krate = path;
+        self
+    }
+
+    /// Lets `log` read the log in this data directory: a stopped node's, as its database is.
+    pub fn log_dir(mut self, dir: &'a Path) -> Console<'a, S> {
+        self.log_dir = Some(dir);
+        self
+    }
+
+    /// Every table in the database, and every view this code names, by name.
     pub fn tables(&self) -> Vec<TableLine> {
-        let line = |(&id, def): (&TableId, &ModelDef)| TableLine { name: def.name.clone(), version: def.version, rows: self.snapshot.row_count(id), known: self.models.codec(id).is_some() };
+        let line = |(&id, def): (&TableId, &ModelDef)| TableLine { name: def.name.clone(), version: def.version, rows: self.snapshot.row_count(id), known: self.models.codec(id).is_some(), view_of: None };
         let mut all: Vec<TableLine> = self.recorded.models.iter().map(line).collect();
+        all.extend(self.views().filter_map(|v| {
+            let of = self.recorded.models.get(&v.codec.id)?;
+            Some(TableLine { name: v.codec.name.to_string(), version: of.version, rows: self.snapshot.row_count(v.codec.id), known: true, view_of: Some(v.of.to_string()) })
+        }));
         all.sort_by(|a, b| a.name.cmp(&b.name));
         all
     }
 
-    /// The model called `name` (whatever its case).
+    fn views(&self) -> impl Iterator<Item = &'a ViewCodec> + use<'a, S> {
+        self.models.view_codecs()
+    }
+
+    /// Row `key` of `codec` (a model's, or a view's), as serde writes it.
+    fn json(&self, codec: &ModelCodec, key: &Key, row: &Row) -> Result<serde_json::Value, String> {
+        let json = self.models.row_json(codec.id, row.model_version, &row.value).map_err(|e| e.to_string())?;
+        let Some(view) = self.models.view_codec(codec.name) else { return Ok(json) };
+        let mut totals = Vec::new();
+        for s in &view.sums {
+            if self.recorded.models.get(&s.model).and_then(|m| m.sums.get(s.sum)).is_none_or(|d| d.building) {
+                return Err(format!("{}'s sum {} doesn't cover the table yet: its migration hasn't finished", s.model_name, s.sum));
+            }
+            totals.push(self.snapshot.sum_total(s.model, s.sum, key));
+        }
+        view.json(json, &totals).map_err(|e| e.to_string())
+    }
+
+    /// The model or view called `name` (whatever its case).
     fn model(&self, name: &str) -> Result<&'a ModelCodec, String> {
-        let codecs = || self.models.codecs().filter(|c| self.recorded.models.contains_key(&c.id));
+        let codecs = || self.models.codecs().chain(self.views().map(|v| &v.codec)).filter(|c| self.recorded.models.contains_key(&c.id));
         codecs().find(|c| c.name == name).or_else(|| codecs().find(|c| c.name.eq_ignore_ascii_case(name))).ok_or_else(|| {
             let names: Vec<&str> = codecs().map(|c| c.name).collect();
             format!("no table {name}: there are {}", names.join(", "))
@@ -188,16 +224,21 @@ impl<'a, S: Snapshot> Console<'a, S> {
         Ok(codec.indexes.iter().filter(|i| may_look_up(&codec.fields, i, self.show_hidden)).collect())
     }
 
-    /// The primary key's field: none if it isn't shown, as rows then can't be looked up by it.
-    pub fn key_field(&self, model: &str) -> Result<Option<&'a str>, String> {
-        Ok(self.model(model)?.fields.primary().filter(|f| withheld(f, self.show_hidden).is_none()).map(|f| f.name.as_str()))
+    /// The primary key's field (its fields, for a key of several: `basket, product`): none if
+    /// one isn't shown, as rows then can't be looked up by it.
+    pub fn key_field(&self, model: &str) -> Result<Option<String>, String> {
+        let primaries = self.model(model)?.fields.primaries();
+        if primaries.is_empty() || primaries.iter().any(|f| withheld(f, self.show_hidden).is_some()) {
+            return Ok(None);
+        }
+        Ok(Some(primaries.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")))
     }
 
     /// Refuses a look-up by a primary key that isn't shown: looking up every guess would show it.
     fn may_look_up_key(&self, codec: &ModelCodec) -> Result<(), String> {
-        match codec.fields.primary() {
-            Some(f) if withheld(f, self.show_hidden).is_some() => Err(format!("{}'s {} isn't shown, so rows can't be looked up by it", codec.name, f.name)),
-            _ => Ok(()),
+        match codec.fields.primaries().into_iter().find(|f| withheld(f, self.show_hidden).is_some()) {
+            Some(f) => Err(format!("{}'s {} isn't shown, so rows can't be looked up by it", codec.name, f.name)),
+            None => Ok(()),
         }
     }
 
@@ -217,7 +258,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
 
     /// The primary key's shape, with those of any references in it filled in.
     fn primary(&self, codec: &ModelCodec) -> Shape {
-        codec.fields.primary().map_or(Shape::Json, |f| self.resolved(&f.shape, 0))
+        codec.fields.key_shape().map_or(Shape::Json, |s| self.resolved(&s, 0))
     }
 
     /// `shape`, with the key of a nested reference (`lines.product`) taken from the model it
@@ -225,9 +266,11 @@ impl<'a, S: Snapshot> Console<'a, S> {
     fn resolved(&self, shape: &Shape, depth: usize) -> Shape {
         match shape {
             Shape::Id { model, key } if **key == Shape::Json && depth < 8 => {
-                let primary = self.models.codecs().find(|c| c.name == *model).and_then(|c| c.fields.primary());
-                Shape::Id { model: model.clone(), key: Box::new(primary.map_or(Shape::Json, |f| self.resolved(&f.shape, depth + 1))) }
+                let primary = self.models.codecs().find(|c| c.name == *model).and_then(|c| c.fields.key_shape());
+                Shape::Id { model: model.clone(), key: Box::new(primary.map_or(Shape::Json, |s| self.resolved(&s, depth + 1))) }
             }
+            // A key of several fields, each perhaps a reference.
+            Shape::Tuple(parts) if depth < 8 => Shape::Tuple(parts.iter().map(|p| self.resolved(p, depth)).collect()),
             other => other.clone(),
         }
     }
@@ -239,7 +282,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
     }
 
     fn shown(&self, codec: &ModelCodec, key: &Key, row: &Row) -> Result<ShownRow, String> {
-        let json = self.models.row_json(codec.id, row.model_version, &row.value).map_err(|e| e.to_string())?;
+        let json = self.json(codec, key, row)?;
         let fields = shown(&codec.fields, &json, self.show_hidden);
         let def = self.recorded.models.get(&codec.id);
         let mut inside = Vec::new();
@@ -411,6 +454,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
     fn describe(&self, model: &str) -> Result<String, String> {
         let codec = self.model(model)?;
         let recorded = &self.recorded.models[&codec.id];
+        let view = self.models.view_codec(codec.name);
         let fields: Vec<Vec<String>> = codec
             .fields
             .fields
@@ -422,10 +466,17 @@ impl<'a, S: Snapshot> Console<'a, S> {
                         notes.push(note);
                     }
                 }
+                if let Some((_, what)) = view.and_then(|v| v.own.iter().find(|(name, _)| *name == f.name)) {
+                    notes.push(what);
+                }
                 vec![f.name.clone(), shape_text(&f.shape), notes.join(", ")]
             })
             .collect();
-        let mut out = format!("{} (table {}, version {}), {}\n\n", codec.name, codec.id, recorded.version, rows_text(self.snapshot.row_count(codec.id)));
+        let rows = rows_text(self.snapshot.row_count(codec.id));
+        let mut out = match view {
+            Some(v) => format!("{} (a view of {}), {rows}\n\n", codec.name, v.of),
+            None => format!("{} (table {}, version {}), {rows}\n\n", codec.name, codec.id, recorded.version),
+        };
         if recorded.version != codec.version {
             out += &format!("This code has version {}.\n\n", codec.version);
         }
@@ -459,7 +510,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
             out += "\n\n";
             out += &table(&["index".into(), "over".into(), String::new()], &codec.indexes.iter().map(line).collect::<Vec<_>>());
         }
-        if !recorded.sums.is_empty() {
+        if !recorded.sums.is_empty() && view.is_none() {
             let line = |(name, def): (&String, &SumDef)| {
                 let adds = match summed_field(name, def) {
                     Some(field) => field.to_string(),
@@ -505,7 +556,10 @@ impl<'a, S: Snapshot> Console<'a, S> {
             Command::Help => HELP.to_string(),
             Command::Quit => String::new(),
             Command::Tables => {
-                let line = |t: &TableLine| vec![t.name.clone(), t.version.to_string(), t.rows.to_string(), if t.known { String::new() } else { "not in this code".into() }];
+                let line = |t: &TableLine| match &t.view_of {
+                    Some(of) => vec![t.name.clone(), String::new(), t.rows.to_string(), format!("a view of {of}")],
+                    None => vec![t.name.clone(), t.version.to_string(), t.rows.to_string(), if t.known { String::new() } else { "not in this code".into() }],
+                };
                 table(&["table".into(), "version".into(), "rows".into(), String::new()], &self.tables().iter().map(line).collect::<Vec<_>>())
             }
             Command::Describe { model } => self.describe(model)?,
@@ -532,6 +586,10 @@ impl<'a, S: Snapshot> Console<'a, S> {
                 let n = groups.len();
                 format!("{}\n\n{n} group{}", table(&[by, "total".into()], &rows), if n == 1 { "" } else { "s" })
             }
+            Command::Select { query } => self.select(query)?,
+            Command::Explain { query } => self.explain(query)?,
+            Command::Rust { query } => self.rust(query)?,
+            Command::Log(ask) => self.log(ask)?,
         })
     }
 }

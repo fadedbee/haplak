@@ -1,0 +1,36 @@
+<h1>{t("app-stock-heading")}</h1>
+<p class="muted">{t("app-stock-help")}</p>
+<ul class="products">
+  <li :for={p <- &@products} :key={p.id}
+      class={if p.stock <= @low { "low" } else { "" }}>
+    <.navigate to={&paths::edit_product(p.id)}>{&p.name}</.navigate>
+    <span>{t("app-stock-total", total = p.stock, held = p.held)}</span>
+    <span class="muted">{t("app-stock-sold", count = p.sold)}</span>
+    <button phx-click="adjust" phx-value-product={p.id} phx-value-by="-1">
+      {t("app-stock-less")}
+    </button>
+    <button phx-click="adjust" phx-value-product={p.id} phx-value-by="1">
+      {t("app-stock-more")}
+    </button>
+    <button :if={!p.discontinued} phx-click="discontinue"
+            phx-value-product={p.id}>
+      {t("app-stock-discontinue")}
+    </button>
+    <span :if={p.discontinued}>{t("app-stock-discontinued")}</span>
+    <button :if={p.discontinued} phx-click="bring-back"
+            phx-value-product={p.id}>
+      {t("app-stock-bring-back")}
+    </button>
+  </li>
+</ul>
+<h2>{t("app-takings-heading")}</h2>
+<p :if={@takings.is_empty()} class="muted">{t("app-takings-none")}</p>
+<ul :if={!@takings.is_empty()} class="takings">
+  <li :for={(day, pence) <- &@takings}>
+    <span>{day.to_string()}</span>
+    <span>{Money::gbp(*pence)}</span>
+  </li>
+</ul>
+<p>
+  <.navigate to={&paths::new_product()}>{t("app-products-add")}</.navigate>
+</p>

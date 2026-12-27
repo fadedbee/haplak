@@ -4,7 +4,7 @@ use super::unavailable;
 use crate::App;
 use crate::components::ProductCard;
 use crate::core::paths;
-use crate::models::Product;
+use crate::models::Stock;
 use haplak::prelude::*;
 use haplak::view::encode;
 
@@ -12,7 +12,7 @@ use haplak::view::encode;
 #[template("search.heex")]
 pub struct Search {
     query: String,
-    found: Vec<Product>,
+    found: Vec<Stock>,
 }
 
 #[haplak::async_trait]
@@ -36,7 +36,8 @@ impl LiveView<App> for Search {
         let query = self.query.clone();
         let db = ctx.state().db.clone();
         let read = db.read_async(Freshness::Local, move |tx| {
-            crate::search::find(tx, &query)
+            let products = crate::search::find(tx, &query)?;
+            tx.views::<Stock>(products)
         });
         match read.await.map_err(unavailable) {
             Ok(found) => self.found = found,

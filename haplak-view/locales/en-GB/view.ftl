@@ -21,6 +21,8 @@ view-rate-limited = Too many requests: try again in { $secs ->
 view-error-unavailable = This is unavailable just now: please try again shortly.
 view-error-server = Something went wrong. It has been reported.
 view-error-other = The request couldn't be served.
+# On an error page: which node drew it (its name, as the app's own footer gives it).
+view-served-by = Served by { $node }
 
 # Shown while a live page has lost its server and is trying to reach one again.
 view-reconnecting = Reconnecting…

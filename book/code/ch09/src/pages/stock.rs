@@ -6,7 +6,7 @@ use super::unavailable;
 use crate::App;
 use crate::core::paths;
 use crate::core::stock::{self, LOW, fewest_first};
-use crate::models::{Basket, Product};
+use crate::models::{Product, Stock};
 use haplak::db::{Database, Error};
 use haplak::prelude::*;
 use std::any::Any;
@@ -14,15 +14,16 @@ use std::sync::Arc;
 
 #[derive(haplak::Template)]
 #[template("stock.heex")]
-pub struct Stock {
-    products: Vec<Product>,
+pub struct StockPage {
+    products: Vec<Stock>,
 }
 
-/// A letter to the page: some product has changed.
+/// A letter to the page: some product has changed, or how many of one
+/// baskets hold.
 struct Changed;
 
 #[haplak::async_trait]
-impl LiveView<App> for Stock {
+impl LiveView<App> for StockPage {
     // ANCHOR: mount
     async fn mount(
         ctx: &mut LiveContext<App>,
@@ -31,12 +32,12 @@ impl LiveView<App> for Stock {
         ctx.set_title(ctx.t(&msg!("app-stock-title")));
         let db = ctx.state().db.clone();
         if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = db.watch::<Product>(..)
+            && let Ok(watch) = db.watch::<Stock>(..)
         {
             watch.forward(move |_| mailbox.send(Changed).is_ok());
         }
         let products = listed(&db).await.map_err(unavailable)?;
-        Ok(Stock { products })
+        Ok(StockPage { products })
     }
     // ANCHOR_END: mount
 
@@ -73,6 +74,10 @@ impl LiveView<App> for Stock {
         match changed {
             Ok(_) => {} // the watch redraws the page
             Err(Error::Refused(why)) => ctx.put_flash("error", why),
+            Err(Error::BelowSum { .. }) => {
+                let held = msg!("app-stock-held"); // <1>
+                ctx.put_flash("error", held);
+            }
             Err(_) => {
                 let not_changed = msg!("app-not-changed");
                 ctx.put_flash("error", not_changed);
@@ -86,8 +91,8 @@ impl LiveView<App> for Stock {
     }
 }
 
-/// Changes a product's stock by `by`: never below none, and never above
-/// none while it's discontinued.
+/// Changes a product's stock by `by`: never below what baskets hold (the
+/// database sees to that), and never above none while it's discontinued.
 async fn adjust(db: &Arc<Database>, id: u64, by: i32) -> Result<(), Error> {
     db.write_async(move |tx| {
         let found = tx.get::<Product, _>(&id)?;
@@ -113,7 +118,7 @@ async fn adjust(db: &Arc<Database>, id: u64, by: i32) -> Result<(), Error> {
 }
 
 // ANCHOR: discontinue
-/// Discontinues a product, if none is left anywhere; or brings it back.
+/// Discontinues a product, if the shop has none left; or brings it back.
 async fn discontinue(
     db: &Arc<Database>,
     id: u64,
@@ -126,12 +131,11 @@ async fn discontinue(
             return Err(Error::Refused(missing));
         };
         if discontinued {
-            let held = tx.belonging_to::<Basket>(&product)?; // <1>
-            stock::can_discontinue(product.stock, held.len()) // <2>
+            stock::can_discontinue(product.stock) // <1>
                 .map_err(Error::Refused)?;
         }
         product.discontinued = discontinued;
-        tx.update(product)?; // <3>
+        tx.update(product)?; // <2>
         Ok(())
     })
     .await?;
@@ -140,9 +144,9 @@ async fn discontinue(
 // ANCHOR_END: discontinue
 
 /// Every product, the fewest in stock first, as this node has them.
-async fn listed(db: &Arc<Database>) -> Result<Vec<Product>, Error> {
+async fn listed(db: &Arc<Database>) -> Result<Vec<Stock>, Error> {
     let mut products = db
-        .read_async(Freshness::Local, |tx| tx.all::<Product>())
+        .read_async(Freshness::Local, |tx| tx.range::<Stock>(..))
         .await?;
     fewest_first(&mut products);
     Ok(products)

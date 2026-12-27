@@ -125,16 +125,21 @@ The check runs as a page mounts, so an admin who loses the role keeps a form tha
 open until the page next connects.
 
 Stock taking moves off the product pages, where customers could see it, to the stock page.
-It lists every product, the fewest in stock first, so what needs ordering is at the top:
+It lists every product, the fewest in the shop first, so what needs ordering is at the top:
 
 ```{.rust include="ch08/src/core/stock.rs" anchor="low"}
 ```
 
+The order, and what counts as low, go by `stock`: all the shop has, those in baskets
+included. How many are left to buy goes up and down as customers fill baskets and empty them
+again, but the shop has fewer only when some have gone for good, and that's when to order
+more. The page shows both, how many there are and how many of them baskets hold:
+
 ```{.html include="ch08/templates/stock.heex"}
 ```
 
-The page watches the whole products table, as the catalogue does, so it changes as baskets
-take stock on any node:
+It reads and watches every product's `Stock` (Chapter 6), as the catalogue does, so it
+changes as baskets are filled on any node:
 
 ```{.rust include="ch08/src/pages/stock.rs" anchor="mount"}
 ```
@@ -146,6 +151,9 @@ discontinuing it, or bringing it back (below):
 ```{.rust include="ch08/src/pages/stock.rs" anchor="event"}
 ```
 
+1. "One fewer", when baskets hold all there are: the database refuses it, as it did on the
+   product page in Chapter 6.
+
 The admin pages are for admins only, and the stock page puts the scarcest first:
 
 ```{.rust include="ch08/tests/admin.rs" anchor="pages"}
@@ -153,22 +161,25 @@ The admin pages are for admins only, and the stock page puts the scarcest first:
 
 ::: note
 The stock page reads every product and sorts them in memory. For a catalogue of hundreds,
-that's nothing. For tens of thousands, an index on `stock` would let the page read
-only those below `LOW`, in order; Chapter 14 adds an index to a live table.
+that's nothing. For tens of thousands, an index on `stock` would let the page read only
+those that are low, in order. That's another reason to go by `stock`: it's a field, so it can
+have an index, and how many are left to buy is worked out from two tables, so it can't.
+Chapter 14 adds an index to a live table.
 :::
 
 ## Discontinuing a Product
 
-The shop never deletes a product (Chapter 6): baskets name products with checked
+The shop never deletes a product (Chapter 6): basket lines name products with checked
 references, and so will orders, so the database would refuse anyway. When the shop stops
 selling one, an admin *discontinues*\index{discontinued product} it: a field on the
 product, `discontinued: bool`, which takes it out of the catalogue, and makes its page say
 "No longer sold". Old orders and links still reach it.
 
-It may be set only when none is left: none on the shelf, and none in any basket, since a
-basket's products are only held for it and can be put back. Then nothing can put one in a
-basket or back on the shelf, so a discontinued product stays at none for good. The rule is
-pure:
+It may be set only when the shop has none left, on the shelf or in a basket, since what's in
+a basket can be put back. That's one number to check, not two. `stock` counts those in
+baskets, and every node keeps it from falling below what they hold (Chapter 6), so when it's
+0, no basket holds one. Nor can anyone put one in a basket after that, so a discontinued
+product stays at none until it's brought back. The rule is pure:
 
 ```{.rust include="ch08/src/core/stock.rs" anchor="discontinue"}
 ```
@@ -178,26 +189,23 @@ and the stock page applies it in one transaction:
 ```{.rust include="ch08/src/pages/stock.rs" anchor="discontinue"}
 ```
 
-1. The baskets that hold it: `belonging_to::<Basket>` finds every basket whose lines name this
-   product. It knows which field links them from the types (a `Basket` refers to a
-   `Product` only through `lines.product`), and reads the index that checks those
-   references, so it's one index lookup, not a scan of the baskets. (If a model referred to
-   another through two fields, it would say so and ask for `all_by` on the one you mean.)
-2. The rule: none on the shelf, none in a basket.
-3. Written in the same transaction as the reads. They're recorded, so if a customer puts the
-   product back meanwhile, on another node, this transaction conflicts and runs again, and
-   then refuses.
+1. The rule, given the product's stock. There's no need to look for baskets that hold one.
+2. Written in the same transaction as the read, which is recorded. If another admin adds stock
+   meanwhile, on another node, this transaction conflicts and runs again, and then refuses.
 
-Bringing it back clears the field, and then stock can be added again. Nothing else changes:
-the product page, the catalogue and putting one in a basket check `discontinued`, and the
-product form keeps it as it was (the form doesn't show it).
+Bringing it back clears the field, and then stock can be added again. The product page and
+the catalogue check `discontinued`, and the product form, which doesn't show it, keeps it as
+it is now, as it does the stock (Chapter 5). Putting one in a basket needs no check of its
+own: the shop has none, so the database refuses the line, as it does for anything sold out.
 
 ```{.rust include="ch08/tests/discontinued.rs" anchor="discontinued"}
 ```
 
-1. Discontinued, once the last copy was put back and taken off the shelf.
-2. Its page still answers, since orders will link to it.
-3. Refused until it's brought back.
+1. The last copy is in a basket, so it can't be taken away, and the next line finds that the
+   book can't be discontinued either.
+2. Discontinued, once the last copy was put back and taken off the shelf.
+3. Its page still answers, since orders will link to it.
+4. Refused until it's brought back.
 
 ## Summary
 
@@ -207,7 +215,8 @@ row in the database, and let people in with invitation links that work once, bec
 one inserts a key that can only be inserted once. A sign-up budget in the database limits
 registrations across every node. The shop's own admin pages are a live session of their
 own, checked as they mount, which covers what they save too. A product the shop stops
-selling is discontinued, never deleted, and only once no shelf or basket holds one.
+selling is discontinued, never deleted, and only once its stock, which counts those in
+baskets, is none.
 
 In the next chapter, customers check out: an order, a card, and a confirmation email sent
 once.

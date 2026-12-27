@@ -165,6 +165,12 @@ impl<M: Model> Ref<M> {
     pub fn into_key(self) -> M::Key {
         self.id.into_key()
     }
+
+    /// A reference that hasn't been checked, for a query to compare a `Ref` field with an
+    /// `Id`: never written, so never left naming a row that isn't there.
+    pub(crate) fn unchecked(id: Id<M>) -> Self {
+        Ref { id }
+    }
 }
 
 // Written by hand, so that each needs only `M::Key` to have it (derives would need `M` to).
@@ -470,6 +476,37 @@ pub trait RefTarget {
 
 impl<M: Model> RefTarget for Ref<M> {
     type Model = M;
+}
+
+/// A row, or a reference to one: what [`crate::Tx::belonging_to`] and
+/// [`crate::Database::watch_belonging_to`] find the rows referring to. A page that has only an
+/// id from outside (a basket's, from the session) names the row with an [`Id`], unchecked: a
+/// row that doesn't exist simply has nothing referring to it.
+pub trait Owner {
+    type Model: Model;
+    #[doc(hidden)]
+    fn owner_key(&self) -> crate::Key;
+}
+
+impl<M: Model> Owner for M {
+    type Model = M;
+    fn owner_key(&self) -> crate::Key {
+        self.primary_key().to_key()
+    }
+}
+
+impl<M: Model> Owner for Ref<M> {
+    type Model = M;
+    fn owner_key(&self) -> crate::Key {
+        self.key().to_key()
+    }
+}
+
+impl<M: Model> Owner for Id<M> {
+    type Model = M;
+    fn owner_key(&self) -> crate::Key {
+        self.key().to_key()
+    }
 }
 
 /// How [`crate::Tx::follow`] follows each kind of reference: a [`Ref`] to its row, an [`Id`] to

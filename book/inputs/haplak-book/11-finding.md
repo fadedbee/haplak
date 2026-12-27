@@ -4,14 +4,15 @@ Eight products fit on one page. Eight hundred don't, and nobody scrolls through 
 looking for a teapot. In this chapter the catalogue shows a page at a time, and the shop
 gets a search box that finds products as the customer types. Both are built from the two
 things Chapter 3 introduced, keys kept in order and scans over a range of them, plus two
-new ones: a scan that stops early, and an index of only some of the rows. The stock page learns how many of each product have been
-sold, from an index with an entry for every line of every order, and each day's takings, from
-totals the database keeps as orders are placed. You'll also see how big a table can sensibly
+new ones: a scan that stops early, and an index of only some of the rows. The stock page
+learns how many of each product have been sold, and each day's takings, both from totals the
+database keeps as orders are placed. You'll also see how big a table can sensibly
 get, and what grows with it.
 
 ::: note
-This chapter adds a table and an index, and a field to `Order`, so start its shop with
-`./run.sh --fresh`.
+This chapter adds a table, an index and two totals, and a field to `Order`, so start its
+shop with `./run.sh --fresh`. Chapter 14 shows how to make changes like these while the shop
+runs, without losing anything.
 :::
 
 ## Indexes and Ranges
@@ -25,9 +26,9 @@ Two facts about scans matter from here on:
 
 - **A scan reads its whole range.** `range_by(ProductIndex::price_pence, ..)` reads every
   product, even if the page only shows four.
-- **A scan in a transaction covers its whole range** (Chapter 6): any write to a row in it
-  makes the transaction conflict. Reads made with `read` are never checked, so they never
-  conflict.
+- **A scan in a transaction covers its whole table** (Chapter 6): any write to that table, in
+  the range it read or not, makes the transaction conflict. Reads made with `read` are never
+  checked, so they never conflict.
 
 ## Pagination
 
@@ -61,7 +62,8 @@ page:
 ```
 
 1. The part of the index after the last page's last product (see below).
-2. The page, and one more.
+2. The page, and one more, each then made a `Stock` (Chapter 6), so the page can say how
+   many are left to buy. Only these products' totals are read.
 3. If the one more is there, so is a next page.
 
 Where does the next page start? Not at a row number: rows come and go between page views,
@@ -96,9 +98,10 @@ product appears exactly once:
 ```
 
 ::: note
-`first_n_by` reads only the rows it returns, but in a transaction it still covers the
-whole range it was given, as a full scan would. The rows after the page are what made the
-page end where it did, so a write to them must conflict too.
+`first_n_by` reads only the rows it returns, and in a transaction it conflicts only with a
+write that would change them: to one of those rows, or one that puts another row among
+them. A write further on doesn't matter. (A page of more than a hundred rows, or one read
+after the transaction has written to the same table, counts as a scan.)
 
 Among rows that share a key, `after` steps over the index entries before it, though it
 doesn't read their rows. That's nothing for a few products at one price, but worth knowing if
@@ -146,59 +149,149 @@ let newest = tx.last_n_by(hers, monday.., 20)?;
 An index costs a little on every write, so add one for a page that needs it, not in case one
 might.
 
-## Many Entries per Row: What's Been Sold
+## Asking in SQL: the Console Writes the Rust
+
+If you know SQL, you'll often know the query you want before you know which of these methods
+reads it. The console (Chapter 3) takes a small SQL-like language\index{console!queries} and
+answers in three ways: `select` shows the rows, `explain` says how it reads them, and `rust`
+writes the Rust that reads them, ready to paste. Keywords are in capitals, and strings take
+double quotes. Here is the catalogue's first page, as someone new to the shop might ask for
+it:
+
+```console
+shop> select name, price_pence FROM Product WHERE NOT discontinued ORDER BY price_pence LIMIT 4
+name                       price_pence
+-------------------------  -----------
+Linen tea towel            900
+Baking at Home             1800
+Glass teapot with infuser  1950
+The Bread Book             2200
+
+4 rows
+
+note: this reads every Product: no term uses a key. Add `#[index]` to `discontinued`, or allow it with `#[allow(deprecated)]`
+```
+
+The rows are right, but the note says what they cost: no index has products in order of price
+any more, so this reads every product, then sorts them. `rust` writes it out, with a `{want}`
+for a value the code will supply:
+
+```console
+shop> rust FROM Product WHERE NOT discontinued ORDER BY price_pence LIMIT {want}
+use haplak::db::{Error, Tx};
+
+// Note: this reads every Product: no term uses a key. Add `#[index]` to `discontinued`
+/// FROM Product WHERE NOT discontinued ORDER BY price_pence LIMIT {want}
+/// Reads: every row; filter NOT discontinued; sort by price_pence; limit {want}.
+pub fn query(tx: &mut Tx<'_>, want: usize) -> Result<Vec<Product>, Error> {
+    let mut out: Vec<Product> = Vec::new();
+    for product in tx.all::<Product>()? {
+        if product.discontinued {
+            continue;
+        }
+        out.push(product);
+    }
+    out.sort_by(|a, b| a.price_pence.cmp(&b.price_pence).then_with(|| a.id.cmp(&b.id)));
+    out.truncate(want);
+    Ok(out)
+}
+```
+
+That's a full scan, a filter and a sort, written out where you can see them. The index
+built for this page is made by a function, so a query names it with `USE INDEX`, and then it's
+the page as the shop reads it:
+
+```console
+shop> rust FROM Product USE INDEX (on_sale) LIMIT {want}
+use haplak::db::{Error, Tx};
+
+/// FROM Product USE INDEX (on_sale) LIMIT {want}
+/// Reads: index on_sale (all); limit {want}.
+pub fn query(tx: &mut Tx<'_>, want: usize) -> Result<Vec<Product>, Error> {
+    let out = tx.first_n_by(ProductIndex::on_sale, .., want)?;
+    Ok(out)
+}
+```
+
+A customer's newest orders, `FROM Order WHERE customer = {me} ORDER BY id DESC LIMIT 20`,
+come out as Chapter 9's read: `last_n_by` on one customer's part of the `customer` index. In
+`select` and `explain`, values are written out (`customer = 1`), as there's no code to supply
+them. A query can also `JOIN` one model to another through a reference, and the console
+writes the lookups for each row. If you'd rather keep the SQL in your code, Appendix G
+shows `query!`, which checks the same language as the shop compiles and reads as this Rust
+does.
+
+### Asking a View
+
+`Stock` (Chapter 6) can be asked in the same way, its own fields beside the product's. The
+staff might want what's nearly sold out, whatever the shelves say:
+
+```console
+shop> select name, stock, held, available FROM Stock WHERE available < 5
+name                           stock  held  available
+-----------------------------  -----  ----  ---------
+Brown Betty teapot, four cups  6      2     4
+Brown Betty teapot, six cups   4      0     4
+Cast-iron kettle               2      0     2
+Baking at Home                 1      1     0
+The Bread Book                 3      0     3
+
+5 rows
+
+note: this reads every Product: `available` is worked out for each as it's read, so no index finds it. Add a term on one of Product's keys, or allow it with `#[allow(deprecated)]`
+```
+
+The note is the price of a value that's never stored. The view's rows are found by the
+product's keys and indexes, and only then are `held` and `available` worked out, for the rows
+that were found. So give a query on a view a term that an index can use, when the table is
+large, and let the view's own fields narrow down what it finds.
+
+## What's Been Sold: Another Total
 
 The stock page now shows, beside each product, how many have been sold. The orders know:
-each line of an order names its product with a `Ref` (Chapter 9). Reading every order for
-every product would read the whole orders table once per product. But the database already
-indexes every reference, under its path (Chapter 6), and `lines.product` has an entry for
-each line: an order of a teapot and two towels has two entries, one under each product's
-id. Such a *multi-valued index*\index{multi-valued index}
-finds the orders naming a product by reading only those.
+each of their lines names its product, and says how many (Chapter 9). Reading the lines
+of every product, whenever the page is drawn, would read every order the shop has ever
+taken. But this is the question Chapter 6 asked of the baskets, how many of each product
+their lines hold, and it has the same answer: the database keeps the total. `OrderLine` asks
+for it, as `BasketLine` does:
 
-`tx.belonging_to` reads it:
-
-```{.rust include="ch11/src/pages/stock.rs" anchor="sold"}
+```{.rust include="ch11/src/models/order.rs" anchor="order"}
 ```
 
-1. The orders naming this product. `Order` names a `Product` in one field only,
-   `lines.product`, so `belonging_to` knows which index to read.
-2. How many of it those orders bought, which is pure:
+`#[sum(by = product)]`\index{sum} on a line's `quantity` keeps one total for each product, and
+the view of a product takes it as one more field:
 
-```{.rust include="ch11/src/core/stock.rs" anchor="sold"}
+```{.rust include="ch11/src/models/stock.rs" anchor="stock"}
 ```
 
-If `Order` named products in two fields (its lines, and a free gift, say), `belonging_to` couldn't
-choose between them. It fails with `Error::AmbiguousReference`, naming both, and `all_by`, given the index
-you mean, says which.
+1. The new total: how many of this product the order lines hold. It's a `u64`, wider than
+   the `quantity` it adds up, since a shop sells far more over the years than it ever has in
+   stock.
 
-The page watches the orders as well as the products, so an order placed on any node redraws
-it:
+That's all the stock page needs. It already reads and watches `Stock`, so its template shows
+`p.sold`, and an order placed on any node redraws it. No index was added, no loop adds
+anything up, and the page costs the same after a million orders as after one:
 
 ```{.rust include="ch11/tests/sold.rs" anchor="sold"}
 ```
 
-This reads one index range per product, and every order in it: fine for a shop's stock page,
-but a shop with thousands of products and millions of orders would keep a running count
-instead, in a row of its own, updated in the transaction that places each order. (A sum, next,
-adds up one value per row, so it can't count each line's quantity under its own product.)
+This is what a table for the lines buys. Had each order kept its lines as a list inside its
+own row, the database would have seen one value where there are several numbers, and could
+have totalled none of them.
 
 ## Adding Up: Each Day's Takings
 
 The stock page also shows the last week's takings: what each day's orders came to. Adding up
 the orders whenever the page is drawn would read every order of the week, and a page showing
-a year would read a year's. Instead, the database keeps the totals (as SQL's `SUM`\index{sum}
-would work them out), changing them as each order is written. `Order` asks for them:
-
-```{.rust include="ch11/src/models/order.rs" anchor="order"}
-```
-
-`#[sum(by = placed_on)]` on `total_pence` keeps a total of the orders' `total_pence` for each
-key of the index `placed_on`: one total for each day. The day is a field of its own, as an
-index key, like everything a transaction writes, is decided before the transaction commits
-(`placed_at` is filled in only as the cluster agrees to the order). The checkout gives it the
-day it already reads from the cluster's clock to check the card. A plain `#[sum]` keeps one
-total for the whole table, and a field can have both.
+a year would read a year's. Instead, the database keeps the totals (as SQL's `SUM` would
+work them out), changing them as each order is written. `Order` asks for them, in the
+listing above: `#[sum(by = placed_on)]` on `total_pence` keeps a total of the orders'
+`total_pence` for each key of the index `placed_on`, one for each day. (A line's
+`by = product` is the same thing: a reference is an index too.) The day is a field of its
+own, as an index key, like everything a transaction writes, is decided before the
+transaction commits (`placed_at` is filled in only as the cluster agrees to the order). The
+checkout gives it the day it already reads from the cluster's clock to check the card. A
+plain `#[sum]` keeps one total for the whole table, and a field can have both.
 
 Each sum gets a constant in `OrderSum`, named after its field and its index:
 `OrderSum::total_pence_by_placed_on`. `tx.sums_by` reads the totals for a range of days:
@@ -212,12 +305,12 @@ Each sum gets a constant in `OrderSum`, named after its field and its index:
 
 A total is of the next wider type than its field, of the same signedness: `total_pence` is a
 `u64`, so its totals are `u128`s, which no number of orders could fill. A `u32`'s totals are
-`u64`s, and an `i16`'s are `i32`s. A `u128` or an `i128` has nothing wider, so its totals are
-of its own type. Where a total could pass what its type holds (a `u16` total of `u8`s fills
-after a few hundred rows), the database refuses the write that would take it there, on every
-node, so a total is always right: the write fails with `Error::SumOverflow`, naming the sum. Floats can't be summed: their total would depend on the
-order they were added in, which differs between nodes (keep money in whole pence, as the shop
-does).
+`u64`s, and an `i16`'s are `i32`s. A `u128` or an `i128` has nothing wider, so its totals
+are of its own type. Where a total could pass what its type holds (a `u16` total of `u8`s
+fills after a few hundred rows), the database refuses the write that would take it there, on
+every node, so a total is always right: the write fails with `Error::SumOverflow`, naming
+the sum. Floats can't be summed: their total would depend on the order they were added in,
+which differs between nodes (keep money in whole pence, as the shop does).
 
 Reading a sum costs the same however many orders there are, and orders placed at once on
 different nodes don't conflict over the total they all add to: the database adds each in as
@@ -247,11 +340,12 @@ page and each transaction reads:
   page reads every product, which is fine for hundreds; Chapter 14 gives it an index.
 - **So does adding up, with a sum.** `sum`, `sum_by` and `sums_by` read totals the database
   keeps ("Adding Up: Each Day's Takings"), not the rows they add up.
-- **A transaction that scans a large range conflicts with writes anywhere in it.** A page
-  (`first_n_by`, `last_n_by`, `first_by` and `last_by`) is a narrow read: it conflicts only
-  with a write that would change what it returned. A full `range`, or `all`, conflicts with
-  a write anywhere in its range: keep those small in a transaction that writes, or read with
-  `read` first and write only what you decided.
+- **A transaction that scans a range conflicts with any write to its table.** A `range`, a
+  `range_by` or `all` does, however small the range: in a transaction that writes, keep them
+  to tables that seldom change, or read with `read` first and write only what you decided. A
+  page (`first_n_by`, `last_n_by`, `first_by` and `last_by`) is a narrow read: it conflicts
+  only with a write that would change what it returned. So are the rows with one key in an
+  index (`all_by`, `belonging_to`), if there are fewer than a hundred.
 
 Chapter 20 shows how to measure a cluster's disk use and start-up time as its tables grow.
 
@@ -259,20 +353,19 @@ Chapter 20 shows how to measure a cluster's disk use and start-up time as its ta
 
 A search box should find "Brown Betty teapot" from "tea", or from "brown tea". The shop
 builds its own index for that: a table with a row for each word of each product, whose key
-is the word and then the product's id:
+is the word and then the product:
 
 ```{.rust include="ch11/src/models/word.rs" anchor="word"}
 ```
 
-The key is in two parts, with no id of its own. These rows are only ever found by their
-words, and nothing refers to one, so a surrogate key would be a number nobody asked for, and
-the pair would need a unique index beside it. (It's a *join table*, in the terms of Rails
-and Ecto, where such a table usually has no `id` either.)
+The key is in two parts, like a basket line's, with no id of its own. These rows are only ever
+found by their words or their product, and nothing refers to one, so a surrogate key would be
+a number nobody asked for, and the pair would need a unique index beside it. (It's a *join
+table*, in the terms of Rails and Ecto, where such a table usually has no `id` either.)
 
-The id in each key names a product, but it's a plain `u64`, not a `Ref`: the one key
-naming one of the shop's own rows that isn't checked. These rows are made from the product,
-in the transactions that write it, so they can't name a product that isn't there, and a
-check would cost an index and a lookup on every write for nothing.
+The word comes first in the key, since that's what a search knows. The product is a `Ref`
+like any other, so every node checks it, and it has an index of its own, which finds the
+words a product has now when the product changes.
 
 Because keys are in order, the rows for every word beginning "tea" (`tea`, `teapot`,
 `teaspoon`) are side by side, from `("tea", 0)` up to, but not including, `("teb", 0)`.
@@ -282,24 +375,33 @@ Finding the words and the range is pure:
 ```
 
 An index you build yourself must never disagree with what it indexes. So it's kept in the
-same transactions that write the products: seeding indexes each product as it inserts it,
-the product form's routes index a new product and *re*index a changed one, and the index
-changes if and only if the product does:
+same transactions that write the products: seeding indexes each product as it inserts it, the
+product form indexes the one it adds or changes, and the index changes if and only if the
+product does:
 
 ```{.rust include="ch11/src/search.rs" anchor="index"}
 ```
 
-A discontinued product (Chapter 8) has no words, so discontinuing one reindexes it, in the
-same transaction, and it's no longer found; bringing it back puts its words back.
+1. A word it had, and no longer does. A row's key is the fields of its key, in order, as a
+   tuple.
+2. A word it didn't have. Words that haven't changed are left alone, so an edit to a price
+   writes nothing here.
+
+A discontinued product (Chapter 8) has no words, so discontinuing one takes it out of the
+index, in the same transaction, and it's no longer found; bringing it back puts its words
+back.
 
 Searching scans each word's range and keeps the products found for every word:
 
 ```{.rust include="ch11/src/search.rs" anchor="find"}
 ```
 
-1. Every key starting with this word: a range scan of the index.
+1. Every key starting with this word: a range scan of the index. Ids start at 1, so an id of 0
+   comes before every product with the same word.
 2. Only the products found for every word so far: "brown tea" finds the Brown Betty
    teapots, not every teapot and everything brown.
+3. A word's product is always there, since every node checks the reference, so `follow` needs
+   no `if`.
 
 The search page runs it as the customer types. Its input sends `search` as it changes; the
 page patches its own URL to `/search?q=...`, and `handle_params` reads the query from
@@ -331,12 +433,11 @@ Keys in order, and scans over ranges of them, do most of the work of finding thi
 catalogue page is a scan that stops (`first_n_by`), started after the last row shown (`after`,
 given its key and its id) rather than at a row number, so that ties across pages are neither
 skipped nor repeated; `last_n_by` is the same from the other end. An index can be of what a
-function makes of a row, and leave some rows out. Reading a page or a row costs the same whatever a table's size;
-reading a whole table grows with it. An index can hold many entries for one row, one for each
-line of an order, so the orders naming a product are found without reading the rest. A sum
-keeps a total of a field, for the whole table or for each key of an index, as rows are
-written, so the takings of each day are read without reading the orders. Search
-is a table of words the shop keeps itself, in
-the same transactions that write the products, and a prefix of a word is a range of keys.
+function makes of a row, and leave some rows out. Reading a page or a row costs the same
+whatever a table's size; reading a whole table grows with it. A sum keeps a total of a field,
+for the whole table or for each key of an index, as rows are written, so each product's sales
+and each day's takings are read without reading the orders. Search is a table of words the
+shop keeps itself, in the same transactions that write the products, and a prefix of a word
+is a range of keys.
 
 In the next chapter, products get pictures: files kept beside the log, on every node.

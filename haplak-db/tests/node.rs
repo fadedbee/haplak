@@ -109,7 +109,7 @@ fn crash_child() {
             let db = db.clone();
             s.spawn(move || {
                 let mut rng = Rng(round as u64 * 31 + w);
-                for n in 0.. {
+                for n in 0..=u64::MAX {
                     let program: Vec<Op> = (0..1 + rng.below(3)).map(|_| rng.op()).collect();
                     let Ok(snap) = db.snapshot() else { continue };
                     if let Ok(Some(e)) = run(&program, &snap) {

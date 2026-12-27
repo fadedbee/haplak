@@ -8,31 +8,41 @@ and for how long. You'll also be plain with them, and with yourself, about what 
 can't reach.
 
 ::: note
-`Order` has a new field, and its `customer` may now be none, so start this chapter's shop
-with `./run.sh --fresh`.
+There's a new table, and an order's `customer` may now be none, so start this chapter's shop
+with `./run.sh --fresh`. The next chapter shows how to make changes like these while the
+shop runs, without losing anything.
 :::
 
 ## Personal Data in Ordinary Fields
 
-Orders now have a delivery address. It's an ordinary field, read and written like any other:
+Orders now have a delivery address. Its parts are ordinary fields, read and written like any
+other, in a table of their own:
 
 ```{.rust include="ch13/src/models/order.rs" anchor="order"}
 ```
 
-It's an `Option` so that it can be deleted (set to `None`) while the order stays. Its
-`#[export(skip)]` keeps it out of the exports of Chapter 15: a copy of the shop's data made
-for reporting has no need of where each customer lives. Only a backup, which must restore
-everything, includes it. `customer` becomes an `Option` too, an `Option<Ref<User>>`, for the
-same reason: forgetting a customer sets it to `None`, and the order stays. An order with no
+An address is four values, so it can't be one field of an order (Chapter 6). It could be four
+fields, but they'd come and go together: all four would have to be `Option`s, and nothing
+would stop an order from having a street and no town. As a row of its own, a `Delivery` is
+all there or not there at all, and it can be deleted while the order stays. Its key is the
+order it's for, so an order has one at most, and it needs no id of its own.
+
+The `#[export(skip)]` on each part keeps it out of the exports of Chapter 15: a copy of the
+shop's data made for reporting has no need of where each customer lives. Only a backup, which
+must restore everything, includes them. An order's `customer` becomes an `Option`, an
+`Option<Ref<User>>`, for the same reason the address can go: forgetting a customer sets it to
+`None`, and the order stays. An order with no
 customer isn't in the reference's index at all. It's still a *checked
 reference*:\index{checked reference} the database makes sure it always names a user who
-exists. But removing that user no longer has to be refused: an `Option<Ref>` at the top of a
-row is set to `None` instead, in the same transaction, with no attribute to say so.
+exists. But removing that user no longer has to be refused: an `Option<Ref>` is set to `None`
+instead, in the same transaction, with no attribute to say so.
 
 The checkout form asks for the address beside the email address and the card:
 
 ```{.rust include="ch13/src/core/checkout.rs" anchor="fields"}
 ```
+
+and the transaction that places the order adds its `Delivery`, as it adds its lines.
 
 ## Where a Deleted Value Lingers
 
@@ -135,7 +145,7 @@ Forgetting is one transaction:
 1. Admins are refused: a cluster must keep an admin, and another admin can take the rights
    away first.
 2. Each of their orders (found by their reference, `Id::of(&user)`, while it still names
-   them) loses its delivery address.
+   them) loses its delivery address: the row is deleted.
 3. Their account and everything haplak-auth keeps about them, with `remove_user`: the
    account, with its email address (every session ends, since a session names a user who no
    longer exists, and the name and the address are free for someone else), their
@@ -149,7 +159,7 @@ way for it to happen halfway. The orders stay, since a shop must keep its accoun
 without the customer: their `customer` becomes `None`, so a new customer who happens to
 choose the same username can't see them.
 
-Nothing in `forget` had to remember those references. `tx.remove` clears each checked
+Nothing in `forget` had to remember those references. `tx.delete` clears each checked
 reference to the row it removes (or refuses, below), and every node, applying a transaction,
 refuses one that would leave a checked reference naming a row that's gone: the same check
 everywhere, like a unique key's. So a model added next year with a checked reference to
@@ -158,16 +168,25 @@ refused, not leave it dangling.
 
 A `Ref` that isn't an `Option` keeps its row: removing the row fails with
 `Error::Referenced` (its `message()` tells a user how many rows refer to it), until they've
-gone or been changed. That's how a basket's or an order line's product works (Chapter 6),
-and an optional reference can ask for the same, with `#[reference(on_delete = "restrict")]`.
-A reference inside a `Vec` or a struct, like an order line's, is always refused, never
-cleared: there's no field in the row to set to `None`.
+gone or been changed. That's how a basket line's or an order line's product works (Chapter
+6), and an optional reference can ask for the same, with
+`#[reference(on_delete = "restrict")]`.
 
-Some rows are worth nothing without the row they name: a product's reviews, say, if the shop
-had them. Their reference can say `#[reference(on_delete = "cascade")]`, and then deleting
-the product deletes its reviews too, and whatever cascades from those, all in the one
-transaction. The shop has no such rows. An order isn't one: it must outlive the customer, so
-its reference is cleared instead.
+And some rows are worth nothing without the row they name, so their reference says
+`#[reference(on_delete = "cascade")]`: deleting the one deletes the other, and whatever
+cascades from that, all in the one transaction. A basket's lines are such rows, and so are an
+order's lines and its delivery. An order isn't one: it must outlive the customer, so its
+reference is cleared instead.
+
+So each reference in the shop answers one question, what should happen to this row when that
+one goes, in the place where the reference is declared:
+
+| When it goes | This row | Because |
+|:------------------|:-------------------|:-----------------------------------------------|
+| a basket | its lines go too | a line means nothing without its basket |
+| an order | its lines and delivery go too | they're parts of it |
+| a customer | their orders stay, with no customer | the shop must keep its accounts |
+| a product | refused, while a line names it | an order must say what was bought |
 
 ## Forgetting Their Emails Too
 
@@ -179,12 +198,13 @@ clears an email's address and text once it has been sent (or given up on).
 the same transaction; `remove_user` does it for you.
 
 This test places an order with a delivery address, forgets the customer, and checks, on
-another node, that the address is gone, the account too, and the order kept without them:
+another node, that the address is gone, the account too, and the order and its lines kept
+without them:
 
 ```{.rust include="ch13/tests/forgetting.rs" anchor="forget"}
 ```
 
-1. The order, read back on another node: no address.
+1. Read on another node: the order's one line, and no address.
 
 ## What Deleting Can't Reach
 

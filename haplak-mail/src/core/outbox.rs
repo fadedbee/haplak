@@ -1,4 +1,5 @@
-//! The outbox: every email is a row ([`Email`]), and where it stands.
+//! The outbox: every email is a row ([`Email`]), which says where it stands, and what it says
+//! is another ([`EmailContent`]).
 //!
 //! An email is **due** (a node may claim it) when it is queued, when its claim has expired
 //! ([`CLAIM`] after it was made, so a node that died holding it doesn't stop it), or when
@@ -11,12 +12,12 @@
 //! is by the cluster's clock (`db.now()`), and what has happened to it has the time the cluster
 //! agreed that.
 //!
-//! The content (address, subject, text) is cleared once the email is sent or dead, or when
-//! the person it is about is forgotten, so the row keeps only ids, nodes, times and outcomes,
-//! never an error text (a server may quote the address). Its old values leave the log as it
-//! is compacted.
+//! The content (address, subject, text) is deleted once the email is sent or dead, or when
+//! the person it is about is forgotten, so what stays is only ids, nodes, times and outcomes,
+//! never an error text (a server may quote the address). It leaves the log as that is
+//! compacted.
 
-use haplak_db::{AgreedTime, ClusterTime};
+use haplak_db::{AgreedTime, ClusterTime, Describe, Ref, Shape};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -33,16 +34,6 @@ pub fn backoff(attempt: u32) -> Duration {
     Duration::from_secs((60u64 << attempt.saturating_sub(1).min(20)).min(86_400))
 }
 
-/// What an email says, until it is sent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Content {
-    pub to: String,
-    pub subject: String,
-    pub text: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub html: Option<String>,
-}
-
 /// Why an email was given up on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,40 +46,82 @@ pub enum Dead {
     Forgotten,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+/// Where an email stands. What goes with each (which node, until when) is in the row's other
+/// fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     Queued,
-    /// Node `node` is sending it, until `until`.
-    Claimed { node: u16, until: ClusterTime },
-    /// Due again at `retry_at`.
-    Failed { retry_at: ClusterTime },
-    /// It went: the mail server's id for it, if it gave one.
-    Sent { at: AgreedTime, node: u16, provider_id: Option<String> },
-    Dead { at: AgreedTime, why: Dead },
+    /// `node` is sending it. Another may claim it at `due_at`, if it hasn't said how it went.
+    Claimed,
+    /// An attempt failed: due again at `due_at`.
+    Failed,
+    /// `node` sent it, at `done_at`.
+    Sent,
+    /// Given up on at `done_at`, for `why`.
+    Dead,
 }
 
-/// An email in the outbox.
-#[haplak_db::model(table_id = 65_100, version = 1)]
+/// Text to tools and exports: `queued`.
+impl Describe for State {
+    fn shape() -> Shape {
+        Shape::String
+    }
+}
+
+/// Text to tools and exports: `failures`.
+impl Describe for Dead {
+    fn shape() -> Shape {
+        Shape::String
+    }
+}
+
+/// An email in the outbox: what has happened to it. What it says is an [`EmailContent`], until
+/// it is sent, dead or forgotten.
+#[haplak_db::model(table_id = 65_100, version = 2)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Email {
     /// 32 hex digits, random.
     #[primary_key]
     pub id: String,
-    /// The address, subject and text, until it is sent, dead or forgotten. Personal data:
-    /// left out of exports but backups.
-    #[export(skip)]
-    pub content: Option<Content>,
     /// Whom it is about (a username, say), so that forgetting them clears it.
     #[index(optional)]
     pub about: Option<String>,
-    /// When it is next due, while it is not done: how the workers find it.
-    #[index(optional)]
-    pub due_at: Option<ClusterTime>,
     pub queued_at: AgreedTime,
     pub state: State,
     /// Claims made so far.
     pub attempts: u32,
+    /// When it is next due (a claim's end, or a failure's retry), while it is not done: how
+    /// the workers find it.
+    #[index(optional)]
+    pub due_at: Option<ClusterTime>,
+    /// The node sending it, or that sent it.
+    pub node: Option<u16>,
+    /// When it was sent, or given up on.
+    pub done_at: Option<AgreedTime>,
+    /// Why it was given up on, if it was.
+    pub why: Option<Dead>,
+    /// The mail server's id for it, once sent, if it gave one.
+    pub provider_id: Option<String>,
+}
+
+/// What an email says: a row while the email waits, deleted once it is sent, dead or
+/// forgotten. Personal data: left out of exports but backups.
+#[haplak_db::model(table_id = 65_101, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct EmailContent {
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub email: Ref<Email>,
+    #[export(skip)]
+    pub to: String,
+    #[export(skip)]
+    pub subject: String,
+    #[export(skip)]
+    pub text: String,
+    /// Shown where it can be.
+    #[export(skip)]
+    pub html: Option<String>,
 }
 
 /// The node that owns email `id`, of `nodes`.
@@ -99,18 +132,17 @@ pub fn owner(id: &str, nodes: usize) -> u16 {
 
 impl Email {
     /// A new email, due at once.
-    pub fn queued(id: String, content: Content, about: Option<String>, now: ClusterTime) -> Email {
-        Email { id, content: Some(content), about, due_at: Some(now), queued_at: AgreedTime::on_commit(), state: State::Queued, attempts: 0 }
+    pub fn queued(id: String, about: Option<String>, now: ClusterTime) -> Email {
+        Email { id, about, queued_at: AgreedTime::on_commit(), state: State::Queued, attempts: 0, due_at: Some(now), node: None, done_at: None, why: None, provider_id: None }
     }
 
-    fn set(&mut self, state: State) {
-        self.due_at = match &state {
-            State::Queued => self.due_at,
-            State::Claimed { until, .. } => Some(*until),
-            State::Failed { retry_at } => Some(*retry_at),
-            State::Sent { .. } | State::Dead { .. } => None,
-        };
-        self.state = state;
+    /// Given up on.
+    fn give_up(&mut self, why: Dead) {
+        self.state = State::Dead;
+        self.due_at = None;
+        self.node = None;
+        self.done_at = Some(AgreedTime::on_commit());
+        self.why = Some(why);
     }
 
     /// Whether any node may claim it at `now`.
@@ -126,37 +158,43 @@ impl Email {
     }
 
     pub fn claim(&mut self, node: u16, now: ClusterTime) {
+        self.state = State::Claimed;
         self.attempts += 1;
-        self.set(State::Claimed { node, until: now + CLAIM });
+        self.due_at = Some(now + CLAIM);
+        self.node = Some(node);
     }
 
     /// Whether node `node` holds the claim (so it may record the outcome).
     pub fn claimed_by(&self, node: u16) -> bool {
-        matches!(self.state, State::Claimed { node: n, .. } if n == node)
+        self.state == State::Claimed && self.node == Some(node)
     }
 
     pub fn sent(&mut self, node: u16, provider_id: Option<String>) {
-        self.set(State::Sent { at: AgreedTime::on_commit(), node, provider_id });
+        self.state = State::Sent;
+        self.due_at = None;
+        self.node = Some(node);
+        self.done_at = Some(AgreedTime::on_commit());
+        self.provider_id = provider_id;
     }
 
     /// A failed attempt: tried again after a backoff, or given up on.
     pub fn failed(&mut self, now: ClusterTime, permanent: bool) {
-        let at = AgreedTime::on_commit();
         if permanent {
-            self.set(State::Dead { at, why: Dead::Permanent });
+            self.give_up(Dead::Permanent);
         } else if self.attempts >= MAX_ATTEMPTS {
-            self.set(State::Dead { at, why: Dead::Failures });
+            self.give_up(Dead::Failures);
         } else {
-            self.set(State::Failed { retry_at: now + backoff(self.attempts) });
+            self.state = State::Failed;
+            self.due_at = Some(now + backoff(self.attempts));
+            self.node = None;
         }
     }
 
-    /// The person it is about is forgotten: its content is cleared, and if it hasn't gone,
-    /// it never will.
+    /// The person it is about is forgotten: if it hasn't gone, it never will. (Its content is
+    /// a row of its own, which goes too.)
     pub fn forgotten(&mut self) {
-        self.content = None;
-        if self.due_at.is_some() {
-            self.set(State::Dead { at: AgreedTime::on_commit(), why: Dead::Forgotten });
+        if !self.done() {
+            self.give_up(Dead::Forgotten);
         }
     }
 
@@ -175,12 +213,11 @@ mod tests {
     }
 
     fn dead(e: &Email, reason: Dead) -> bool {
-        matches!(e.state, State::Dead { why, .. } if why == reason)
+        e.state == State::Dead && e.why == Some(reason)
     }
 
     fn email(id: &str) -> Email {
-        let content = Content { to: "ann@example.com".into(), subject: "s".into(), text: "t".into(), html: None };
-        Email::queued(id.into(), content, None, at(1_000))
+        Email::queued(id.into(), None, at(1_000))
     }
 
     #[test]
@@ -202,7 +239,7 @@ mod tests {
         assert!(!e.due(at(1_999) + CLAIM));
         assert!(e.due(at(2_000) + CLAIM), "a dead node's claim expires");
         e.failed(at(3_000), false);
-        assert_eq!(e.state, State::Failed { retry_at: at(63_000) });
+        assert_eq!((e.state, e.due_at, e.node), (State::Failed, Some(at(63_000)), None));
         for _ in 1..MAX_ATTEMPTS {
             e.claim(0, at(10_000));
             e.failed(at(10_000), false);
@@ -220,8 +257,7 @@ mod tests {
         e.sent(0, Some("250 ok".into()));
         assert!(e.done());
         e.forgotten();
-        assert!(matches!(e.state, State::Sent { .. }), "a sent email stays sent");
-        assert_eq!(e.content, None);
+        assert_eq!((e.state, e.node, e.why), (State::Sent, Some(0), None), "a sent email stays sent");
         let mut f = email("def");
         f.forgotten();
         assert!(dead(&f, Dead::Forgotten));

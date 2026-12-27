@@ -57,9 +57,14 @@ trait Server {
     fn create(&self, db: &str);
     /// Runs a file against a database: its output, or its error.
     fn run_file(&self, db: &str, file: &std::path::Path) -> Output;
-    /// A table's rows, in key order, as text.
+    /// A table's rows, in key order (`key`: its columns, separated by commas), as text.
     fn rows(&self, db: &str, table: &str, key: &str) -> String;
     fn format(&self) -> Format;
+}
+
+/// `a,b` as `"a", "b"`, quoted with `q`.
+fn order_by(key: &str, q: char) -> String {
+    key.split(',').map(|k| format!("{q}{}{q}", k.trim())).collect::<Vec<_>>().join(", ")
 }
 
 struct MariaDb(Container);
@@ -80,7 +85,7 @@ impl Server for MariaDb {
         self.client().arg(db).stdin(std::fs::File::open(file).unwrap()).output().unwrap()
     }
     fn rows(&self, db: &str, table: &str, key: &str) -> String {
-        ok(self.client().args(["-N", "-B", db, "-e", &format!("SELECT * FROM `{table}` ORDER BY `{key}`")]).output().unwrap(), "select")
+        ok(self.client().args(["-N", "-B", db, "-e", &format!("SELECT * FROM `{table}` ORDER BY {}", order_by(key, '`'))]).output().unwrap(), "select")
     }
     fn format(&self) -> Format {
         Format::Mariadb
@@ -103,7 +108,7 @@ impl Server for Postgres {
         Command::new("psql").args([&self.url(db), "-q", "-f", file.to_str().unwrap()]).output().unwrap()
     }
     fn rows(&self, db: &str, table: &str, key: &str) -> String {
-        ok(Command::new("psql").args([&self.url(db), "-At", "-c", &format!("SELECT * FROM \"{table}\" ORDER BY \"{key}\"")]).output().unwrap(), "select")
+        ok(Command::new("psql").args([&self.url(db), "-At", "-c", &format!("SELECT * FROM \"{table}\" ORDER BY {}", order_by(key, '"'))]).output().unwrap(), "select")
     }
     fn format(&self) -> Format {
         Format::Postgres
@@ -318,4 +323,55 @@ fn mariadb_serial_keys_load() {
 #[ignore]
 fn postgres_serial_keys_load() {
     serial_keys_load(&postgres());
+}
+
+/// A key of two references, and references to it, load as columns with foreign keys over
+/// them: a change deleting a basket (its lines going with it, a note on one of them too, and
+/// another note's gift forgotten) applies, twice, to give what a later snapshot does, and the
+/// keys refuse a note on a line that isn't there.
+fn keys_of_several_fields_hold(server: &dyn Server) {
+    use common::baskets::{self, Basket};
+    let dir = temp_dir(&format!("lines-{:?}", server.format()));
+    let db: Database = open(&dir, free_port(), baskets::models());
+    let opts = ExportOptions::new(server.format());
+    db.write(baskets::fill).unwrap();
+    let (first, a) = export(&dir, "a.sql", |w| haplak_export::snapshot(&db, &opts, w));
+    db.write(|tx| tx.delete::<Basket, _>("bob")).unwrap();
+    let (changes, _) = export(&dir, "changes.sql", |w| haplak_export::changes(&db, a, &opts, w));
+    let (later, _) = export(&dir, "b.sql", |w| haplak_export::snapshot(&db, &opts, w));
+
+    server.create("shop_lines");
+    ok(server.run_file("shop_lines", &first), "load the first snapshot");
+    assert_eq!(server.rows("shop_lines", "note", "id").split(|c: char| c.is_whitespace() || c == '|').filter(|s| !s.is_empty()).collect::<Vec<_>>(), ["1", "ann", "teapot", "bob", "teapot", "wrap", "it"]);
+    ok(server.run_file("shop_lines", &changes), "apply the changes");
+    ok(server.run_file("shop_lines", &changes), "apply the changes again");
+    server.create("fresh");
+    ok(server.run_file("fresh", &later), "load the later snapshot");
+    for (table, key) in [("basket", "id"), ("item", "code"), ("line", "basket,item"), ("note", "id")] {
+        assert_eq!(server.rows("shop_lines", table, key), server.rows("fresh", table, key), "{table}");
+    }
+    assert!(!server.rows("shop_lines", "line", "basket,item").contains("bob"));
+    let notes = server.rows("shop_lines", "note", "id");
+    assert!(!notes.contains("bob") && notes.contains("wrap it"), "the gift is forgotten, the note kept: {notes}");
+
+    let bad = dir.join("bad.sql");
+    let stop = if server.format() == Format::Postgres { "\\set ON_ERROR_STOP on\n" } else { "" };
+    std::fs::write(&bad, format!("{stop}INSERT INTO note (id, on_basket, on_item, text) VALUES (9, 'ann', 'kettle', 'x');\n")).unwrap();
+    let out = server.run_file("shop_lines", &bad);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.to_lowercase().contains("foreign key"), "{err}");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore]
+fn mariadb_keys_of_several_fields_hold() {
+    keys_of_several_fields_hold(&mariadb());
+}
+
+#[test]
+#[ignore]
+fn postgres_keys_of_several_fields_hold() {
+    keys_of_several_fields_hold(&postgres());
 }

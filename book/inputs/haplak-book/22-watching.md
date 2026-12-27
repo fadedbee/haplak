@@ -11,9 +11,9 @@ it; and at the errors any web app has, reported where you'll see them.
 ## The Status Page
 
 Every node knows how the cluster looks from where it stands: which nodes it has heard from,
-and how recently; which one is leading; how far it has got through the log; whether its clock
-agrees with the others'. `haplak::status` turns that into a page, for admins, and the shop adds
-it to its admin pages with one line:
+and how recently; which one is leading; how far it has got through the log; whether its
+clock agrees with the others'. `haplak::status` turns that into a page, for admins, and the
+shop adds it to its admin pages with one line:
 
 ```{.rust include="ch22/src/lib.rs" anchor="status"}
 ```
@@ -24,14 +24,15 @@ for admins), and lets only admins in, as haplak-auth's users page does. It shows
 - whether the node is **serving** (most nodes are up, and it has caught up), and if not, why;
 - the **cluster**'s name and size, and how many of its nodes are **functioning**, against the
   quorum it needs ("3 of 5 nodes functioning (a quorum is 3)"), flagged when too few are;
-- the **leader**, and how many changes the node has **applied** of those it knows were decided;
+- the **leader**, and how many changes the node has **applied** of those it knows were
+  decided;
 - the **log**: where it starts (after compaction, Chapter 20), its size, and how often it has
   been compacted;
 - the node's **clock**, against the cluster's (a node more than a minute out proposes nothing
   until its host's clock is set right, which it notices without a restart);
 - whether its database **agrees** with the other nodes' (below);
-- any **failing deadlines** (Chapter 10): which row, how often this node has tried it, and what
-  went wrong the last time;
+- any **failing deadlines** (Chapter 10): which row, how often this node has tried it, and
+  what went wrong the last time;
 - the files kept beside the log, and how long the node has been up;
 - with HTTPS, its **certificate**: the names it carries and how many days it has left,
   flagged with fewer than 14 (it's renewed with about 30 left, so fewer means renewing has
@@ -68,12 +69,18 @@ table's page shows its rows, the newest first, and finds others by key or by any
 as the console takes them: `2400..` in the `on_sale` index is every product still sold at £24 or
 more. A row's page shows its fields in full, with a link wherever one names another row, and
 links to the rows that may name it: from an order to its customer, and from a customer to
-their orders.
+their orders, or from an order to its lines, and from each line to its product.
 
-They only read, and only admins get in. Even so, an admin needn't see everything: a field marked
-`#[export(skip)]`, such as a user's `email` or an order's `delivery`, shows as `(hidden)`, and
-one marked `#[secret]`, such as `password_hash`, as `(secret)`. Nor can rows be looked up by
-an index of such a field, since trying addresses until one is found would show it.
+The view has a page too, listed as "Stock (a view of Product)": the products' rows, with
+what's held, available and sold beside each, worked out as the page is read. And under a
+table's rows are the totals the database keeps of it, such as `BasketLine`'s
+`quantity_by_product`.
+
+They only read, and only admins get in. Even so, an admin needn't see everything: a field
+marked `#[export(skip)]`, such as a user's `email` or a delivery's `street`, shows as
+`(hidden)`, and one marked `#[secret]`, such as `password_hash`, as `(secret)`. Nor can rows
+be looked up by an index of such a field, since trying addresses until one is found would
+show it.
 
 ```{.rust include="ch22/tests/watching.rs" anchor="data"}
 ```
@@ -127,11 +134,28 @@ haplak_digests_agree 1
 haplak_db_bytes 282624
 haplak_http_responses_total{class="2xx"} 2
 haplak_http_responses_total{class="5xx"} 0
+haplak_live_pages 1
+...
+haplak_live_page_rtt_seconds_count 1
+...
 ```
 
-These are the status page's figures as numbers, with the database's size and the HTTP
-responses the node has given, by class. The shop's code doesn't mention them: `haplak::App`
-serves `/metrics` beside `/up`, and counts every response.
+These are the status page's figures as numbers, with the database's size, the HTTP
+responses the node has given, by class, and its live pages. The shop's code doesn't mention
+them: `haplak::App` serves `/metrics` beside `/up`, and counts every response.
+
+Two of the live pages' figures answer questions the status page can't:
+
+- **How far away are the customers?** `haplak_live_page_rtt_seconds` is a histogram of the
+  round trips to visitors' browsers: the node pings each live page a second after it opens,
+  then every 30 seconds, and browsers answer by themselves. If many take 200 milliseconds or
+  more, a node nearer them would help (Chapter 20).
+- **Did pages move when a node went?** `haplak_live_pages_moved_total` counts the pages that
+  came back after losing their connection, by why (`lost`, `stopping` or `cannot-serve`, as
+  the page says) and by the name they came back at (`own`, a node's name, or a `fresh` one,
+  Chapter 20); `haplak_live_page_move_tries_total` counts their attempts. After a
+  deployment, the other nodes should count about as many `stopping` pages as the stopped node
+  had open. A page that never got back can't say so, so a shortfall is the sign to look for.
 
 `/metrics` answers only requests from the node's own machine; anyone else gets 404, as if it
 weren't there. So run the collector on each host (a Prometheus agent, or Grafana's, sending to
@@ -231,11 +255,11 @@ databases stopped at different slots differ too, so stop every node first.
 
 When a page panics, haplak-view catches it. A plain request gets an error page in the
 visitor's language, with status 500; a live page is reloaded, which mounts it afresh. Either
-way, the node carries on, and the panic becomes an *error report*: what went wrong and where in
-the code, the path asked for (never its query, which may hold a token), the route it matched,
-who was logged in, and the backtrace. Each report goes to the app's *reporter*. The shop's
-writes reports to the journal, each line tagged with its node, so `run.sh` shows them as that
-node's lines and `journalctl` finds them:
+way, the node carries on, and the panic becomes an *error report*: what went wrong and where
+in the code, the path asked for (never its query, which may hold a token), the route it
+matched, who was logged in, and the backtrace. Each report goes to the app's *reporter*. The
+shop's writes reports to the journal, each line tagged with its node, so `run.sh` shows them
+as that node's lines and `journalctl` finds them:
 
 ```{.rust include="ch22/src/lib.rs" anchor="reporter"}
 ```

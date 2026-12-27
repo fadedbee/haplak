@@ -8,7 +8,8 @@ it, how it's served so that browsers keep it for a year and never show a stale o
 the shop makes sure that what it serves as a picture really is one.
 
 ::: note
-`Product` has a new field, so start this chapter's shop with `./run.sh --fresh`.
+`Product` has a new field, so start this chapter's shop with `./run.sh --fresh`. Chapter 14
+shows how to add one while the shop runs, without losing anything.
 :::
 
 ## Files Beside the Log: Blobs
@@ -20,7 +21,8 @@ A product's picture is a field of its row, marked `#[blob]`:
 
 1. A *blob*\index{blob} isn't stored in the row, or in the log. The row holds the file's
    *commitment*, a hash of its contents, and the file itself is held beside the log by every
-   node, found by that hash.
+   node, found by that hash. So the field still holds one value, as every other field of the
+   shop's does.
 
 Two things follow. The log stays small: a transaction that sets a picture carries a few
 dozen bytes, not megabytes. And a file nothing needs any more doesn't stay on every disk for

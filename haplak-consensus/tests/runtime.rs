@@ -385,6 +385,50 @@ fn the_status_shows_the_cluster_from_one_node() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A command submitted without a quorum, which no quorum can decide, must not
+/// stop the cluster deciding once a quorum is back without the last nodes.
+/// (A returning node used to promise a floor, above the command's stamp, for
+/// the slot where the nodes left up held the command: it then refused the
+/// command, which they could neither get decided nor abandon as stale, so the
+/// slot waited for every node.)  The command is decided too, before the next.
+fn below_quorum_then_back(n: usize) {
+    let dir = temp_dir(&format!("below-quorum-{n}"));
+    let cfgs = configs(n, &dir, |_, cfg| cfg.timing = haplak_consensus::Timing::default());
+    let mut nodes: Vec<_> = cfgs.iter().map(|c| haplak_consensus::spawn(c.clone()).expect("node starts")).collect();
+    nodes[0].submit_wait("before", Duration::from_secs(10)).expect("committed");
+    // Down to one node short of a quorum: n0 (and n1, with five).
+    let up = n / 2;
+    for node in nodes.drain(up..).rev() {
+        node.shutdown().unwrap();
+    }
+    eventually(10, "node 0 sees no quorum", || !nodes[0].status().snapshot().quorum());
+    // Longer than the floor margin, so a returning node's floor would be
+    // above the command's stamp.
+    let alone = nodes[0].submit_wait_with_keyed("alone", Some("k-alone".into()), Vec::new(), Duration::from_secs(3));
+    assert!(alone.is_err(), "nothing is decided without a quorum: {alone:?}");
+    nodes.push(haplak_consensus::spawn(cfgs[up].clone()).expect("restarts"));
+    eventually(10, "node 0 sees a quorum again", || nodes[0].status().snapshot().quorum());
+    let started = Instant::now();
+    nodes[0].submit_wait("after", Duration::from_secs(10)).expect("committed by a bare quorum");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(nodes[0].log(), ["before", "alone", "after"]);
+    eventually(5, "every node up has the same log", || nodes.iter().all(|n| n.log() == ["before", "alone", "after"]));
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_command_tried_without_a_quorum_does_not_stop_the_cluster() {
+    below_quorum_then_back(3);
+}
+
+#[test]
+fn a_command_tried_without_a_quorum_does_not_stop_a_five_node_cluster() {
+    below_quorum_then_back(5);
+}
+
 /// An idle cluster's subscribers hear agreed time move on, from the floor
 /// promises every heartbeat carries, close behind true time and never
 /// ahead of it, encrypted or not.

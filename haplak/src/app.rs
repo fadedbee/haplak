@@ -13,9 +13,9 @@
 use crate::config::Config;
 use crate::core::security::Security;
 use crate::up;
-use crate::core::code::{NodeCode, every_node_knows};
+use crate::core::code::{KnownModel, KnownModelIndex, every_node_knows, to_say};
 use haplak_db::{ClusterTime, Database, Index, Migrated, Model, TableId, Models, Tx};
-use haplak_view::{Catalogue, ClientAddr, I18n, SessionCookie};
+use haplak_view::{Catalogue, ClientAddr, I18n, Leave, SessionCookie};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,17 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// before closing them.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
+/// How often a node judges whether it serves, for its DNS answer's order.
+const SERVING_EVERY: Duration = Duration::from_millis(500);
+
+/// How long a node may fail to serve (as `/up` judges) before it tells its live pages to leave
+/// it, so that a moment's lag doesn't send them away.
+pub const CANNOT_SERVE_FOR: Duration = Duration::from_secs(3);
+
+/// How long a stopping node waits for its live pages to leave, once told: they're told over two
+/// seconds, and most go at once.
+const LEAVE_GRACE: Duration = Duration::from_secs(3);
+
 type Migration = Arc<dyn Fn(&Database) -> Result<Migrated, haplak_db::Error> + Send + Sync>;
 
 /// What makes the users' config, once the node's own is known.
@@ -36,6 +47,9 @@ type Migration = Arc<dyn Fn(&Database) -> Result<Migrated, haplak_db::Error> + S
 type AuthFrom = Box<dyn Fn(&Config) -> Result<haplak_auth::AuthConfig, String> + Send + Sync>;
 
 type Deadline = Box<dyn FnOnce(&Arc<Database>) -> Result<(), haplak_db::Error> + Send>;
+
+/// Work for each node to do as it starts: see [`App::on_start`].
+type Start = Box<dyn FnOnce(&Context) -> Result<(), String> + Send>;
 
 /// An app: its models and messages, and how to build its pages. [`App::run`] serves it (or
 /// runs a subcommand) from the command line; [`App::start`] starts it from a [`Config`], for
@@ -51,6 +65,8 @@ pub struct App {
     migrations: Vec<(&'static str, TableId, u32, Migration)>,
     /// Each deadline's handler, to give the database once it is open.
     deadlines: Vec<Deadline>,
+    /// What to do as each node starts, in order, before the router.
+    starts: Vec<Start>,
     #[cfg(feature = "mail")]
     transport: Option<Arc<dyn haplak_mail::Transport>>,
     #[cfg(feature = "mail")]
@@ -88,8 +104,8 @@ fn settings_from<S: Settings>(app: &serde_json::Value) -> Result<S, String> {
     serde_json::from_value(app.clone()).map_err(|e| format!("the \"app\" settings: {e}"))
 }
 
-/// What an app's router is built from: the running node's database, users, messages and
-/// secrets.
+/// What an app's router, and its [`App::on_start`] work, are given: the running node's
+/// database, users, messages and secrets.
 #[derive(Clone)]
 pub struct Context {
     pub db: Arc<Database>,
@@ -104,6 +120,9 @@ pub struct Context {
     pub secret: Arc<[u8]>,
     /// This node's id.
     pub node: u16,
+    /// What this node is called on its pages ("Served by node0"): its peer's `name` in the
+    /// config, else its name in the cluster's DNS, `node0` by default.
+    pub node_name: String,
     pub config: Config,
     /// This node's certificate, with `tls` in the config: for protocols of the app's own, and
     /// to change its names.
@@ -137,6 +156,8 @@ pub struct Running {
     pub context: Context,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     servers: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+    /// Judging whether the node serves, until it stops.
+    serving: Option<tokio::task::JoinHandle<()>>,
     #[cfg(feature = "tls")]
     tls: Option<haplak_tls::Tls>,
     #[cfg(feature = "mail")]
@@ -156,6 +177,7 @@ impl App {
             auth: None,
             migrations: Vec::new(),
             deadlines: Vec::new(),
+            starts: Vec::new(),
             #[cfg(feature = "mail")]
             transport: None,
             #[cfg(feature = "mail")]
@@ -281,18 +303,33 @@ impl App {
     /// fn empty_basket(tx: &mut Tx, basket: Basket, now: ClusterTime) -> Result<(), Error> { .. }
     /// ```
     ///
-    /// A handler that needs the app's settings, or its messages, is given in the router
-    /// instead, with `ctx.db.on_deadline(..)`. Every `#[deadline]` needs one or the other: the
+    /// A handler that needs the app's settings, or its messages, is given in
+    /// [`App::on_start`] instead, with `ctx.db.on_deadline(..)`. Every `#[deadline]` needs one or the other: the
     /// app refuses to start without.
     pub fn on_deadline<M: Model>(mut self, index: Index<M, ClusterTime>, handler: impl Fn(&mut Tx, M, ClusterTime) -> Result<(), haplak_db::Error> + Send + Sync + 'static) -> App {
         self.deadlines.push(Box::new(move |db| db.on_deadline(index, handler)));
         self
     }
 
+    /// Work for each node to do as it starts, once its database is open and before its router
+    /// is built: filling an empty table, say, or scheduling a report. Every node runs it, each
+    /// time it starts, so it must do nothing if the work is done already (a transaction that
+    /// finds the table full, and writes nothing). An error stops the node from starting.
+    ///
+    /// ```ignore
+    /// haplak::App::new(models).on_start(|ctx| shop::seed(&ctx.db).map_err(|e| e.to_string()))
+    /// ```
+    ///
+    /// Given more than once, they run in the order given.
+    pub fn on_start(mut self, work: impl FnOnce(&Context) -> Result<(), String> + Send + 'static) -> App {
+        self.starts.push(Box::new(work));
+        self
+    }
+
     /// The app's models, with the enabled features' (`auth`'s users, `mail`'s outbox), and
     /// the framework's own (which code each node runs).
     pub fn models(&self) -> Result<Models, haplak_db::Error> {
-        let models = self.models.clone().define::<NodeCode>()?;
+        let models = self.models.clone().define::<KnownModel>()?;
         #[cfg(feature = "auth")]
         let models = haplak_auth::models(models)?;
         #[cfg(all(feature = "mail", not(feature = "auth")))]
@@ -326,8 +363,8 @@ impl App {
     }
 
     /// Starts the app from `config`: spawns the node, opens the database (waiting for a
-    /// quorum), starts the mail worker and the users, builds the router with `router`, adds
-    /// `/up`, and serves it. Returns once it serves.
+    /// quorum), starts the mail worker and the users, does the [`App::on_start`] work, builds
+    /// the router with `router`, adds `/up`, and serves it. Returns once it serves.
     pub async fn start(self, config: Config, router: impl FnOnce(&Context) -> Result<axum::Router, String>) -> Result<Running> {
         let secret: Arc<[u8]> = std::fs::read(&config.secret_file).map_err(|e| format!("{}: {e}", config.secret_file.display()))?.into();
         let models = self.models()?;
@@ -344,8 +381,18 @@ impl App {
         // and a node that gave up and exited would only hold the others back.
         wait_until_serving(&db, id).await?;
         // Which model versions this node's code knows, for migrations to wait on.
-        let code = NodeCode { node: id, models: known };
-        db.write_async(move |tx| tx.put(code.clone())).await?;
+        db.write_async(move |tx| {
+            let said = tx.all_by(KnownModelIndex::node, &id)?;
+            let (gone, new) = to_say(id, &known, &said);
+            for model in gone {
+                tx.delete::<KnownModel, _>(&(id, model))?;
+            }
+            for row in new {
+                tx.put(row)?;
+            }
+            Ok(())
+        })
+        .await?;
         let status = db.node().status().snapshot();
         if status.snapshots_installed > 0 {
             println!("n{id}: caught up from a snapshot of a peer's database (the log now starts at slot {})", status.log_base);
@@ -407,11 +454,20 @@ impl App {
         let auth = Arc::new(haplak_auth::Auth::new(db.clone(), sessions.clone(), &secret, auth_config).with_mail(i18n.clone()));
 
         let (shutdown, stopped) = tokio::sync::watch::channel(false);
+        // Whether a live page whose node has gone may move to another, and where.
+        let rehome = crate::core::rehome::rehome(&config.rehome.clone().unwrap_or_default(), cluster_names(&config).as_ref())?;
         // With `tls`, the certificate: ordered in the background, if the node has none yet.
+        // Pages that may move use fresh names under `live.<zone>`, so it carries those too.
         #[cfg(feature = "tls")]
         let tls = match &config.tls {
             Some(tls_config) => {
-                let tls = haplak_tls::start(tls_config.clone(), &config.node.clone().normalise()?, db.node())?;
+                let mut tls_config = tls_config.clone();
+                if let Some(name) = rehome.as_ref().and_then(crate::core::rehome::certificate_name)
+                    && !tls_config.names.contains(&name)
+                {
+                    tls_config.names.push(name);
+                }
+                let tls = haplak_tls::start(tls_config, &config.node.clone().normalise()?, db.node())?;
                 // For the status page, which shows its names and expiry.
                 #[cfg(feature = "auth")]
                 crate::status::note_certificate(&db, Arc::new(tls.handle()));
@@ -427,26 +483,45 @@ impl App {
             sessions,
             secret,
             node: id,
+            node_name: crate::core::naming::node_name(
+                id,
+                config.node.peers.iter().find(|p| p.id == id).and_then(|p| p.name.as_deref()),
+                dns_node_name(&config),
+            ),
             config: config.clone(),
             #[cfg(feature = "tls")]
             tls: tls.as_ref().map(haplak_tls::Tls::handle),
             services: crate::tcp::Services::new(stopped.clone()),
         };
-        // Deadlines: the app's own, then any its router gives. One with none would pass, and
-        // nothing would happen.
+        // haplak-view's error pages say which node drew them, as the app's layout does.
+        context.sessions.pages().set_node(context.node_name.clone());
+        if let Some(r) = &rehome {
+            context.sessions.pages().set_rehome(r.clone());
+        }
+        // Deadlines: the app's own, then any its start-up work or router gives. One with none
+        // would pass, and nothing would happen.
         for give in self.deadlines {
             give(&db)?;
+        }
+        for work in self.starts {
+            work(&context)?;
         }
         let routes = router(&context)?;
         if let Some(missing) = db.unhandled_deadlines().first() {
             let (model, field) = missing.split_once('.').unwrap_or((missing, ""));
-            return Err(format!("{missing} is a #[deadline], but nothing says what to do once it passes: add .on_deadline({model}Index::{field}, ..) to the App, or ctx.db.on_deadline(..) to its router").into());
+            return Err(format!("{missing} is a #[deadline], but nothing says what to do once it passes: add .on_deadline({model}Index::{field}, ..) to the App, or ctx.db.on_deadline(..) to its on_start or router").into());
         }
-        let security = Arc::new(self.security);
+        // A page moving to another node connects to names that aren't its own.
+        let mut security = self.security;
+        for source in rehome.iter().flat_map(|r| crate::core::rehome::connect_sources(r, https)) {
+            security = security.allow("connect-src", &source);
+        }
+        let security = Arc::new(security);
         // `/up` and `/metrics`, for operators and their tools, beside the app's own routes;
         // every response counted for `/metrics`.
         let counters = Arc::new(crate::metrics::Counters::default());
-        let operations = || up::router(db.clone()).merge(crate::metrics::router(db.clone(), config.db.path.clone(), counters.clone()));
+        let pages = context.sessions.pages().clone();
+        let operations = || up::router(db.clone()).merge(crate::metrics::router_with(db.clone(), config.db.path.clone(), counters.clone(), pages.clone()));
         let app = crate::metrics::counted(crate::serving::secured(routes.merge(operations()), security.clone(), https), counters.clone());
 
         // The users: migrated if need be, and the first user, an admin; the node that
@@ -499,17 +574,90 @@ impl App {
         } else {
             tokio::spawn(async move { axum::serve(listener, service).with_graceful_shutdown(stopped).await })
         });
+        // The cluster's DNS, as this node answers it, lists this node first while it serves (as
+        // `/up` judges), and last while it doesn't, so visitors are sent to one that does. Once
+        // it hasn't served for a few seconds, its live pages are told to leave, and new ones
+        // refused, until it serves again.
+        let serving = {
+            let (db, stopped, pages) = (db.clone(), stopping(), context.sessions.pages().clone());
+            tokio::spawn(async move {
+                tokio::pin!(stopped);
+                let mut every = tokio::time::interval(SERVING_EVERY);
+                let mut since: Option<tokio::time::Instant> = None;
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        _ = every.tick() => {
+                            let serves = up::health(&db).is_up();
+                            db.node().set_serving(serves);
+                            let now = tokio::time::Instant::now();
+                            since = if serves { None } else { since.or(Some(now)) };
+                            match since {
+                                Some(t) if now - t >= CANNOT_SERVE_FOR && pages.leaving().is_none() => pages.leave(Leave::CannotServe),
+                                None if pages.leaving() == Some(Leave::CannotServe) => pages.stay(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                // Stopping: last in the DNS from now on.
+                db.node().set_serving(false);
+            })
+        };
         Ok(Running {
             addr,
             https: https_addr,
             context,
             shutdown: Some(shutdown),
             servers,
+            serving: Some(serving),
             #[cfg(feature = "tls")]
             tls,
             #[cfg(feature = "mail")]
             mailer: Some(mailer),
         })
+    }
+}
+
+/// The cluster's names, from its DNS config (with `dns`), for pages moving between nodes.
+fn cluster_names(config: &Config) -> Option<crate::core::rehome::Names> {
+    #[cfg(feature = "dns")]
+    {
+        let dns = config.node.dns.as_ref()?;
+        let zone = dns.zone.trim_end_matches('.').to_ascii_lowercase();
+        let whole = |label: &str| format!("{}.{zone}", label.trim_end_matches('.').to_ascii_lowercase());
+        // By id: `node2.shop.example`, then the node's own name if it has one.
+        let mut nodes: Vec<Vec<String>> = vec![Vec::new(); config.node.peers.iter().map(|p| p.id as usize + 1).max().unwrap_or(0)];
+        for p in &config.node.peers {
+            nodes[p.id as usize] = std::iter::once(whole(&dns.node_name.replace("{id}", &p.id.to_string()))).chain(p.name.as_deref().map(whole)).collect();
+        }
+        #[cfg(feature = "tls")]
+        let tls = config.tls.as_ref().map(|t| (t.names.iter().map(|n| n.trim_end_matches('.').to_ascii_lowercase()).collect(), t.node_name));
+        #[cfg(not(feature = "tls"))]
+        let tls = None;
+        Some(crate::core::rehome::Names {
+            aliases: dns.aliases.iter().map(|a| whole(a)).collect(),
+            nodes,
+            live: whole(haplak_consensus::core::dns::zone::LIVE),
+            tls,
+            zone,
+        })
+    }
+    #[cfg(not(feature = "dns"))]
+    {
+        let _ = config;
+        None
+    }
+}
+
+/// The DNS config's node name (`node{id}`), with `dns`.
+fn dns_node_name(config: &Config) -> Option<&str> {
+    #[cfg(feature = "dns")]
+    return config.node.dns.as_ref().map(|d| d.node_name.as_str());
+    #[cfg(not(feature = "dns"))]
+    {
+        let _ = config;
+        None
     }
 }
 
@@ -532,13 +680,13 @@ async fn wait_until_serving(db: &Database, id: u16) -> Result<()> {
     }
 }
 
-/// Waits until every node has said its code knows `model` at `version` (see [`NodeCode`]),
+/// Waits until every node has said its code knows `model` at `version` (see [`KnownModel`]),
 /// saying once that it's waiting. False if the database stops first.
 fn wait_for_every_node(db: &Database, id: u16, name: &str, model: TableId, version: u32) -> bool {
     let nodes = db.node().cluster_size() as u16;
     let mut said = false;
     loop {
-        match db.read(haplak_db::Freshness::Local, |tx| tx.all::<NodeCode>()) {
+        match db.read(haplak_db::Freshness::Local, |tx| tx.all::<KnownModel>()) {
             Ok(rows) if every_node_knows(&rows, nodes, model, version) => return true,
             Ok(_) if !said => {
                 println!("n{id}: migrating {name} to version {version} once every node runs code that knows it");
@@ -576,13 +724,32 @@ impl Running {
         }
     }
 
-    /// Stops serving (waiting up to [`STOP_GRACE`] for open connections), then the mail
-    /// worker, then deadlines and the database (with a last durable commit), then the node, so a node
-    /// stopped in a test no longer takes part in the cluster.
+    /// Stops taking connections and lists the node last in the cluster's DNS; tells its live
+    /// pages to leave, so they carry on at another node, and waits for them to go; then stops
+    /// serving (waiting up to [`STOP_GRACE`] for open connections), then the mail worker, then
+    /// deadlines and the database (with a last durable commit), then the node, so a node stopped
+    /// in a test no longer takes part in the cluster.
     pub async fn stop(mut self) -> Result<()> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(true);
         }
+        if let Some(serving) = self.serving.take() {
+            let _ = serving.await;
+        }
+        let pages = self.context.sessions.pages();
+        // Pages that may move are sent to the nearest working nodes first: the others' DNS
+        // goes on naming this one until it has gone.
+        let go = match pages.rehome() {
+            Some(r) => {
+                let names = cluster_names(&self.context.config).map(|n| n.nodes).unwrap_or_default();
+                let status = self.context.db.node().status().snapshot();
+                let nodes: Vec<(u16, bool, Option<u64>)> = status.nodes.iter().map(|n| (n.id, n.functioning, n.rtt_min_us)).collect();
+                crate::core::rehome::go(self.context.node, &nodes, &names, r)
+            }
+            None => Vec::new(),
+        };
+        pages.leave_to(Leave::Stopping, go);
+        pages.closed(LEAVE_GRACE).await;
         for mut server in std::mem::take(&mut self.servers) {
             match tokio::time::timeout(STOP_GRACE, &mut server).await {
                 Ok(served) => served??,
@@ -608,5 +775,34 @@ impl Running {
         })
         .await??;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use haplak_db::Shape;
+
+    /// Whether a field of this shape holds one value, or none.
+    fn one_value(shape: &Shape) -> bool {
+        match shape {
+            Shape::Seq(_) | Shape::Map(..) | Shape::Tuple(_) | Shape::Json => false,
+            Shape::Option(inner) => one_value(inner),
+            Shape::Id { key, .. } => one_value(key),
+            _ => true,
+        }
+    }
+
+    /// An app's own tables may hold lists, but the framework's never do, so an app that keeps
+    /// its data in first normal form has a database that is.
+    #[test]
+    fn the_frameworks_own_tables_are_in_first_normal_form() {
+        let models = App::new(Models::new()).models().unwrap();
+        assert!(models.codecs().count() > 0);
+        for table in models.codecs() {
+            for field in &table.fields.fields {
+                assert!(one_value(&field.shape), "{}.{}: {:?}", table.name, field.name, field.shape);
+            }
+        }
     }
 }

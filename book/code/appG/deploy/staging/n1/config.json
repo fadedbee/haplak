@@ -1,0 +1,50 @@
+{
+  "base_url": "https://staging-kettle-and-crumb.example",
+  "db": {
+    "path": "/var/lib/haplak/staging-shop/staging-shop.redb"
+  },
+  "http": "127.0.0.1:43331",
+  "https": "127.0.0.1:43332",
+  "node": {
+    "cluster": "staging-shop",
+    "data_dir": "/var/lib/haplak/staging-shop/log",
+    "dns": {
+      "listen": [
+        "127.0.0.1:43333"
+      ],
+      "zone": "staging-kettle-and-crumb.example"
+    },
+    "encrypt": true,
+    "fsync": true,
+    "id": 1,
+    "peers": [
+      {
+        "addr": "192.0.2.10:43330",
+        "id": 0
+      },
+      {
+        "addr": "198.51.100.20:43330",
+        "id": 1
+      },
+      {
+        "addr": "203.0.113.30:43330",
+        "id": 2
+      }
+    ],
+    "quiet": true,
+    "secret_file": "/etc/haplak/staging-shop/node-secret"
+  },
+  "proxy_protocol": true,
+  "secret_file": "/etc/haplak/staging-shop/secret",
+  "tls": {
+    "agree_tos": true,
+    "contact": [
+      "mailto:ops@kettle-and-crumb.example"
+    ],
+    "directory": "https://acme-v02.api.letsencrypt.org/directory",
+    "names": [
+      "staging-kettle-and-crumb.example",
+      "www.staging-kettle-and-crumb.example"
+    ]
+  }
+}

@@ -2,6 +2,7 @@
 //! flag given on the command line overrides its field in the file; defaults never do.
 
 use crate::core::places;
+use crate::core::rehome::RehomeSetting;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,13 @@ pub struct Config {
     #[arg(long)]
     #[serde(default)]
     pub proxy_protocol: bool,
+    /// Whether a live page whose node has gone may move to another node: `auto` (with the
+    /// cluster's DNS and `tls`), `true` (with the cluster's DNS, with or without HTTPS),
+    /// `false`, or every node's HOST:PORT, separated by commas (a cluster on one machine; a
+    /// list in the file) [default: auto].
+    #[arg(long, value_name = "auto|true|false|HOST:PORT,...")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehome: Option<RehomeSetting>,
     /// Where emails go: without `smtp_host`, to each node's journal (standard error).
     #[cfg(feature = "mail")]
     #[command(flatten)]

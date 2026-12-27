@@ -1,5 +1,6 @@
 //! A product the shop sells.
 
+use super::BasketLineSum;
 use super::old::ProductV1;
 use crate::core::paths;
 use haplak::db::{AgreedTime, Blob};
@@ -24,9 +25,13 @@ pub struct Product {
     pub name: String,
     /// Its price, in pence.
     pub price_pence: u64,
-    /// How many the shop has.
+    // ANCHOR: stock
+    /// How many the shop has, on its shelves or in baskets: never fewer
+    /// than its basket lines hold.
+    #[at_least(BasketLineSum::quantity_by_product)]
     #[index] // <2>
     pub stock: u32,
+    // ANCHOR_END: stock
     pub description: String,
     /// Its picture: a file beside the log, on every node.
     #[blob]
@@ -35,8 +40,8 @@ pub struct Product {
     /// recorded it).
     #[index(optional)]
     pub added_at: Option<AgreedTime>, // <3>
-    /// No longer sold: set only when none is left, on the shelf or in a
-    /// basket. A product is never deleted, since orders name it.
+    /// No longer sold: set only when the shop has none left. A product is
+    /// never deleted, since orders name it.
     #[serde(default)]
     pub discontinued: bool,
 }

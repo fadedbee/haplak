@@ -367,6 +367,68 @@ window.HaplakHooks.Editor = {
 if nothing changed), to every hook's `handleEvent`. Load the app's script with `defer`, before
 or after the head's own tags: haplak-view's start script and the app's add to the same object.
 
+### 6b. Telling pages to leave
+
+A node that is stopping, or can't serve, can send its pages to another. `Live::pages()` (or
+`SessionCookie::pages()`: `Live::session_cookie` shares the cookie's, so whatever holds the
+cookie, `haplak::App` for one, needs nothing else from the app) is the node's `OpenPages`:
+
+- `pages.leave(Leave::Stopping)` (or `Leave::CannotServe`) sends each open page
+  `[null, null, "haplak", "leave", {"reason": "stopping"}]`, on a topic no channel has, then
+  closes its socket. The pages are told over two seconds, each at its own moment (a spread from
+  the golden ratio's sequence, `core::leave::delay`), so that the nodes taking them aren't sent
+  them all at once. The client connects again, as after any close; a browser holding more than
+  one address for the name goes to the next if this node's is refused.
+- Until `pages.stay()`, a new socket is refused with `503`.
+- `pages.closed(timeout)` waits until none is open; `pages.open()` counts them.
+
+haplak tells them to leave as a node stops, once its listener has closed, and after it has
+failed to serve (as `/up` judges) for three seconds.
+
+### 6c. Moving to another node
+
+Given a `Rehome` (`pages.set_rehome(..)`, which haplak calls from its `rehome` setting), a page
+whose node has gone can carry on at another, though the browser's copy of DNS still names the
+dead one:
+
+- **Where:** the page's first socket, and the first after a loss, uses the page's own name, as
+  before. If that fails, or hasn't opened within a second, the next uses a name never asked
+  for, `t<tenths of a second>.<live>` (`live` is `live.shop.example`, which the cluster's DNS
+  answers as the zone), so the lookup reaches the nodes, which know who is up. Each later one
+  uses another new name, with longer to open (1, 2, 4, then 8 s) and a random wait of up to
+  500 ms. A page told to leave tries `go` first (`pages.leave_to(Leave::Stopping, go)`: the
+  other nodes' names, nearest first). Without the cluster's DNS, `hosts` (every node's
+  address) are tried in turn, starting after the page's own, and `go` holds the other nodes'
+  addresses.
+- **The session:** the cookie is sent by the socket's address, so it doesn't reach another
+  name. The page carries a **ticket** instead (a `haplak-rehome` meta, renewed over the socket
+  every 5 minutes): the session's values, signed for sockets only, good for 10 minutes, sent in
+  `Sec-WebSocket-Protocol` (`base64url.bearer.phx.<ticket>`). A node answers such a socket with
+  the `phoenix` protocol, as a browser that offered protocols requires.
+- **The checks:** a socket whose `Host` differs from its page's (its `Origin`) is let in only
+  from the app's names (`names`, `hosts`, `nodes`) to a node's name, a fresh name or another of
+  them (`Rehome::admits`), never "anything in the zone", and only with a valid ticket. Its
+  `LiveContext::host` is the page's. A ticket for a different session from the page's (logged
+  in or out since) makes the page reload, through its own name.
+- **The script:** `app.js` gives the Phoenix client a `transport` (a documented option, so
+  `static/` is untouched) that opens each real WebSocket at the name chosen, sends the ticket
+  only to other names, and when the client closes it says so at once: the client otherwise
+  waits up to 1.5 s for a socket to finish closing, which a vanished node's never does.
+
+The app's Content Security Policy must allow the other names in `connect-src`, and its
+certificate must carry `*.<live>`: haplak does both.
+
+**Figures.** `OpenPages::figures()` gives what the node has counted, for haplak's `/metrics`:
+
+- **Round trips** to visitors' browsers, as a histogram: each socket is pinged a second after
+  it opens, then every 30 s, and the browser answers by itself, so the page needs no script.
+- **Sockets that came back** after their page lost one, by why (`lost`, `stopping`,
+  `cannot-serve`, as the script says in the socket's address, with how many attempts it took)
+  and by the name they came back at (`own`, `node`, `fresh`, `host` or another of the app's
+  `name`s). Only pages that may move say, so these count only with `Rehome`. A page that never
+  gets back can't say so: compare those that came back with the pages open on the node that
+  went (haplak's `haplak_live_pages`).
+
 ### 7. Refusals
 
 `mount` (or an `on_mount` check) can return `Refusal::Redirect(to)` (to log
@@ -450,6 +512,10 @@ protocol over real sockets, as the JavaScript client does. It:
 - sends what hooks send (`hook`), and keeps the events pushed to them (`take_events`);
 - uploads files (`upload`, or step by step: `choose`, `preflight`,
   `join_upload`, `send_chunk`, `progress`), as the client does;
+- waits to be told to leave (`told_to_leave`), and for its socket to close;
+- opens its socket at another name, with a ticket, as a page moving to another node does
+  (`connect_moved`, with the page's own ticket from `page_ticket`; `connect_back` for one
+  saying why it came back);
 - merges every diff exactly as the browser does.
 
 `http()` makes plain requests. The tests in `tests/` drive a small app this
@@ -476,6 +542,23 @@ cached for a year, and compressed), with a short start script
 `static/` are exactly as published upstream; change them only by replacing them with a new
 upstream release.
 `LIVEVIEW_VERSION` (sent on join) must match the served client.
+
+The start script is `src/app.js`. Beside starting the client, it **probes** the node: a node
+that has vanished (its host lost power, or its network) closes nothing, and the heartbeat
+notices only after 30 to 60 s, so the page pings at once when an event has had no answer for
+2 s, when the tab is shown again, and when the browser says it's back online. If nothing at
+all is heard within 2 s (any message counts, an upload's replies among them), it does as
+Phoenix does when a heartbeat goes unanswered: it closes the socket and connects again. The
+server answers heartbeats as they arrive, beside a busy handler, so a page doesn't leave a
+healthy node. `node haplak-view/tests/js/probes.mjs` tests the script with a stand-in socket
+and clock, and checks the real client has what it calls; `node haplak-view/tests/js/rehome.mjs`
+tests its moving (6c) the same way (neither is part of `cargo test`).
+
+An app's "Served by" line, given the class `haplak-served-by` (`SERVED_BY_CLASS`) in its layout,
+is dimmed while the page has lost its node, as the reconnecting notice shows. haplak-view's own
+error pages (an unknown path, a status from a route, a view's refusal) end with such a line,
+in its own words (`view-served-by`), once the node is named (`OpenPages::set_node`, which
+haplak calls as it starts).
 
 ## What is not done
 
@@ -510,6 +593,10 @@ upstream release.
 | `src/core/asset.rs`, `src/asset.rs` | assets: fingerprints, types, choosing an encoding; `Assets`, serving and compressing |
 | `src/core/error.rs`, `src/error.rs`, `src/panic.rs` | errors: which replies get a page, what it says, `Report`; `ErrorReporter`, `JournalReporter`, `MemoryReporter`; catching panics with a backtrace |
 | `src/session_cookie.rs` | `SessionCookie`, the signed session cookie |
+| `src/core/leave.rs`, `src/pages.rs` | telling pages to leave: the message and its spread; `OpenPages` |
+| `src/core/rehome.rs` | moving to another node: `Rehome`, the names a socket may arrive from and at, tickets |
+| `src/core/figures.rs` | the pages' figures for `/metrics`: round trips, and sockets that came back, by why and by name |
+| `src/app.js`, `tests/js/` | the start script (probes, moving), and its tests under Node.js |
 | `src/live_view.rs` | `LiveView`, `LiveContext`, `Mailbox`, `Refusal` |
 | `src/server.rs` | `Live` and `LiveSession`: HTTP render, layouts, socket, navigation, scripts |
 | `src/testing.rs` | `LiveClient` and `http` (the `testing` feature) |

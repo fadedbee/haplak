@@ -85,7 +85,11 @@ struct ConsoleArgs {
     /// Show the fields marked `#[export(skip)]` too (those marked `#[secret]` never are).
     #[arg(long)]
     show_hidden: bool,
-    /// One command to answer, such as `last 20 Order`, instead of a prompt.
+    /// Answer as JSON, for `jq` (only `log` can).
+    #[arg(long)]
+    json: bool,
+    /// One command to answer, such as `last 20 Order`, instead of a prompt. Quote a query
+    /// whole, so the shell keeps its quotes and `*`: `'select * FROM Order WHERE note = "gift"'`.
     #[arg(value_name = "COMMAND", allow_negative_numbers = true)]
     command: Vec<String>,
 }
@@ -180,7 +184,7 @@ fn command(app: App, router: impl FnOnce(&Context) -> Result<axum::Router, Strin
             Ok(())
         }
         Some(Cmd::ShowConfig) => {
-            let config = effective(settings, one("show-config")?, &matches)?;
+            let config = shown(effective(settings, one("show-config")?, &matches)?);
             println!("{}", serde_json::to_string_pretty(&config)?);
             Ok(())
         }
@@ -204,14 +208,21 @@ fn command(app: App, router: impl FnOnce(&Context) -> Result<axum::Router, Strin
         Some(Cmd::Console(args)) => {
             let config = Config::from_matches(one("console")?, &matches)?;
             let (models, file) = (app.models()?, File::open(&config.db.path)?);
-            let console = Console::new(&models, file.snapshot()).show_hidden(args.show_hidden);
+            let mut console = Console::new(&models, file.snapshot()).show_hidden(args.show_hidden).crate_path("haplak::db");
+            if let Some(dir) = &config.node.data_dir {
+                console = console.log_dir(dir);
+            }
             let mut out = std::io::stdout().lock();
             let done = if args.command.is_empty() {
                 let input = std::io::stdin().lock();
                 let prompt = input.is_terminal().then(|| format!("{bin}> "));
                 prompt_loop(&console, input, &mut out, prompt.as_deref())
             } else {
-                match parse(&typed(&args.command))? {
+                let mut words = args.command.clone();
+                if args.json {
+                    words.push("--json".into());
+                }
+                match parse(&typed(&words))? {
                     Some(command) => writeln!(out, "{}", console.answer(&command)?),
                     None => Ok(()),
                 }
@@ -243,6 +254,13 @@ fn command(app: App, router: impl FnOnce(&Context) -> Result<axum::Router, Strin
 
 /// The node's config: the file (if given), the flags given over it, and the app's settings
 /// (its `"app"` object, with the settings flags given over it, and their defaults).
+/// `config` as `show-config` prints it: with the defaults that are `None` until given (so that
+/// a flag's default doesn't override the file's value) filled in, as the node would take them.
+fn shown(mut config: Config) -> Config {
+    config.rehome.get_or_insert_with(Default::default);
+    config
+}
+
 fn effective(settings: Option<crate::app::SettingsType>, file: Option<&Path>, matches: &ArgMatches) -> Result<Config> {
     let mut config = Config::from_matches(file, matches)?;
     let Some(s) = settings else {
@@ -264,8 +282,13 @@ fn effective(settings: Option<crate::app::SettingsType>, file: Option<&Path>, ma
 }
 
 /// The console's command, from words the shell has taken the quotes off: one with spaces in it
-/// gets them back.
+/// gets them back. A query (`select`, `explain` or `rust`) is the rest of the line as written,
+/// so it is passed as it is.
 fn typed(words: &[String]) -> String {
+    let first = words.first().and_then(|w| w.split_whitespace().next()).unwrap_or_default().to_lowercase();
+    if ["select", "explain", "rust"].contains(&first.as_str()) {
+        return words.join(" ");
+    }
     let word = |w: &String| if w.contains(char::is_whitespace) && !w.contains('"') { format!("\"{w}\"") } else { w.clone() };
     words.iter().map(word).collect::<Vec<_>>().join(" ")
 }
@@ -309,14 +332,20 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
     let layout = haplak_config::dev_layout(&dev, &dir, args.cluster.as_deref().unwrap_or(bin));
     let configs = haplak_config::configs(&layout);
     let mut differ = Vec::new();
+    let mut upgrade = Vec::new();
     for (name, json) in &configs {
         // Every config is a node's config, or this would be a bug.
         serde_json::from_value::<Config>(json.clone()).map_err(|e| format!("{name}: {e}"))?;
         let path = args.dir.join(name);
         if let Ok(text) = std::fs::read_to_string(&path)
-            && serde_json::from_str::<serde_json::Value>(&text).ok().as_ref() != Some(json)
+            && let found = serde_json::from_str::<serde_json::Value>(&text).ok()
+            && found.as_ref() != Some(json)
         {
-            differ.push(path.display().to_string());
+            // Written before configs had `rehome`, and otherwise the same: it's added.
+            match found.map(|f| with_rehome(f, json)) {
+                Some(f) if f == *json => upgrade.push(path),
+                _ => differ.push(path.display().to_string()),
+            }
         }
     }
     if !differ.is_empty() {
@@ -325,7 +354,10 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
     std::fs::create_dir_all(&args.dir)?;
     for (name, json) in &configs {
         let path = args.dir.join(name);
-        if !path.exists() {
+        if upgrade.contains(&path) {
+            std::fs::write(&path, serde_json::to_string_pretty(json)? + "\n")?;
+            println!("added rehome to {} (pages may move to another node)", path.display());
+        } else if !path.exists() {
             std::fs::write(&path, serde_json::to_string_pretty(json)? + "\n")?;
             println!("wrote {}", path.display());
         }
@@ -338,6 +370,17 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
         }
     }
     Ok(())
+}
+
+/// `found` with `rehome` as `wanted` has it, if `found` has none: for configs written before
+/// `cluster-config` wrote it.
+fn with_rehome(mut found: serde_json::Value, wanted: &serde_json::Value) -> serde_json::Value {
+    if let (Some(object), Some(rehome)) = (found.as_object_mut(), wanted.get("rehome"))
+        && !object.contains_key("rehome")
+    {
+        object.insert("rehome".into(), rehome.clone());
+    }
+    found
 }
 
 /// `dev.json` if it exists, then the flags given on the command line over it.
@@ -497,9 +540,15 @@ mod tests {
         let m = Cli::command().try_get_matches_from(["shop", "console", "get", "Reading", "-5", "--config", "a.json", "--show-hidden"]).unwrap();
         let cli = Cli::from_arg_matches(&m).unwrap();
         let Some(Cmd::Console(args)) = cli.cmd else { panic!("not console") };
-        assert!(args.show_hidden && cli.config == [PathBuf::from("a.json")]);
+        assert!(args.show_hidden && !args.json && cli.config == [PathBuf::from("a.json")]);
         assert_eq!(typed(&args.command), "get Reading -5");
+        let m = Cli::command().try_get_matches_from(["shop", "console", "log", "2", "--json", "--config", "a.json"]).unwrap();
+        let Some(Cmd::Console(args)) = Cli::from_arg_matches(&m).unwrap().cmd else { panic!("not console") };
+        assert!(args.json && args.command == ["log", "2"]);
         assert_eq!(typed(&["get".into(), "Product".into(), "a cosy".into()]), "get Product \"a cosy\"");
+        let query = r#"select * FROM Order WHERE note = "gift""#;
+        assert_eq!(typed(&[query.into()]), query, "a query quoted whole is as written");
+        assert_eq!(typed(&["SELECT".into(), "COUNT(*) FROM Order".into()]), "SELECT COUNT(*) FROM Order");
 
         let (models, store) = (haplak_db::Models::new(), haplak_db::core::memstore::MemStore::default());
         let console = Console::new(&models, &store);
@@ -511,5 +560,24 @@ mod tests {
         let said = run("dance\n\nget Order 1\nquit\ntables\n", None);
         assert_eq!(said.lines().count(), 2, "an error doesn't end it, and quit does: {said}");
         assert!(run("", Some("shop> ")).ends_with("shop> \n"));
+    }
+
+    #[test]
+    fn show_config_shows_rehome_when_unset() {
+        let parse = |args: &[&str]| Config::from_arg_matches(&Config::command().get_matches_from(args)).unwrap();
+        let config = parse(&["app"]);
+        assert_eq!(config.rehome, None);
+        assert_eq!(serde_json::to_value(shown(config)).unwrap()["rehome"], "auto");
+        let off = parse(&["app", "--rehome", "false"]);
+        assert_eq!(serde_json::to_value(shown(off)).unwrap()["rehome"], false);
+    }
+
+    #[test]
+    fn a_config_written_before_rehome_gets_it() {
+        let wanted = serde_json::json!({"http": "127.0.0.1:8081", "rehome": ["127.0.0.1:8080", "127.0.0.1:8081"]});
+        assert_eq!(with_rehome(serde_json::json!({"http": "127.0.0.1:8081"}), &wanted), wanted);
+        // One that says otherwise keeps what it says (and so differs).
+        let off = serde_json::json!({"http": "127.0.0.1:8081", "rehome": false});
+        assert_eq!(with_rehome(off.clone(), &wanted), off);
     }
 }

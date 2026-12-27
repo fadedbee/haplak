@@ -99,6 +99,9 @@ pub struct FieldDef {
     /// `#[secret]`: a password's hash, say, which the data console and its page never show.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
+    /// Its Rust name, where serde's (`name`) differs: what queries call it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_name: Option<String>,
 }
 
 /// One of a model's indexes, described for tools.
@@ -128,8 +131,13 @@ impl IndexInfo {
 }
 
 impl FieldDef {
+    /// What queries call it: its Rust name.
+    pub fn query_name(&self) -> &str {
+        self.rust_name.as_deref().unwrap_or(&self.name)
+    }
+
     pub fn new(name: &str, shape: Shape) -> FieldDef {
-        FieldDef { name: name.into(), shape, primary: false, serial: false, index: None, flatten: false, mariadb_type: None, postgres_type: None, export_skip: false, secret: false }
+        FieldDef { name: name.into(), shape, primary: false, serial: false, index: None, flatten: false, mariadb_type: None, postgres_type: None, export_skip: false, secret: false, rust_name: None }
     }
 }
 
@@ -179,8 +187,28 @@ impl FieldsDef {
         self.fields.iter().filter(|f| f.shape.holds_agreed_time()).map(|f| f.name.as_str()).collect()
     }
 
+    /// The primary key's field, if the key is one field (see [`FieldsDef::primaries`]).
     pub fn primary(&self) -> Option<&FieldDef> {
-        self.fields.iter().find(|f| f.primary)
+        match self.primaries().as_slice() {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// The primary key's fields, in order: several for a key of several fields (a basket
+    /// line's basket and product), whose key is the tuple of them.
+    pub fn primaries(&self) -> Vec<&FieldDef> {
+        self.fields.iter().filter(|f| f.primary).collect()
+    }
+
+    /// The primary key's shape: its field's, or the tuple of its fields'. `None` if not
+    /// described.
+    pub fn key_shape(&self) -> Option<Shape> {
+        match self.primaries().as_slice() {
+            [] => None,
+            [one] => Some(one.shape.clone()),
+            several => Some(Shape::Tuple(several.iter().map(|f| f.shape.clone()).collect())),
+        }
     }
 
     /// The models these fields refer to (by name, each once, in order of first mention).
@@ -201,12 +229,13 @@ impl FieldsDef {
             return None;
         }
         let mut shape = self.clone();
-        // Neither indexes, numbering nor secrecy change how a row is stored: a model may gain
-        // any of them without a new version.
+        // Neither indexes, numbering, secrecy nor Rust names change how a row is stored: a
+        // model may gain any of them without a new version.
         for f in &mut shape.fields {
             f.index = None;
             f.serial = false;
             f.secret = false;
+            f.rust_name = None;
         }
         let json = serde_json::to_vec(&shape).expect("a description always serialises");
         Some(Sha256::digest(&json).iter().map(|b| format!("{b:02x}")).collect())

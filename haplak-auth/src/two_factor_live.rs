@@ -80,7 +80,7 @@ impl<S: HasAuth> LiveView<S> for TwoFactorLive {
         let row = auth.two_factor_of(me.id).filter(|t| t.confirmed);
         Ok(TwoFactorLive {
             on: row.is_some(),
-            left: row.map_or(0, |t| t.recovery.len()),
+            left: auth.recovery_codes_left(me.id),
             qr: None,
             secret: None,
             codes: Vec::new(),

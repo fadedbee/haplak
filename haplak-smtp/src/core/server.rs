@@ -275,6 +275,7 @@ impl Session {
     }
 
     /// What to do next.
+    #[allow(clippy::should_implement_trait)] // the machine's next step, not an iterator's next item
     pub fn next(&mut self) -> Action {
         loop {
             if let Some((ask, asked)) = self.to_ask.take() {

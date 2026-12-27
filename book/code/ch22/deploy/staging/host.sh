@@ -38,6 +38,7 @@ ASIDE=/var/lib/haplak/$P-before-wipe
 # While this file exists, systemd doesn't start the node.
 HOLD=$ETC/hold
 MUX_DNS=/etc/systemd/system/haplak-mux.socket.d/dns.conf
+MUX_PORTS=/etc/systemd/system/haplak-mux-ports.socket
 
 cd "$(dirname "$0")"
 export DEBIAN_FRONTEND=noninteractive
@@ -45,6 +46,8 @@ say() { echo "$P: $*" >&2; }
 fail() { say "$*"; exit "$failed"; }
 # What to exit with if anything fails, and whether to start the node first.
 failed=1 restart=0
+# Whether to turn on the firewall, or keep it on.
+firewall=0
 ended() {
     [ "$1" != 0 ] || exit 0
     if [ $restart = 1 ]; then systemctl start "$P"; fi
@@ -53,6 +56,8 @@ ended() {
 trap 'ended $?' EXIT
 trap 'exit 1' HUP INT TERM
 
+# Whether the node here is in direct form: it has ports 53, 80 and 443 itself.
+is_direct() { grep -q '"form": *"direct"' "$ETC/route.json" 2>/dev/null; }
 # Whether the node serves.
 up() { "$BIN" status --config "$ETC/config.json" >/dev/null 2>&1; }
 wait_up() {
@@ -98,16 +103,31 @@ restore() {
     cp -a "$1/unit" "$UNIT"
     rm -rf "$ETC"
     cp -a "$1/etc" "$ETC"
+    # Back in direct form, it needs the ports that haplak-mux took.
+    if is_direct && [ "$FORM" = mux ]; then
+        for unit in haplak-mux-ports.socket haplak-mux.socket haplak-mux.service; do
+            systemctl disable --now --quiet $unit 2>/dev/null || true
+        done
+        rm -f "$MUX_PORTS"
+    fi
     systemctl daemon-reload
     if [ "$FORM" = mux ]; then systemctl reload haplak-mux || true; fi
     systemctl reset-failed "$P" 2>/dev/null || true
     systemctl restart "$P"
 }
 # haplak-mux, in front of every Haplak app here: port 53 on this host's own
-# address ($1) only, so it never clashes with a local resolver's.
+# address ($1) only, so it never clashes with a local resolver's. A node still in
+# direct form is stopped first, as haplak-mux needs its ports (`keep` has what it
+# was, to put back); its firewall stays on, kept by haplak-mux from now on.
 install_mux() {
     [ "$FORM" = mux ] || return 0
     local ip=$1
+    if is_direct; then
+        say "changing from direct form to haplak-mux, which takes its ports"
+        if [ -f "$ETC/firewall.ufw" ] || [ -f "$ETC/firewall.nft" ]; then firewall=1; fi
+        systemctl stop "$P"
+        rm -f "$ETC/route.json" "$ETC/firewall.ufw" "$ETC/firewall.nft"
+    fi
     case $ip in *:*) ip="[$ip]" ;; esac
     if [ ! -f "$MUX_DNS" ]; then
         install -d "$(dirname "$MUX_DNS")"
@@ -116,6 +136,16 @@ install_mux() {
             "ListenStream=$ip:53" "ListenDatagram=$ip:53" >"$MUX_DNS"
     fi
     apt-get install -y -q ./mux.deb
+    # (Already installed, it may have been stopped, by `restore`.)
+    systemctl enable --now --quiet haplak-mux.socket haplak-mux.service
+}
+# The firewall, from the routes of every app here.
+need_ufw() { command -v ufw >/dev/null || apt-get install -y -q ufw; }
+mux_firewall() {
+    if [ $firewall = 1 ] && [ "$FORM" = mux ]; then
+        need_ufw
+        haplak-mux firewall --apply
+    fi
 }
 # Its config and secrets, readable by it and by root only. (Others may pass
 # through the directory, though not list it: haplak-mux reads its route.)
@@ -203,7 +233,7 @@ check)
 install)
     # It exits with 3 if it fails with nothing changed, or 4 after that.
     failed=3
-    ip=$1 firewall=0 backup=0 wait=1
+    ip=$1 backup=0 wait=1
     shift
     for arg in "$@"; do
         case "$arg" in
@@ -219,14 +249,12 @@ install)
     install_mux "$ip"
     install_config
     if [ $firewall = 1 ]; then
-        command -v ufw >/dev/null || apt-get install -y -q ufw
+        need_ufw
         if [ "$FORM" = direct ]; then install -m 0644 firewall.ufw "$ETC/"; fi
     fi
     apt-get install -y -q --reinstall --allow-downgrades \
         ./app.deb
-    if [ $firewall = 1 ] && [ "$FORM" = mux ]; then
-        haplak-mux firewall --apply
-    fi
+    mux_firewall
     tidy
     if [ $wait = 1 ] && ! wait_up; then
         journalctl -u "$P" -n 20 --no-pager >&2 || true
@@ -262,8 +290,8 @@ contents)
     ;;
 swap)
     [ ! -e "$ASIDE" ] || fail "$ASIDE is in the way: it has the data from before a wipe"
-    install_mux "$1"
     keep "$ASIDE"
+    install_mux "$1"
     # The new program goes beside the old one while that still runs, so the
     # node is stopped for no longer than it must be.
     touch "$HOLD"
@@ -278,6 +306,7 @@ swap)
     fi
     install_config
     dpkg --configure "$P"
+    mux_firewall
     rm -rf "$KEPT"
     touch "$ASIDE/done"
     tidy

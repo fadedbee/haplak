@@ -90,6 +90,7 @@ haplak-data-help = Every table, as this node has it. These pages only read.
 haplak-data-table = Table
 haplak-data-rows = Rows
 haplak-data-unknown = (not in this version of the app)
+haplak-data-view = (a view of { $model })
 haplak-data-all-tables = All tables
 haplak-data-back = All of { $model }
 haplak-data-count = { $count ->
@@ -127,3 +128,7 @@ haplak-db-referenced = It can't be deleted: { $count ->
     [one] a { $model } refers
    *[other] { $count } { $model } rows refer
 } to it.
+haplak-db-below-sum = There aren't enough: { $short ->
+    [one] one more
+   *[other] { $short } more
+} would be needed.

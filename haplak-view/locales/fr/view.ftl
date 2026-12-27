@@ -18,6 +18,8 @@ view-rate-limited = Trop de requêtes : réessayez dans { $secs ->
 view-error-unavailable = Ce service est momentanément indisponible : veuillez réessayer bientôt.
 view-error-server = Une erreur s'est produite. Elle a été signalée.
 view-error-other = La requête n'a pas pu être traitée.
+# On an error page: which node drew it (its name, as the app's own footer gives it).
+view-served-by = Servi par { $node }
 
 # Shown while a live page has lost its server and is trying to reach one again.
 view-reconnecting = Reconnexion…

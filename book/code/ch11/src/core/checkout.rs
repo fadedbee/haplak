@@ -1,6 +1,6 @@
 //! The checkout form, and the rules for an order.
 
-use crate::models::{OrderLine, Product};
+use crate::models::{Order, OrderLine, Product};
 use haplak::db::Ref;
 use haplak::msg;
 use haplak::view::Message;
@@ -76,28 +76,47 @@ pub fn parse_expiry(text: &str) -> Result<(u32, u32), Message> {
     Ok((month, 2000 + year))
 }
 
-// ANCHOR: lines
-/// An order's lines: a basket's products and quantities, at the products'
-/// prices now.
-pub fn order_lines(held: &[(Product, u32)]) -> Vec<OrderLine> {
-    held.iter()
-        .map(|(product, quantity)| OrderLine {
-            product: Ref::of(product),
-            name: product.name.clone(),
-            quantity: *quantity,
-            price_pence: product.price_pence,
-        })
-        .collect()
+// ANCHOR: items
+/// So many of one product, at its price now: what the checkout page shows,
+/// and what an order is placed for. Never stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub product: Ref<Product>,
+    pub name: String,
+    pub quantity: u32,
+    pub price_pence: u64,
 }
 
-/// What the lines cost, in pence.
-pub fn total(lines: &[OrderLine]) -> u64 {
-    lines
+impl Item {
+    pub fn new(product: &Product, quantity: u32) -> Item {
+        Item {
+            product: Ref::of(product),
+            name: product.name.clone(),
+            quantity,
+            price_pence: product.price_pence,
+        }
+    }
+
+    /// The line it becomes, once there's an order for it to be in.
+    pub fn line_of(self, order: &Order) -> OrderLine {
+        OrderLine {
+            order: Ref::of(order),
+            product: self.product,
+            name: self.name,
+            quantity: self.quantity,
+            price_pence: self.price_pence,
+        }
+    }
+}
+
+/// What the items cost, in pence.
+pub fn total(items: &[Item]) -> u64 {
+    items
         .iter()
-        .map(|l| l.price_pence * u64::from(l.quantity))
+        .map(|i| i.price_pence * u64::from(i.quantity))
         .sum()
 }
-// ANCHOR_END: lines
+// ANCHOR_END: items
 
 #[cfg(test)]
 mod tests {

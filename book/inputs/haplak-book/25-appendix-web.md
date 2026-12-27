@@ -43,11 +43,14 @@ A form `POST`s its fields to the server. After handling one, a server should *re
 (Chapter 6). A live form needn't: it's sent over the page's WebSocket, and nothing is
 reloaded (Chapter 5).
 
-Another site's page could contain a form that posts to the shop, and a logged-in customer's
-browser would send their cookie with it. That's *cross-site request forgery* (CSRF). The
-defence is a *token*: each of the shop's pages has a secret value, signed by the server, and
-every form posts it back; a forged form can't know it, so the shop refuses it (Chapter 6).
-`SameSite` cookies are a second line of defence.
+Another site's page could contain a form that posts to the shop, and if nothing stopped it, a
+logged-in customer's browser would send their cookie with it. That's *cross-site request
+forgery* (CSRF). The main defence is the cookie's `SameSite=Strict`: the browser leaves it out
+of a request that starts on another site, so a forged form can't act as the customer. The
+second is a *token*: each of the shop's pages has a value signed by the server, every form
+posts it back, and the shop refuses a form without a recent one (Chapter 6). It isn't tied to
+a visitor, so another site could copy one from a page it fetched, which is why it's the second
+defence and not the first (Chapter 7).
 
 ## WebSockets and Live Pages
 
@@ -100,7 +103,7 @@ customers' passwords (Chapter 7).
 ## Where Each First Matters
 
 | The web | First matters in |
-|---|---|
+|------------------------------------------|----------------------------------------|
 | Requests, responses, status codes | Chapter 2 |
 | WebSockets, live pages | Chapter 2, Chapter 4 |
 | Live forms | Chapter 5 |

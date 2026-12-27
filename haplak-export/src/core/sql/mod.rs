@@ -44,9 +44,45 @@ pub const BOOKKEEPING: &str = "haplak_export";
 pub const GUARD: &str = "haplak_export_guard";
 /// Rows per `INSERT` statement.
 pub const INSERT_BATCH: usize = 1000;
-/// The longest string a MariaDB key column holds: `VARCHAR(768)`, 3 072 bytes of utf8mb4,
-/// InnoDB's index limit.
-pub const MARIADB_KEY_CHARS: usize = 768;
+/// InnoDB's limit on one index's key, all its columns together, in bytes.
+pub const MARIADB_KEY_BYTES: usize = 3072;
+/// The longest string a MariaDB key column of its own holds: `VARCHAR(768)`, 3 072 bytes of
+/// utf8mb4. In a key of several columns, the text columns share what the others leave.
+pub const MARIADB_KEY_CHARS: usize = MARIADB_KEY_BYTES / 4;
+
+/// What a column of `kind` takes in a MariaDB key, in bytes, if that's fixed (not text, JSON
+/// or bytes).
+fn mariadb_fixed_bytes(kind: &Kind) -> Option<usize> {
+    match kind {
+        Kind::Bool => Some(1),
+        Kind::Int { bytes, .. } => Some(*bytes as usize),
+        Kind::Big { .. } => Some(18), // DECIMAL(39,0)
+        Kind::F32 => Some(4),
+        Kind::F64 | Kind::Time => Some(8),
+        Kind::Date => Some(3),
+        Kind::Commitment => Some(256), // CHAR(64) of utf8mb4
+        Kind::Text | Kind::Json | Kind::Bytes => None,
+    }
+}
+
+/// Whether a column is in a key the database must index whole (the primary key, an index of
+/// it alone, or a checked reference's columns, which a foreign key needs indexed whole), and
+/// if so, the bytes it may hold in MariaDB: an equal share of what the fixed-size columns
+/// leave, in the tightest of its keys, so every key fits [`MARIADB_KEY_BYTES`]. (An index of
+/// several columns that isn't a reference's has only the start of each text: see
+/// [`create_index`].)
+pub fn key_bytes(t: &Table, c: &Column) -> Option<usize> {
+    let kind_of = |name: &String| t.columns.iter().find(|x| x.name == *name).map(|x| &x.kind);
+    let share = |cols: &[String]| {
+        let kinds: Vec<&Kind> = cols.iter().filter_map(kind_of).collect();
+        let fixed: usize = kinds.iter().filter_map(|k| mariadb_fixed_bytes(k)).sum();
+        let varying = kinds.iter().filter(|k| mariadb_fixed_bytes(k).is_none()).count().max(1);
+        MARIADB_KEY_BYTES.saturating_sub(fixed) / varying
+    };
+    let primary = t.primary.contains(&c.name).then(|| share(&t.primary));
+    let indexes = t.indexes.iter().filter(|i| i.columns == [c.name.as_str()] || (i.references.is_some() && i.columns.contains(&c.name))).map(|i| share(&i.columns));
+    primary.into_iter().chain(indexes).min()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
@@ -77,8 +113,9 @@ impl Dialect {
 
     /// The column's SQL type.
     pub fn column_type(self, t: &Table, c: &Column) -> String {
-        let keyed = c.name == t.primary || t.indexes.iter().any(|i| i.columns == [c.name.as_str()]);
-        if t.serial && c.name == t.primary {
+        let key = key_bytes(t, c);
+        let _ = key;
+        if t.serial && t.primary == [c.name.as_str()] {
             return match self {
                 #[cfg(feature = "mariadb")]
                 Dialect::MariaDb => "BIGINT UNSIGNED AUTO_INCREMENT".into(),
@@ -88,18 +125,19 @@ impl Dialect {
         }
         match self {
             #[cfg(feature = "mariadb")]
-            Dialect::MariaDb => c.mariadb_type.clone().unwrap_or_else(|| mariadb::column_type(&c.kind, keyed)),
+            Dialect::MariaDb => c.mariadb_type.clone().unwrap_or_else(|| mariadb::column_type(&c.kind, key)),
             #[cfg(feature = "postgres")]
-            Dialect::Postgres => c.postgres_type.clone().unwrap_or_else(|| postgres::column_type(&c.kind, keyed)),
+            Dialect::Postgres => c.postgres_type.clone().unwrap_or_else(|| postgres::column_type(&c.kind, key.is_some())),
         }
     }
 
-    /// A value as an SQL literal, for a column of `kind` (`keyed`: a key column).
-    pub fn literal(self, cell: &Cell, kind: &Kind, keyed: bool) -> Result<String, String> {
-        let _ = keyed;
+    /// A value as an SQL literal, for a column of `kind` (`key`: the bytes a key column may
+    /// hold, from [`key_bytes`]).
+    pub fn literal(self, cell: &Cell, kind: &Kind, key: Option<usize>) -> Result<String, String> {
+        let _ = key;
         match self {
             #[cfg(feature = "mariadb")]
-            Dialect::MariaDb => mariadb::literal(cell, kind, keyed),
+            Dialect::MariaDb => mariadb::literal(cell, kind, key),
             #[cfg(feature = "postgres")]
             Dialect::Postgres => postgres::literal(cell, kind),
         }
@@ -149,7 +187,8 @@ pub fn create_table(d: Dialect, t: &Table) -> String {
         .iter()
         .map(|c| format!("  {} {}{}", d.ident(&c.name), d.column_type(t, c), if c.nullable { "" } else { " NOT NULL" }))
         .collect();
-    cols.push(format!("  PRIMARY KEY ({})", d.ident(&t.primary)));
+    let primary: Vec<String> = t.primary.iter().map(|c| d.ident(c)).collect();
+    cols.push(format!("  PRIMARY KEY ({})", primary.join(", ")));
     let suffix = match d {
         #[cfg(feature = "mariadb")]
         Dialect::MariaDb => " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
@@ -161,12 +200,14 @@ pub fn create_table(d: Dialect, t: &Table) -> String {
 
 /// An index of `columns`. MariaDB indexes at most 3072 bytes, so in an index of several
 /// columns it has only the start of each text; it then can't say whether rows are unique, so
-/// it isn't asked to (the database exported has already made sure).
+/// it isn't asked to (the database exported has already made sure). A checked reference's
+/// columns are indexed whole, as a foreign key needs: [`key_bytes`] sized them to fit.
 pub fn create_index(d: Dialect, t: &Table, index: &str, columns: &[String], unique: bool) -> String {
     let text = |c: &String| t.columns.iter().any(|x| x.name == *c && x.kind == Kind::Text);
+    let referencing = t.indexes.iter().any(|i| i.name == index && i.references.is_some());
     let start = match d {
         #[cfg(feature = "mariadb")]
-        Dialect::MariaDb if columns.len() > 1 => columns.iter().filter(|c| text(c)).count().checked_sub(1).map(|more| 191.min(700 / (more + 1))),
+        Dialect::MariaDb if columns.len() > 1 && !referencing => columns.iter().filter(|c| text(c)).count().checked_sub(1).map(|more| 191.min(700 / (more + 1))),
         _ => None,
     };
     let named: Vec<String> = columns
@@ -200,13 +241,26 @@ pub fn foreign_key_name(t: &Table, index: &str) -> String {
 }
 
 /// A foreign key for each checked reference whose table is among `tables`: added after the
-/// rows, as `ALTER TABLE`.
-pub fn foreign_keys(d: Dialect, tables: &[&Table]) -> String {
+/// rows, as `ALTER TABLE`. A reference to a key of several fields is several columns (see
+/// `From::Part`), and its foreign key is over them all.
+pub fn foreign_keys(d: Dialect, tables: &[&Table]) -> Result<String, String> {
     let mut out = String::new();
     for t in tables {
         for i in &t.indexes {
             let Some(r) = i.references else { continue };
+            // A model not exported has no table to refer to.
             let Some(target) = tables.iter().find(|x| x.model == r.model) else { continue };
+            if i.columns.len() != target.primary.len() {
+                return Err(format!(
+                    "{}.{} is {} columns, and {}'s key {}: no foreign key can join them",
+                    t.name,
+                    i.name,
+                    i.columns.len(),
+                    target.name,
+                    target.primary.len()
+                ));
+            }
+            let idents = |cols: &[String]| cols.iter().map(|c| d.ident(c)).collect::<Vec<_>>().join(", ");
             let rule = match d {
                 #[cfg(feature = "mariadb")]
                 Dialect::MariaDb => match r.on_delete {
@@ -221,13 +275,13 @@ pub fn foreign_keys(d: Dialect, tables: &[&Table]) -> String {
                 "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){rule};\n",
                 d.ident(&t.name),
                 d.ident(&foreign_key_name(t, &i.name)),
-                d.ident(&i.columns[0]),
+                idents(&i.columns),
                 d.ident(&target.name),
-                d.ident(&target.primary)
+                idents(&target.primary)
             ));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Sets a serial table's counter, so the next row inserted without an id gets `next`.
@@ -238,7 +292,7 @@ pub fn set_counter(d: Dialect, t: &Table, next: u64) -> String {
         // `pg_get_serial_sequence` parses its first argument as SQL (so the quoted name), and
         // takes the second as it is.
         #[cfg(feature = "postgres")]
-        Dialect::Postgres => format!("SELECT setval(pg_get_serial_sequence({}, {}), {next}, false);\n", quote(&d.ident(&t.name)), quote(&t.primary)),
+        Dialect::Postgres => format!("SELECT setval(pg_get_serial_sequence({}, {}), {next}, false);\n", quote(&d.ident(&t.name)), quote(&t.primary[0])),
     }
 }
 
@@ -267,13 +321,9 @@ pub fn create_indexes(d: Dialect, t: &Table) -> String {
     t.indexes.iter().map(|i| create_index(d, t, &i.name, &i.columns, i.unique)).collect()
 }
 
-fn keyed(t: &Table, c: &Column) -> bool {
-    c.name == t.primary || t.indexes.iter().any(|i| i.columns == [c.name.as_str()])
-}
-
 /// One row's values, as a parenthesised list.
 pub fn values(d: Dialect, t: &Table, cells: &[Cell]) -> Result<String, String> {
-    let lits: Vec<String> = t.columns.iter().zip(cells).map(|(c, cell)| d.literal(cell, &c.kind, keyed(t, c)).map_err(|e| format!("{}.{}: {e}", t.name, c.name))).collect::<Result<_, _>>()?;
+    let lits: Vec<String> = t.columns.iter().zip(cells).map(|(c, cell)| d.literal(cell, &c.kind, key_bytes(t, c)).map_err(|e| format!("{}.{}: {e}", t.name, c.name))).collect::<Result<_, _>>()?;
     Ok(format!("({})", lits.join(", ")))
 }
 
@@ -283,11 +333,18 @@ pub fn insert(d: Dialect, t: &Table, rows: &[String]) -> String {
     format!("INSERT INTO {} ({}) VALUES\n{};\n", d.ident(&t.name), cols.join(", "), rows.join(",\n"))
 }
 
-/// Deletes rows by primary key.
-pub fn delete(d: Dialect, t: &Table, keys: &[Cell]) -> Result<String, String> {
-    let kind = &t.columns.iter().find(|c| c.name == t.primary).expect("the primary key is a column").kind;
-    let lits: Vec<String> = keys.iter().map(|k| d.literal(k, kind, true)).collect::<Result<_, _>>()?;
-    Ok(format!("DELETE FROM {} WHERE {} IN ({});\n", d.ident(&t.name), d.ident(&t.primary), lits.join(", ")))
+/// Deletes rows by primary key: each key's cells, one for each of its columns (`(a, b) IN
+/// ((..), (..))` for a key of several).
+pub fn delete(d: Dialect, t: &Table, keys: &[Vec<Cell>]) -> Result<String, String> {
+    let cols: Vec<&Column> = t.primary.iter().map(|p| t.columns.iter().find(|c| c.name == *p).expect("the primary key is a column")).collect();
+    let lit = |key: &Vec<Cell>| -> Result<String, String> {
+        let parts: Vec<String> = key.iter().zip(&cols).map(|(cell, c)| d.literal(cell, &c.kind, key_bytes(t, c))).collect::<Result<_, _>>()?;
+        Ok(if parts.len() == 1 { parts.concat() } else { format!("({})", parts.join(", ")) })
+    };
+    let lits: Vec<String> = keys.iter().map(lit).collect::<Result<_, _>>()?;
+    let cols: Vec<String> = t.primary.iter().map(|c| d.ident(c)).collect();
+    let cols = if cols.len() == 1 { cols.concat() } else { format!("({})", cols.join(", ")) };
+    Ok(format!("DELETE FROM {} WHERE {cols} IN ({});\n", d.ident(&t.name), lits.join(", ")))
 }
 
 fn quote(s: &str) -> String {

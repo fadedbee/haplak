@@ -22,6 +22,8 @@ view-rate-limited = طلبات كثيرة جدًا: حاول مجددًا بعد
 view-error-unavailable = هذا غير متاح الآن: يُرجى المحاولة بعد قليل.
 view-error-server = حدث خطأ ما، وقد أُبلغ عنه.
 view-error-other = تعذّرت خدمة الطلب.
+# On an error page: which node drew it (its name, as the app's own footer gives it).
+view-served-by = الخادم: { $node }
 
 # Shown while a live page has lost its server and is trying to reach one again.
 view-reconnecting = جارٍ إعادة الاتصال…

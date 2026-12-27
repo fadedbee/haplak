@@ -18,8 +18,9 @@ rebuild from any other. *What will ease it:* nothing will remove it; it's the de
 **Every change waits for a majority, and stops without one.** Each write costs a round trip
 to most of the nodes, and while a majority can't be reached, changes are refused. *Why:*
 agreement by a majority is what makes every node's database the same, with no conflicts to
-resolve later. *What will ease it:* nothing will remove it. Nearest-node DNS (Chapter 20, a
-Draft note) would keep reads close to each customer.
+resolve later. *What will ease it:* nothing will remove it. Each node's DNS answer puts
+itself first, which makes a nearby node likelier for reads (Chapter 20); answering by the
+customer's own address (a Draft note there) would make it surer.
 
 ## Size and Throughput
 
@@ -27,9 +28,10 @@ Draft note) would keep reads close to each customer.
   log, so writes don't scale with nodes. Batching makes the log carry many small changes per
   round trip, but an application doing thousands of writes a second needs measuring first.
   *Instead:* a partitioned database. *Eases it:* nothing planned.
-- **Hot rows.** Two transactions that change the same row conflict, and one runs again
-  (Chapter 6); after `max_retries` it gives up. A single counter changed by everyone is a
-  bottleneck. *Instead:* rows per customer (a basket each), counted up when read.
+- **Hot rows.** Two transactions that read and change the same row conflict, and one runs
+  again (Chapter 9); after `max_retries` it gives up. A single counter changed by everyone is
+  a bottleneck. *Instead:* a row for each writer (a basket's line), added up by a `#[sum]`,
+  since changes to a total never conflict (Chapter 6).
 - **Inserts into one serial table take turns** while they overlap, since each reads and
   moves the table's counter (Chapters 3 and 9): on three nodes on one machine, about 220 a
   second, against 500 with random keys. *Eases it:* reserving blocks of numbers per node,
@@ -51,19 +53,30 @@ Draft note) would keep reads close to each customer.
 - **A deadline's function changes only the database.** Work that calls the outside world
   needs the outbox (Chapter 9), or a thread of its own.
 - **No ad hoc queries.** Reads go by key, by a declared index, or by scanning a range
-  (Chapter 11); there's no query planner or SQL. The console and the data pages (Chapters 3
-  and 22) answer the same kinds of question, without code. *Instead:* export to PostgreSQL
-  for reports (Appendix D).
+  (Chapter 11). They can be written in a SQL-like language (`query!`, Appendix G, and the
+  console's `select`), but each still reads a key, an index or a range of one: there's no
+  subquery, no join without a reference, and no grouping but by a total the model declares,
+  and a query that would read a whole table warns as it compiles. The console and the data
+  pages (Chapters 3 and 22) answer the same kinds of question, without code. *Instead:*
+  export to PostgreSQL for reports (Appendix D).
 - **No full-text search** with stemming and ranking: the shop's search is a word index of
   its own (Chapter 11). *Instead:* a search service fed by the export stream.
 - **Sums are declared, not ad hoc:** a total is kept only of a whole-number field (or of what
   a function makes of a row), grouped by at most one index, declared on the model (Chapter
   11). *Instead,* for any other total: work it out from an export.
-- **Nested references are refused, never cleared:** a `Ref` inside a `Vec` or a struct,
-  like an order line's product, is checked, but removing the row it names can only be
-  refused, since there's no field to set to `None` (Chapter 13). Its struct must be
-  `#[haplak::embedded]`, or writing the row is refused (Chapter 6). In SQL exports it's part of
-  a `JSON` column, with no foreign key (Appendix D).
+- **A view is one table's rows with totals beside them** (Chapter 6): it holds a row of one
+  model, declared sums grouped by a reference to it, and whole numbers worked out from those.
+  *Instead,* for rows of two tables side by side: a join in `query!` (Appendix G), or
+  `tx.follow`.
+- **A bound compares a field with one total** (Chapter 6): `#[at_least(..)]` says a
+  whole-number field never falls below a sum grouped by a reference to its row. *Instead,*
+  for any other rule: check it in the transaction, which reads what the rule is about, and so
+  runs again if that changes.
+- **References inside a list are refused, never cleared:** a `Ref` inside a `Vec` or a struct
+  is checked (if the struct is `#[haplak::embedded]`), but removing the row it names can only
+  be refused, with no `None` to set it to and no row to cascade to, and in SQL exports it's
+  part of a `JSON` column, with no foreign key (Appendix D). *Instead:* a table of its own, as
+  every list of the shop's is (Appendix H).
 - **Finding the rows that name a row needs one link:** `tx.belonging_to::<B>(&row)` refuses a
   model that refers to the row's model through two fields; `all_by` on the one you mean
   works (Chapter 8).
@@ -95,8 +108,10 @@ Draft note) would keep reads close to each customer.
 - **A backup or a wipe leaves data on the hosts:** `deploy.sh` backs up before a migration,
   and a wipe sets the old data aside. Both stay until you delete them, with everyone's
   personal data in them; `deploy.sh check` says so (Chapter 20).
-- **DNS answers aren't steered by distance,** and resolvers may keep an answer after its
-  node stops (Chapter 20).
+- **DNS answers are steered by distance only loosely** (each node puts itself first, and
+  resolvers may ignore the order), and resolvers may keep an answer after its node stops, so
+  a page load may fail once or twice. Open live pages move by names no resolver has cached
+  (Chapter 20).
 - **The status page shows one node's view** (Chapter 22), and **`/metrics` answers only its
   own machine**.
 
@@ -123,12 +138,19 @@ Draft note) would keep reads close to each customer.
   aren't built yet.
 - **Changing the app's secret** loses every user's two-factor login (its secret is sealed
   under a key from it), until an admin removes it for them (Chapter 21).
+- **A live page's ticket,** which carries its session when it moves to another node, opens
+  connections as its visitor from anywhere, until it expires (ten minutes), if someone copies
+  it from the page (Chapter 20). It's the price of leaving the session cookie to the shop's
+  own name.
 
 ## Pages
 
 - **No stateful components or streams** in haplak-view yet (Chapter 16).
 - **No browser tests:** the test client imitates the browser, but no test runs a real one
   (Chapter 18).
+- **Some resolvers and security filters distrust never-seen names,** such as those a live
+  page moves by. A page behind one moves only by the shop's own name, once the browser's copy
+  of DNS lets it; `haplak_live_pages_moved_total` (Chapter 22) shows how pages came back.
 - **Content isn't translated,** only messages (Chapter 17).
 - **No right-to-left translation of the shop** has been tried (Chapter 17).
 

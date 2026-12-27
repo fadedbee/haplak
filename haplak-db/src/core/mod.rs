@@ -11,6 +11,7 @@
 //! * [`txn`]: a transaction on the submitting node (snapshot, own writes, read set);
 //! * [`apply`]: the rules every node runs on every decided transaction;
 //! * [`console`]: the data console's commands, typed keys and layout;
+//! * [`query_rust`]: a query, as the `Tx` calls it stands for, for the console's `rust`;
 //! * [`digest`]: the rolling digest and the full-state hash;
 //! * [`dump`]: the dump format (snapshots, and the full-state hash);
 //! * [`file`](mod@file): how much of a database file is free;
@@ -29,6 +30,7 @@ pub mod fields;
 pub mod file;
 pub mod key;
 pub mod memstore;
+pub mod query_rust;
 pub mod rowcodec;
 pub mod schema;
 pub(crate) mod stamp;

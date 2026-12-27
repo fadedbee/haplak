@@ -1,10 +1,10 @@
 //! Placing an order: one transaction that turns a basket into an order,
 //! and queues its confirmation email.
 
-use crate::core::checkout::order_lines;
-use crate::models::{Basket, Order, OrderLine};
+use crate::core::checkout::Item;
+use crate::models::{Basket, BasketLine, Order};
 use haplak::auth::User;
-use haplak::db::{AgreedTime, Database, Error, Freshness, Ref, Tx};
+use haplak::db::{AgreedTime, Database, Error, Freshness, Id, Ref, Tx};
 use haplak::mail::Mail;
 use haplak::msg;
 use haplak::view::{Lang, Money, TextTemplate};
@@ -15,8 +15,8 @@ use std::sync::Arc;
 pub struct Placing {
     pub basket: String,
     pub customer: Ref<User>,
-    /// The lines the customer was shown, and agreed to buy.
-    pub lines: Vec<OrderLine>,
+    /// What the customer was shown, and agreed to buy.
+    pub items: Vec<Item>,
     pub total_pence: u64,
     pub payment: String,
     /// The confirmation: its id chosen, but not its text, which names the
@@ -29,31 +29,36 @@ pub struct Placing {
 }
 
 // ANCHOR: place
-/// Places an order: the basket becomes the order, and the confirmation
-/// email is queued, in one transaction. Refused if the basket is no
-/// longer what the customer was shown.
+/// Places an order: the basket becomes the order, its products leave the
+/// stock, and the confirmation email is queued, in one transaction.
+/// Refused if the basket is no longer what the customer was shown.
 pub async fn place(
     db: &Arc<Database>,
     placing: Placing,
 ) -> Result<Order, Error> {
     let placed = db
         .write_async(move |tx| {
-            let now = lines_in(tx, &placing.basket)?; // <1>
-            if now.is_empty() || now != placing.lines {
+            let now = items_in(tx, &placing.basket)?; // <1>
+            if now.is_empty() || now != placing.items {
                 let changed = msg!("app-checkout-changed");
                 return Err(Error::Refused(changed)); // <2>
             }
             let order = tx.insert_serial(|id| Order {
                 id, // <3>
                 customer: placing.customer,
-                lines: now,
                 total_pence: placing.total_pence,
                 placed_at: AgreedTime::on_commit(), // <4>
                 payment: placing.payment.clone(),
             })?;
-            tx.delete::<Basket, _>(&placing.basket)?; // <5>
-            let text = placing.text.render(order.id, &placing.lang); // <6>
-            placing.confirmation.text(&text).queue(tx)?; // <7>
+            for item in now {
+                let mut product = tx.follow(&item.product)?;
+                product.stock -= item.quantity; // <5>
+                tx.update(product)?;
+                tx.insert(item.line_of(&order))?; // <6>
+            }
+            tx.delete::<Basket, _>(&placing.basket)?; // <7>
+            let text = placing.text.render(order.id, &placing.lang); // <8>
+            placing.confirmation.text(&text).queue(tx)?; // <9>
             Ok(order)
         })
         .await?;
@@ -78,29 +83,33 @@ pub struct OrderMail {
 impl OrderMail {
     /// The text, for order number `id`.
     pub fn render(&self, id: u64, lang: &Lang) -> String {
-        let mail = OrderMail { number: id.to_string(), ..self.clone() };
+        let mail = OrderMail {
+            number: id.to_string(),
+            ..self.clone()
+        };
         mail.render_text(lang)
     }
 }
 // ANCHOR_END: mail
 
-/// A basket's lines, at its products' prices now, as this node has them.
-pub async fn lines_of(
+/// What a basket holds, at its products' prices now, as this node has them.
+pub async fn items_of(
     db: &Arc<Database>,
     basket: String,
-) -> Result<Vec<OrderLine>, Error> {
-    db.read_async(Freshness::Local, move |tx| lines_in(tx, &basket))
+) -> Result<Vec<Item>, Error> {
+    db.read_async(Freshness::Local, move |tx| items_in(tx, &basket))
         .await
 }
 
-/// A basket's lines, read in a transaction (or a read).
-fn lines_in(tx: &mut Tx, basket: &str) -> Result<Vec<OrderLine>, Error> {
-    let Some(basket) = tx.get::<Basket, _>(basket)? else {
-        return Ok(Vec::new());
-    };
-    let mut held = Vec::new();
-    for line in &basket.lines {
-        held.push((tx.follow(&line.product)?, line.quantity));
+// ANCHOR: items
+/// What a basket holds, read in a transaction (or a read).
+fn items_in(tx: &mut Tx, basket: &str) -> Result<Vec<Item>, Error> {
+    let basket = Id::<Basket>::new(basket.to_string());
+    let mut items = Vec::new();
+    for line in tx.belonging_to::<BasketLine>(&basket)? {
+        let product = tx.follow(&line.product)?;
+        items.push(Item::new(&product, line.quantity));
     }
-    Ok(order_lines(&held))
+    Ok(items)
 }
+// ANCHOR_END: items

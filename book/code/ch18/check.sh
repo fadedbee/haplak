@@ -78,7 +78,7 @@ for i in 0 1 2; do serving $i; done
 # ANCHOR: visit
 ann="$JARS/ann" bob="$JARS/bob"
 expect "the home page on every node" \
-    "$(get 0 /)$(get 1 /)$(get 2 /)" "Served by node 2"
+    "$(get 0 /)$(get 1 /)$(get 2 /)" "Served by node2"
 expect "ann registers on node 0" "$(post 0 /register "$ann" username=ann \
     'password=correct horse' 'confirm=correct horse')" "/"
 expect "and is logged in on node 1" "$(get 1 / "$ann")" "Logged in as ann"
@@ -90,7 +90,7 @@ order=$(check_out 2 "$ann")
 expect "ann checks out on node 2" "$order" "/orders/"
 expect "her order" "$(get 2 "$order" "$ann")" "Thank you for your order"
 expect "the API counts the towel sold" \
-    "$(get 0 /api/products/8)" '"stock":19'
+    "$(get 0 /api/products/8)" '"available":19'
 sleep 2
 sent=$(grep -h 'to ann@example.com' "$HAPLAK_DEV"/n*.log | wc -l)
 expect "one node sent her confirmation" "$(echo $sent)" "1"
@@ -105,6 +105,7 @@ expect "and takes a towel on node 2" \
     "$(post 2 /basket/add "$bob" product=8)" "/basket"
 ./run.sh start 1 >/dev/null
 serving 1
+# Ann bought one of the twenty towels, and Bob's basket holds another.
 expect "node 1 caught up" "$(get 1 /products/8)" "18 in stock"
 # ANCHOR_END: outage
 

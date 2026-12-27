@@ -13,7 +13,7 @@ at once. The next chapter uses it to close the staff's pages to everyone but adm
 Users are a feature of the `haplak` crate. Turn it on in `Cargo.toml`:
 
 ```toml
-haplak = { version = "0.2", default-features = false, features = ["auth"] }
+haplak = { version = "0.4", default-features = false, features = ["auth"] }
 ```
 
 The feature brings haplak-auth (and haplak-mail, which it uses to send password resets).
@@ -49,6 +49,29 @@ The router puts it all together:
 3. `who` tells haplak-view who a session belongs to, for its error reports and rate limits.
 4. The plain routes behind haplak-auth's forms: `POST /login`, `/register`, `/logout`, and
    the account page's.
+
+### The Tables It Adds
+
+haplak-auth's tables are in the shop's database now, beside its own, and they keep to the same
+rule (Chapter 6): every field holds one value, and a list is a table.\index{first normal form}
+A user is a row: an id, a username, a hash of their password, and a few more. Some users will
+also log in with a code from their phone (Chapter 21). That's a row of another table, which
+names its user, and its ten recovery codes are ten rows of a third, which name it. Using a
+recovery code deletes its row, and turning the whole thing off deletes those that are left, by
+a cascade, as deleting a basket deletes its lines.
+
+An email waiting to be sent (Chapter 9) is two rows: one says where it stands, and the other
+what it says. Once it has gone, the second is deleted, and with it the customer's address.
+
+You needn't take that on trust. The database knows the shape of every field, so a test can
+check them all, the shop's own included:
+
+```{.rust include="ch07/tests/tables.rs" anchor="tables"}
+```
+
+1. Every table: the shop's, those of the features it turned on, and haplak's own.
+
+If you later add a list to a row, this test names the field.
 
 ## Registering and Logging In
 
@@ -134,11 +157,14 @@ Logging out clears the whole session, basket included.
 A *cross-site request forgery*\index{CSRF} is a page on another site that makes a visitor's
 browser post a form to yours, with their cookies. Two defences stop it here:
 
-- **Tokens.** Every page carries a token, signed with the cluster's secret, and every form
-  posts it back (`_csrf_token`). The routes refuse a form without a good one, as you saw in
-  Chapter 5. A page on another site can't read your page, so it can't get a token.
 - **The session cookie's `SameSite=Strict`,** which stops the browser sending it with a
-  request that starts on another site.
+  request that starts on another site. A forged form arrives without the customer's session,
+  so it can't act on their basket, their orders or their account.
+- **Tokens.** Every page carries a token, signed with the cluster's secret, and every form
+  posts it back (`_csrf_token`). The routes refuse a form without a recent one, as you saw in
+  Chapter 6. The token shows that somebody was given one of the shop's pages lately, not who:
+  it isn't tied to a visitor, so another site could fetch a page for itself and copy the
+  token. It stops careless forgeries, and the cookie stops the rest.
 
 Live pages get a third: the WebSocket must come from a page on the same host (its `Origin`
 header), and carry a page's token, or haplak-view refuses it.
@@ -188,10 +214,11 @@ The account page is for logged-in customers only, and a wrong password is turned
 ## Summary
 
 haplak-auth gave the shop registering, logging in, and an account page, as live forms over
-plain routes. Passwords are stored only as argon2id hashes. A session is a signed cookie
-that every node accepts, carrying the slot its login was read at, so a new customer is
-found on every node at once; logging in keeps the basket in the same session. Forms carry
-tokens against forgery, logins and sign-ups are rate-limited (per node), and a customer can
-end every session they have with one transaction.
+plain routes, and tables of its own, in first normal form as the shop's are. Passwords are
+stored only as argon2id hashes. A session is a signed cookie that every node accepts, carrying
+the slot its login was read at, so a new customer is found on every node at once; logging in
+keeps the basket in the same session. Forms carry tokens against forgery, logins and sign-ups
+are rate-limited (per node), and a customer can end every session they have with one
+transaction.
 
 In the next chapter, some users become admins, and the staff's pages become theirs alone.

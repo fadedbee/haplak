@@ -13,18 +13,13 @@ use haplak::msg;
 use haplak::view::{Lang, TimeZone};
 
 // ANCHOR: empty
-/// Empties a basket left alone too long, putting its products back on the
-/// shelf.
+/// Empties a basket left alone too long: deletes it, and its lines with it,
+/// which frees what they held.
 pub fn empty_basket(
     tx: &mut Tx,
     basket: Basket,
     _now: ClusterTime,
 ) -> Result<(), Error> {
-    for line in &basket.lines {
-        let mut product = tx.follow(&line.product)?;
-        product.stock += line.quantity;
-        tx.update(product)?;
-    }
     tx.delete::<Basket, _>(&basket.id)?;
     Ok(())
 }

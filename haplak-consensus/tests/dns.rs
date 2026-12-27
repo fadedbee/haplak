@@ -83,8 +83,9 @@ fn tcp(server: SocketAddr, names: &[(&str, u16)]) -> Vec<Message> {
         .collect()
 }
 
+/// The addresses answered, in the answer's order.
 fn ips(m: &Message) -> Vec<String> {
-    let mut v: Vec<String> = m
+    m
         .answers
         .iter()
         .filter_map(|r| match &r.data {
@@ -92,9 +93,7 @@ fn ips(m: &Message) -> Vec<String> {
             RData::Aaaa(ip) => Some(ip.to_string()),
             _ => None,
         })
-        .collect();
-    v.sort();
-    v
+        .collect()
 }
 
 fn cname(m: &Message) -> Option<String> {
@@ -113,11 +112,22 @@ fn serves_the_cluster_its_nodes_and_its_leader() {
     let v4 = |ids: &[haplak_consensus::NodeId]| ids.iter().map(|i| format!("192.0.2.{}", 10 + i)).collect::<Vec<_>>();
     let v6 = |ids: &[haplak_consensus::NodeId]| ids.iter().map(|i| format!("2001:db8::{}", 10 + i)).collect::<Vec<_>>();
 
-    // Once heartbeats have gone round, every node lists all five.
-    for &server in &dns {
-        eventually(5, "every node is heard", || ips(&udp(server, zone, TYPE_A)) == v4(&[0, 1, 2, 3, 4]));
+    // The answering node first, then the rest (by round trip, which on one machine is noise).
+    let first_then = |mut got: Vec<String>| {
+        let head = got.first().cloned();
+        got.sort();
+        (head, got)
+    };
+    // Once heartbeats have gone round, every node lists all five, itself first.
+    for (i, &server) in dns.iter().enumerate() {
+        eventually(5, "every node is heard", || first_then(ips(&udp(server, zone, TYPE_A))) == (Some(v4(&[i as u16])[0].clone()), v4(&[0, 1, 2, 3, 4])));
     }
-    assert_eq!(ips(&udp(dns[3], "www.cluster.example.com", TYPE_AAAA)), v6(&[0, 1, 2, 3, 4]));
+    assert_eq!(first_then(ips(&udp(dns[3], "www.cluster.example.com", TYPE_AAAA))), (Some(v6(&[3])[0].clone()), v6(&[0, 1, 2, 3, 4])));
+    // A node that says it can't serve lists itself last, until it can again.
+    nodes[3].as_ref().unwrap().set_serving(false);
+    assert_eq!(ips(&udp(dns[3], zone, TYPE_A)).last(), Some(&v4(&[3])[0]));
+    nodes[3].as_ref().unwrap().set_serving(true);
+    assert_eq!(ips(&udp(dns[3], zone, TYPE_A)).first(), Some(&v4(&[3])[0]));
     let r = udp(dns[1], "node3.cluster.example.com", TYPE_A);
     assert_eq!((r.rcode(), r.header.aa, ips(&r)), (NOERROR, true, v4(&[3])));
     let r = udp(dns[2], "leader.cluster.example.com", TYPE_AAAA);
@@ -125,11 +135,11 @@ fn serves_the_cluster_its_nodes_and_its_leader() {
     assert_eq!(udp(dns[0], zone, TYPE_NS).answers.len(), N);
     // TCP, several queries on one connection.
     let rs = tcp(dns[4], &[(zone, TYPE_AAAA), ("node0.cluster.example.com", TYPE_A)]);
-    assert_eq!((ips(&rs[0]), ips(&rs[1])), (v6(&[0, 1, 2, 3, 4]), v4(&[0])));
+    assert_eq!((first_then(ips(&rs[0])), ips(&rs[1])), ((Some(v6(&[4])[0].clone()), v6(&[0, 1, 2, 3, 4])), v4(&[0])));
 
     // A dead node drops out of the cluster's addresses, but keeps its own name.
     nodes[4].take().unwrap().shutdown().unwrap();
-    eventually(5, "node 4 is no longer listed", || ips(&udp(dns[1], zone, TYPE_A)) == v4(&[0, 1, 2, 3]));
+    eventually(5, "node 4 is no longer listed", || first_then(ips(&udp(dns[1], zone, TYPE_A))) == (Some(v4(&[1])[0].clone()), v4(&[0, 1, 2, 3])));
     assert_eq!(ips(&udp(dns[1], "node4.cluster.example.com", TYPE_A)), v4(&[4]));
 
     // The leader dies.  The cluster is idle, so nobody replaces it: SERVFAIL.
@@ -191,7 +201,7 @@ fn application_records_are_served_until_replaced() {
     assert!(matches!(&mx.answers[0].data, RData::Mx { preference: 10, exchange } if exchange.to_string() == "www.cluster.example.com"));
     let owner = format!("{selector}.cluster.example.com");
     assert!(udp(dns[0], &owner, TYPE_TXT).header.tc);
-    assert_eq!(txt(&tcp(dns[0], &[(&owner, TYPE_TXT)])[0]), [key.clone()]);
+    assert_eq!(txt(&tcp(dns[0], &[(&owner, TYPE_TXT)])[0]), std::slice::from_ref(&key));
     // A bad set changes nothing; a good one replaces everything.
     assert!(node.set_records(&[AppRecord::txt("a..b", 5, "x")]).is_err());
     assert_eq!(udp(dns[0], "cluster.example.com", TYPE_MX).answers.len(), 1);

@@ -74,7 +74,7 @@ pub use tokio_rustls;
 
 /// `#[haplak::model(table_id = .., version = ..)]`: makes a struct a database model (see
 /// [`db::model`]).
-pub use haplak_db::{embedded, model};
+pub use haplak_db::{db_view, embedded, model};
 pub use haplak_view::{FormData, Template, TextTemplate, asset, assets, async_trait, catalogue, msg, routes};
 
 /// What nearly every file of an app uses: `use haplak::prelude::*;`.

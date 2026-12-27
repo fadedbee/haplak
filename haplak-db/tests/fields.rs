@@ -59,6 +59,8 @@ fn the_macro_describes_each_field_by_its_serde_name() {
     assert_eq!(shape("customerId").shape, Shape::U64);
     assert_eq!(shape("emailAddress").index.as_deref(), Some("email_address"), "an index keeps its Rust name");
     assert_eq!(shape("nick").shape, Shape::Option(Box::new(Shape::String)));
+    // Queries use Rust's names, which are kept where serde's differ.
+    assert_eq!((shape("nick").query_name(), shape("customerId").query_name(), shape("stars").rust_name.as_deref()), ("nickname", "customer_id", None));
     assert_eq!(shape("joinedAt").shape, Shape::Time(TimeSource::Agreed));
     assert_eq!(shape("stars").postgres_type.as_deref(), Some("SMALLINT"));
     assert_eq!(shape("tags").shape, Shape::Seq(Box::new(Shape::String)));

@@ -1,0 +1,33 @@
+<p>
+  <.navigate to={&paths::products()}>{t("app-product-back")}</.navigate>
+</p>
+<h1>{&@product.name}</h1>
+<p :if={@product.picture_path().is_some()}>
+  <img src={@product.picture_path().unwrap_or_default()}
+       alt={&@product.name} class="picture">
+</p>
+<p class="price">{@product.price()}</p>
+<p>{&@product.description}</p>
+<p :if={@admin}>
+  <.navigate to={&paths::edit_product(@product.id)}>
+    {t("app-product-edit")}
+  </.navigate>
+  <a href={paths::edit_picture(@product.id)}>{t("app-product-picture")}</a>
+</p>
+<p :if={@product.discontinued} class="muted" id="stock">
+  {t("app-product-discontinued")}
+</p>
+<p :if={!@product.discontinued} class="muted" id="stock">
+  {t("app-in-stock", count = @product.available)}
+</p>
+<form :if={!@product.discontinued} method="post"
+      action={paths::add_to_basket()}>
+  <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <input type="hidden" name="product" value={@product.id}>
+  <button disabled={@product.available == 0}>
+    {t("app-basket-add")}
+  </button>
+</form>
+<p :if={@problem.is_some()} class="error" role="alert">
+  {@problem.clone()}
+</p>

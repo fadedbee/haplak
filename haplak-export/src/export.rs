@@ -66,7 +66,8 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
         if def.fields_hash.is_none() {
             return Err(Error::Refused(format!("{}: its definition was recorded before fingerprints existed: open the database once with this code, then export", codec.name)));
         }
-        let table = columns::table(codec.id, &codec.fields, &codec.indexes, def, opts.backup).map_err(Error::Refused)?;
+        let key_fields = |model: &str| models.codecs().find(|c| c.name == model).map(|c| c.fields.primaries().iter().map(|f| f.name.clone()).collect());
+        let table = columns::table(codec.id, &codec.fields, &codec.indexes, def, opts.backup, &key_fields).map_err(Error::Refused)?;
         out.push(Selected { table, codec: codec.clone() });
     }
     // A reference to a serial table holds a key PostgreSQL keeps as BIGINT (an identity
@@ -75,7 +76,7 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
     let serial: BTreeSet<String> = out.iter().filter(|s| s.table.serial).map(|s| s.codec.name.to_string()).collect();
     for s in &mut out {
         for c in &mut s.table.columns {
-            if let Col::Field(shape) = &c.from
+            if let Col::Field(shape) | Col::Part { shape, .. } = &c.from
                 && c.postgres_type.is_none()
                 && refers_to_serial(shape, &serial)
             {
@@ -86,10 +87,12 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
     Ok(out)
 }
 
-/// Whether a field's shape is a reference (or an optional one) to a serial model's key.
+/// Whether a field's shape is a reference (or an optional one) to a serial model's key, or
+/// to one of a model whose key is itself such a reference (a user's settings, keyed by the
+/// user).
 fn refers_to_serial(shape: &haplak_db::Shape, serial: &BTreeSet<String>) -> bool {
     match shape {
-        haplak_db::Shape::Id { model, key } => serial.contains(model) && **key == haplak_db::Shape::U64,
+        haplak_db::Shape::Id { model, key } => (serial.contains(model) && **key == haplak_db::Shape::U64) || refers_to_serial(key, serial),
         haplak_db::Shape::Option(inner) => refers_to_serial(inner, serial),
         _ => false,
     }
@@ -226,7 +229,7 @@ fn counters<'t>(snap: &haplak_db::RedbSnapshot, models: &Models, tables: &[&'t T
             None => 1,
         };
         let largest = match Snapshot::scan_last(snap, t.model, &haplak_db::KeyRange::all(), 1).into_iter().next() {
-            Some((_, row)) => models.row_json(t.model, row.model_version, &row.value)?[&t.primary].as_u64().map_or(1, |k| k.saturating_add(1)),
+            Some((_, row)) => models.row_json(t.model, row.model_version, &row.value)?[&t.primary[0]].as_u64().map_or(1, |k| k.saturating_add(1)),
             None => 1,
         };
         out.push((*t, held.max(largest)));
@@ -314,7 +317,7 @@ pub fn snapshot(source: &mut Source, models: &Models, opts: &ExportOptions, w: &
             out.put(&sql::create_indexes(d, t))?;
         }
         let tables: Vec<&Table> = sel.iter().map(|s| &s.table).collect();
-        out.put(&sql::foreign_keys(d, &tables))?;
+        out.put(&sql::foreign_keys(d, &tables).map_err(Error::Refused)?)?;
         for (t, next) in counters(snap, models, &tables)? {
             out.put(&sql::set_counter(d, t, next))?;
         }
@@ -335,7 +338,7 @@ pub fn snapshot(source: &mut Source, models: &Models, opts: &ExportOptions, w: &
                 let value = models.row_json(t.model, row.model_version, &row.value)?;
                 let b64 = (s.codec.encoding == Encoding::Postcard && row.model_version == s.codec.version)
                     .then(|| base64::engine::general_purpose::STANDARD.encode(row.value.bytes()));
-                let key = value.get(&t.primary).cloned().unwrap_or(J::Null);
+                let key = t.key_of(&value);
                 let value = for_json(s, value, items, opts.backup).map_err(Error::Refused)?;
                 out.put(&jsonl::line(&jsonl::Row { model: s.codec.name.to_string(), version: s.codec.version, key, value, b64 }))?;
                 rows += 1;
@@ -544,7 +547,7 @@ impl<'m> ChangeRun<'m> {
                 match last[&(model, (*k).clone())] {
                     Some((version, value)) => {
                         let json = self.models.row_json(model, version, value)?;
-                        let key = json.get(&t.primary).cloned().unwrap_or(J::Null);
+                        let key = t.key_of(&json);
                         puts.push((key, json));
                     }
                     None => removes.push(k),
@@ -554,7 +557,7 @@ impl<'m> ChangeRun<'m> {
             #[cfg(any(feature = "mariadb", feature = "postgres"))]
             if let Some(d) = dialect(self.format) {
                 // Every row written or removed is deleted, then the rows written inserted.
-                let key_cells: Vec<Cell> = keys.iter().map(|k| columns::key_cell(t, k)).collect::<Result<_, _>>().map_err(Error::Refused)?;
+                let key_cells: Vec<Vec<Cell>> = keys.iter().map(|k| columns::key_cells(t, k)).collect::<Result<_, _>>().map_err(Error::Refused)?;
                 out.push_str(&sql::delete(d, t, &key_cells).map_err(Error::Refused)?);
                 let rows: Vec<String> = puts
                     .iter()

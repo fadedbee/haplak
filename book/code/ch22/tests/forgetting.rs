@@ -8,7 +8,7 @@ use haplak::auth::UserIndex;
 use haplak::db::Freshness;
 use haplak::testing::http;
 use haplak::view::TimeZone;
-use shop::models::Order;
+use shop::models::{Delivery, Order, OrderLine};
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")
@@ -18,7 +18,7 @@ fn app() -> haplak::App {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forgotten_customer_is_gone_from_every_node() {
     let cluster =
-        haplak::testing::cluster("ch13-forget", 3, app, shop::router).await;
+        haplak::testing::cluster("ch22-forget", 3, app, shop::router).await;
     let addr = cluster.addr(0);
     let ann = common::customer(&cluster, 0, "ann").await;
     let towel = [("product", "8")];
@@ -46,19 +46,20 @@ async fn a_forgotten_customer_is_gone_from_every_node() {
         common::post(addr, "/account/forget", Some(&ann), &confirm).await;
     assert_eq!(gone.location(), Some("/"));
 
-    // On another node: no account, and the order kept without its
-    // customer or its address.
+    // On another node: no account, no address, and the order and its line
+    // kept without their customer.
     let n2 = &cluster.nodes[2].context.db;
-    let (user, order) = n2
+    let (user, order, lines, addresses) = n2
         .read(Freshness::Latest, |tx| {
             let user = tx.get_by(UserIndex::username, "ann")?;
-            let orders = tx.all::<Order>()?;
-            Ok((user, orders.into_iter().next().unwrap()))
+            let order = tx.get::<Order, _>(&1)?.unwrap();
+            let lines = tx.belonging_to::<OrderLine>(&order)?;
+            Ok((user, order, lines.len(), tx.count::<Delivery>()?))
         })
         .unwrap();
     assert!(user.is_none());
     assert_eq!(order.customer, None);
-    assert_eq!(order.delivery, None); // <1>
+    assert_eq!((lines, addresses), (1, 0)); // <1>
 
     // A new "ann" isn't given the old one's orders.
     let new_ann = common::customer(&cluster, 1, "ann").await;
@@ -77,7 +78,7 @@ async fn a_forgotten_customer_is_gone_from_every_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_address_is_unique_until_its_owner_is_forgotten() {
     let cluster =
-        haplak::testing::cluster("ch13-unique", 1, app, shop::router).await;
+        haplak::testing::cluster("ch22-unique", 1, app, shop::router).await;
     let ctx = &cluster.nodes[0].context;
     common::customer(&cluster, 0, "ann").await;
     common::customer(&cluster, 0, "bob").await;

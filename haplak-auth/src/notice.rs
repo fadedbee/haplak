@@ -6,7 +6,7 @@
 
 use crate::auth::Auth;
 use crate::core::models::{Recovery, User};
-use haplak_db::{Error, Tx};
+use haplak_db::{Error, Id, Tx};
 use haplak_mail::Mail;
 use haplak_view::{Lang, TextTemplate, msg};
 
@@ -31,7 +31,7 @@ impl Notice {
     /// Queues it for `user`, in `tx`, if they have a confirmed address.
     pub(crate) fn queue(&self, tx: &mut Tx, user: &User) -> Result<(), Error> {
         let address = if self.recovery {
-            tx.get::<Recovery, _>(&user.id)?.filter(|r| r.confirmed).map(|r| r.address)
+            tx.get::<Recovery, _>(&Id::of(user))?.filter(|r| r.confirmed).map(|r| r.address)
         } else {
             user.email.clone().filter(|_| user.email_confirmed)
         };

@@ -2,8 +2,8 @@
 //! with its content cleared afterwards; failures recorded; a permanent failure given up on;
 //! and a forgotten person's emails never sent.
 
-use haplak_db::{Database, DbConfig, Freshness, Models};
-use haplak_mail::{Deliverer, Email, Mail, Memory, SendError, State, deliver, forget};
+use haplak_db::{Database, DbConfig, Freshness, Id, Models};
+use haplak_mail::{Dead, Deliverer, Email, EmailContent, Mail, Memory, SendError, State, deliver, forget};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -87,6 +87,12 @@ fn email(db: &Database, id: &str) -> Email {
     db.read(Freshness::Latest, |tx| tx.get::<Email, str>(id)).unwrap().unwrap()
 }
 
+/// What email `id` says, if that is still kept.
+fn content(db: &Database, id: &str) -> Option<EmailContent> {
+    let id = Id::<Email>::new(id.to_string());
+    db.read(Freshness::Latest, move |tx| tx.get::<EmailContent, _>(&id)).unwrap()
+}
+
 #[test]
 fn each_email_goes_once_through_one_node_and_its_content_is_cleared() {
     let dir = temp_dir("once");
@@ -110,15 +116,15 @@ fn each_email_goes_once_through_one_node_and_its_content_is_cleared() {
     assert_eq!(message_ids.len(), 12);
     assert!(sent.iter().all(|m| m.from == FROM && m.message_id.ends_with("@example.com>")));
     // Every node records it sent, and none keeps its content.
-    assert!(eventually(|| ids.iter().all(|id| matches!(email(&dbs[0], id).state, State::Sent { .. }))));
+    assert!(eventually(|| ids.iter().all(|id| email(&dbs[0], id).state == State::Sent)));
     for id in &ids {
-        assert!(dbs.iter().all(|db| email(db, id).content.is_none()), "{id}");
+        assert!(dbs.iter().all(|db| content(db, id).is_none()), "{id}");
     }
     // What happened is dated in the order of the log, the same on every node.
     for id in &ids {
         let e = email(&dbs[0], id);
-        let State::Sent { at, .. } = e.state else { unreachable!() };
-        assert!(e.queued_at.time().is_some() && e.queued_at <= at, "{e:?}");
+        assert!(e.queued_at.time().is_some() && e.done_at.is_some_and(|at| e.queued_at <= at), "{e:?}");
+        assert!(e.node.is_some() && e.due_at.is_none(), "{e:?}");
         assert_eq!(email(&dbs[1], id), e);
     }
     stop(dir, workers, dbs);
@@ -133,16 +139,17 @@ fn failures_are_recorded_and_a_permanent_one_is_given_up_on() {
     let workers = workers(&dbs, &memory);
     let a = Mail::new("ann@example.com", "First", "text").unwrap();
     dbs[0].write(|tx| a.queue(tx)).unwrap();
-    assert!(eventually(|| matches!(email(&dbs[0], a.id()).state, State::Failed { .. })));
+    assert!(eventually(|| email(&dbs[0], a.id()).state == State::Failed));
     let e = email(&dbs[2], a.id());
     assert_eq!(e.attempts, 1);
+    assert_eq!(content(&dbs[2], a.id()).map(|c| c.to), Some("ann@example.com".into()), "kept, to try again");
     assert!(e.due_at.unwrap() >= e.queued_at.time().unwrap() + Duration::from_secs(59), "tried again after a minute");
 
     memory.fail_next(SendError { error: "550 no such user".into(), permanent: true });
     let b = Mail::new("bob@example.com", "Second", "text").unwrap();
     dbs[1].write(|tx| b.queue(tx)).unwrap();
-    assert!(eventually(|| matches!(email(&dbs[0], b.id()).state, State::Dead { .. })));
-    assert!(dbs.iter().all(|db| email(db, b.id()).content.is_none()));
+    assert!(eventually(|| email(&dbs[0], b.id()).why == Some(Dead::Permanent)));
+    assert!(dbs.iter().all(|db| content(db, b.id()).is_none()));
     assert!(memory.sent().is_empty());
     stop(dir, workers, dbs);
 }
@@ -179,7 +186,8 @@ fn a_forgotten_persons_emails_are_cleared_and_never_sent() {
     std::thread::sleep(Duration::from_millis(300));
     let sent = memory.sent();
     assert_eq!((sent.len(), sent[0].to.as_str()), (1, "bob@example.com"));
-    assert!(matches!(email(&dbs[2], a.id()).state, State::Dead { .. }));
-    assert_eq!(email(&dbs[2], a.id()).content, None);
+    let e = email(&dbs[2], a.id());
+    assert_eq!((e.state, e.why), (State::Dead, Some(Dead::Forgotten)));
+    assert_eq!(content(&dbs[2], a.id()), None);
     stop(dir, workers, dbs);
 }

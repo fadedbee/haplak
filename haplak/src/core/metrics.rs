@@ -3,6 +3,7 @@
 
 use crate::core::health::Health;
 use haplak_consensus::{Status, Verdict};
+use haplak_view::core::figures::Snapshot;
 use std::fmt::Write;
 
 /// The HTTP responses a node has given since it started, by class (1xx to 5xx).
@@ -11,6 +12,12 @@ pub type Responses = [u64; 5];
 /// Every figure, for `status` and `health` (the same node's, at the same moment), the
 /// database file's size, and the responses given.
 pub fn render(status: &Status, health: &Health, db_bytes: Option<u64>, responses: &Responses) -> String {
+    render_with(status, health, db_bytes, responses, None)
+}
+
+/// As [`render`], with the live pages' figures too, if given: how many are open, the round
+/// trips to their browsers, and the sockets that came back after their page lost one.
+pub fn render_with(status: &Status, health: &Health, db_bytes: Option<u64>, responses: &Responses, pages: Option<(usize, &Snapshot)>) -> String {
     let mut out = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, samples: &[(String, f64)]| {
         let _ = writeln!(out, "# HELP haplak_{name} {help}\n# TYPE haplak_{name} {kind}");
@@ -53,7 +60,32 @@ pub fn render(status: &Status, health: &Health, db_bytes: Option<u64>, responses
     metric("incarnation", "gauge", "How many times this node has started.", &one(status.incarnation as f64));
     let classes: Vec<(String, f64)> = responses.iter().enumerate().map(|(i, n)| (format!("{{class=\"{}xx\"}}", i + 1), *n as f64)).collect();
     metric("http_responses_total", "counter", "HTTP responses since this node started, by class.", &classes);
+    if let Some((open, figures)) = pages {
+        live_pages(&mut out, open, figures);
+    }
     out
+}
+
+fn live_pages(out: &mut String, open: usize, f: &Snapshot) {
+    let help = |out: &mut String, name: &str, kind: &str, help: &str| {
+        let _ = writeln!(out, "# HELP haplak_{name} {help}\n# TYPE haplak_{name} {kind}");
+    };
+    help(out, "live_pages", "gauge", "Live pages (WebSockets) open on this node.");
+    let _ = writeln!(out, "haplak_live_pages {open}");
+    help(out, "live_page_rtt_seconds", "histogram", "Round trips to visitors' browsers, timed by this node's WebSocket pings (one per page every 30 s).");
+    for (le, n) in &f.rtt_buckets {
+        let le = if le.is_infinite() { "+Inf".to_string() } else { le.to_string() };
+        let _ = writeln!(out, "haplak_live_page_rtt_seconds_bucket{{le=\"{le}\"}} {n}");
+    }
+    let _ = writeln!(out, "haplak_live_page_rtt_seconds_sum {}\nhaplak_live_page_rtt_seconds_count {}", f.rtt_sum_seconds, f.rtt_count);
+    help(out, "live_pages_moved_total", "counter", "Live pages whose socket came back here after they lost one, by why (lost, stopping, cannot-serve) and by the name it came back at (own, node, fresh, host, name). Only pages that may move say.");
+    for m in &f.moves {
+        let _ = writeln!(out, "haplak_live_pages_moved_total{{why=\"{}\",by=\"{}\"}} {}", m.why.as_str(), m.by.as_str(), m.sockets);
+    }
+    help(out, "live_page_move_tries_total", "counter", "The attempts those pages made, all told, by why and by the name: divided by the pages, how many each took.");
+    for m in &f.moves {
+        let _ = writeln!(out, "haplak_live_page_move_tries_total{{why=\"{}\",by=\"{}\"}} {}", m.why.as_str(), m.by.as_str(), m.tries);
+    }
 }
 
 /// The index into [`Responses`] for an HTTP status code.
@@ -64,6 +96,25 @@ pub fn class(code: u16) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_pages_are_a_histogram_and_counters() {
+        use haplak_view::core::figures::{By, Figures, Why};
+        let f = Figures::default();
+        f.round_trip(std::time::Duration::from_millis(30));
+        f.came_back(Why::Stopping, By::Node, 2);
+        let mut out = String::new();
+        live_pages(&mut out, 3, &f.snapshot());
+        assert!(out.contains("# TYPE haplak_live_page_rtt_seconds histogram\n"), "{out}");
+        assert!(out.contains("haplak_live_pages 3\n"));
+        assert!(out.contains("haplak_live_page_rtt_seconds_bucket{le=\"0.025\"} 0\n"));
+        assert!(out.contains("haplak_live_page_rtt_seconds_bucket{le=\"0.05\"} 1\n"));
+        assert!(out.contains("haplak_live_page_rtt_seconds_bucket{le=\"+Inf\"} 1\n"));
+        assert!(out.contains("haplak_live_page_rtt_seconds_sum 0.03\nhaplak_live_page_rtt_seconds_count 1\n"));
+        assert!(out.contains("haplak_live_pages_moved_total{why=\"stopping\",by=\"node\"} 1\n"));
+        assert!(out.contains("haplak_live_pages_moved_total{why=\"lost\",by=\"fresh\"} 0\n"));
+        assert!(out.contains("haplak_live_page_move_tries_total{why=\"stopping\",by=\"node\"} 2\n"));
+    }
 
     #[test]
     fn classes() {

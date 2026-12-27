@@ -1,6 +1,5 @@
 //! The stock page's sold count: how many of each product the orders hold,
-//! found through the orders' index of their lines' products, and kept up to
-//! date as orders are placed.
+//! which the database totals, kept up to date as orders are placed.
 
 mod common;
 

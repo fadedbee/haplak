@@ -19,6 +19,7 @@
 //! sum Order total_pence               a sum's total, over the whole table
 //! sum_by Order spent 1                a grouped sum's total, for one key (or a range)
 //! sums_by Order spent                 each group, with its total
+//! log 2                               a slot of the node's log, its transactions decoded
 //! ```
 //!
 //! A key is typed as it is shown: `17`, `brown-betty-4`, `2026-12-24`,
@@ -32,6 +33,7 @@
 use super::envelope::KeyRange;
 use super::fields::{FieldDef, FieldsDef, IndexInfo, Shape};
 use super::key::{Key, ToKey};
+use haplak_db_query::{CmpOp, Expr, FieldRef, Literal, Value as QValue};
 use serde_json::Value as J;
 
 /// What a command asks for. Keys and ranges are still text: what they mean depends on the
@@ -51,7 +53,27 @@ pub enum Command {
     /// `sum` (no key) and `sum_by`.
     Sum { model: String, sum: String, key: Option<String> },
     SumsBy { model: String, sum: String, range: String },
+    /// A query's rows (`SELECT ..`, or `select FROM ..`), as `query!` would give them.
+    Select { query: String },
+    /// How a query reads.
+    Explain { query: String },
+    /// The `Tx` calls that do a query, to paste into an app.
+    Rust { query: String },
+    /// Slots of the node's log, their transactions decoded.
+    Log(LogAsk),
 }
+
+/// Which slots of the log `log` shows, and how.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogAsk {
+    /// The slots, from (inclusive) and to (exclusive): `None` for the latest few, a line each.
+    pub slots: Option<(Option<u64>, Option<u64>)>,
+    /// As JSON, for `jq`.
+    pub json: bool,
+}
+
+/// How many slots `log` lists, with no range.
+pub const LOG_LATEST: usize = 10;
 
 /// Some rows of a model, in the order of its primary key or of an index.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,10 +101,18 @@ belonging_to MODEL KEY OTHER    the rows of OTHER with a reference to one
 sum MODEL SUM                   a sum's total, over the whole table
 sum_by MODEL SUM KEY            a grouped sum's total for a key (or over a range)
 sums_by MODEL SUM [RANGE]       each group of a grouped sum, with its total
+SELECT [FIELDS] FROM MODEL ..   the rows a query gives, as query! would (select FROM Order ..)
+explain QUERY                   how a query reads: the key or index, and what is filtered
+rust QUERY                      the Tx calls that do a query, to paste into an app
+log [SLOTS] [--json]            the log: the latest slots, or slots (2, 2..5) in full
 quit                            (or ctrl-D)
 
 A range is KEY, A..B, A..=B, A.., ..B or ..=B. A key of several fields has commas between
-them, and may stop early: last 20 Order customer_placed_at 1";
+them, and may stop early: last 20 Order customer_placed_at 1
+
+A query is query!'s: [SELECT ..] FROM Model [JOIN Model [ON ..]] [WHERE ..] [ORDER BY ..]
+[LIMIT n], keywords in capitals, strings in double quotes, fields by their Rust names:
+SELECT COUNT(*) FROM Order WHERE customer = 3 AND total_pence > 5000";
 
 /// A line's words: split at spaces outside double quotes, which stay in the words.
 pub fn words(line: &str) -> Result<Vec<String>, String> {
@@ -122,6 +152,20 @@ fn split(text: &str, at: impl Fn(&str) -> Option<usize>) -> Result<Vec<String>, 
 
 /// Reads a command; `None` for an empty line.
 pub fn parse(line: &str) -> Result<Option<Command>, String> {
+    // A query is the rest of the line, as written.
+    let trimmed = line.trim();
+    let (first, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+    let rest = rest.trim().to_string();
+    let starts_with_from = rest.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("FROM"));
+    match first.to_lowercase().as_str() {
+        "select" if rest.is_empty() => return Err("usage: SELECT [FIELDS] FROM MODEL .. (or select FROM MODEL ..)".into()),
+        "select" if starts_with_from => return Ok(Some(Command::Select { query: rest })),
+        "select" => return Ok(Some(Command::Select { query: format!("SELECT {rest}") })),
+        "explain" | "rust" if rest.is_empty() => return Err(format!("usage: {} QUERY", first.to_lowercase())),
+        "explain" => return Ok(Some(Command::Explain { query: rest })),
+        "rust" => return Ok(Some(Command::Rust { query: rest })),
+        _ => {}
+    }
     let words = words(line)?;
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let own = |s: &str| s.to_string();
@@ -154,11 +198,39 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("sum_by", [model, sum, key]) => Command::Sum { model: own(model), sum: own(sum), key: Some(own(key)) },
         ("sums_by", [model, sum]) => Command::SumsBy { model: own(model), sum: own(sum), range: "..".into() },
         ("sums_by", [model, sum, range]) => Command::SumsBy { model: own(model), sum: own(sum), range: own(range) },
+        ("log", _) => log_ask(rest)?,
         (known, _) => match HELP.lines().find(|l| l.split(' ').next() == Some(known)) {
             Some(usage) => return Err(format!("usage: {}", usage.split("   ").next().unwrap_or(usage).trim())),
             None => return Err(format!("no command {command:?} (help lists them)")),
         },
     }))
+}
+
+/// `log`'s words: a range of slots, `--json`, both or neither.
+fn log_ask(words: &[&str]) -> Result<Command, String> {
+    let json = words.contains(&"--json");
+    let slots = match words.iter().filter(|w| **w != "--json").collect::<Vec<_>>()[..] {
+        [] => None,
+        [range] => Some(slot_range(range)?),
+        _ => return Err("usage: log [SLOTS] [--json], as log 2 or log 2..5".into()),
+    };
+    Ok(Command::Log(LogAsk { slots, json }))
+}
+
+/// Slots typed as a range (`2`, `2..5`, `2..=5`, `2..`, `..5`, `..=5`, `..`): from (inclusive)
+/// and to (exclusive).
+pub fn slot_range(text: &str) -> Result<(Option<u64>, Option<u64>), String> {
+    let slot = |t: &str| t.parse::<u64>().map_err(|_| format!("{t:?} isn't a slot: log 2, or log 2..5"));
+    let bound = |t: &str| if t.is_empty() { Ok(None) } else { slot(t).map(Some) };
+    let Some((from, to)) = text.split_once("..") else {
+        let n = slot(text)?;
+        return Ok((Some(n), Some(n.saturating_add(1))));
+    };
+    let to = match to.strip_prefix('=') {
+        Some(through) => bound(through)?.map(|n| n.saturating_add(1)),
+        None => bound(to)?,
+    };
+    Ok((bound(from)?, to))
 }
 
 /// A part of a key as typed: what is in its quotes, if it has them.
@@ -252,6 +324,153 @@ pub fn key_range(shape: &Shape, text: &str) -> Result<KeyRange, String> {
             },
         },
         _ => return Err(format!("{text} isn't a range: A..B has one `..`")),
+    })
+}
+
+/// The key bytes of a value as serde writes it, of a field or key of `shape` (references'
+/// keys resolved): what `query!` compares as Rust does. `None` for one the console can't
+/// compare: a type of the app's own, a list or a map.
+pub fn json_key(shape: &Shape, value: &J) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    write_json(shape, value, &mut out)?;
+    Some(out)
+}
+
+fn write_json(shape: &Shape, value: &J, out: &mut Vec<u8>) -> Option<()> {
+    macro_rules! int {
+        ($t:ty, $get:ident) => {
+            <$t>::try_from(value.$get()?).ok()?.write_key(out)
+        };
+    }
+    match (shape, value) {
+        (Shape::Option(_), J::Null) => out.push(0),
+        (Shape::Option(inner), v) => {
+            out.push(1);
+            write_json(inner, v, out)?;
+        }
+        (Shape::Id { key, .. }, v) => write_json(key, v, out)?,
+        (Shape::Bool, J::Bool(b)) => b.write_key(out),
+        (Shape::U8, _) => int!(u8, as_u64),
+        (Shape::U16, _) => int!(u16, as_u64),
+        (Shape::U32, _) => int!(u32, as_u64),
+        (Shape::U64, _) => value.as_u64()?.write_key(out),
+        (Shape::U128, v) => serde_json::from_value::<u128>(v.clone()).ok()?.write_key(out),
+        (Shape::I8, _) => int!(i8, as_i64),
+        (Shape::I16, _) => int!(i16, as_i64),
+        (Shape::I32, _) => int!(i32, as_i64),
+        (Shape::I64, _) => value.as_i64()?.write_key(out),
+        (Shape::I128, v) => serde_json::from_value::<i128>(v.clone()).ok()?.write_key(out),
+        (Shape::F32, _) => (value.as_f64()? as f32).write_key(out),
+        (Shape::F64, _) => value.as_f64()?.write_key(out),
+        (Shape::Char, J::String(s)) => s.parse::<char>().ok()?.write_key(out),
+        (Shape::String, J::String(s)) => s.write_key(out),
+        (Shape::Date, J::String(s)) => s.parse::<super::time::Date>().ok()?.write_key(out),
+        (Shape::Time(_), _) => value.as_u64()?.write_key(out),
+        (Shape::Tuple(shapes), J::Array(parts)) if shapes.len() == parts.len() => {
+            for (shape, part) in shapes.iter().zip(parts) {
+                write_json(shape, part, out)?;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A query's literal, as written.
+pub fn literal_text(lit: &Literal) -> String {
+    match lit {
+        Literal::Number(n) => n.clone(),
+        Literal::Str(s) => J::String(s.clone()).to_string(),
+        Literal::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
+    }
+}
+
+/// The key bytes of a query's literal, for a field or key of `shape`: an `Option`'s `Some`.
+/// A literal of the wrong kind (a string for a number) is refused.
+pub fn literal_key(shape: &Shape, lit: &Literal) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_literal(shape, lit, &mut out)?;
+    Ok(out)
+}
+
+fn write_literal(shape: &Shape, lit: &Literal, out: &mut Vec<u8>) -> Result<(), String> {
+    let text = match (shape, lit) {
+        (Shape::Option(inner), _) => {
+            out.push(1);
+            return write_literal(inner, lit, out);
+        }
+        (Shape::Id { key, .. }, _) => return write_literal(key, lit, out),
+        (Shape::String | Shape::Char, Literal::Str(s)) => J::String(s.clone()).to_string(),
+        (Shape::Date | Shape::Time(_), Literal::Str(s)) => s.clone(),
+        (Shape::Time(_), Literal::Number(n)) => {
+            n.parse::<u64>().map_err(|_| format!("{n} isn't a time: give one as \"2026-12-24T09:30:00Z\", or milliseconds since 1970"))?.write_key(out);
+            return Ok(());
+        }
+        (Shape::Bool, Literal::Bool(b)) => b.to_string(),
+        (Shape::U8 | Shape::U16 | Shape::U32 | Shape::U64 | Shape::U128 | Shape::I8 | Shape::I16 | Shape::I32 | Shape::I64 | Shape::I128 | Shape::F32 | Shape::F64, Literal::Number(n)) => n.clone(),
+        _ => return Err(format!("{} isn't a {}", literal_text(lit), shape_text(shape))),
+    };
+    write_part(shape, &text, out)
+}
+
+/// A field's shape and value, as `passes` asks for them.
+pub type FieldValue<'f> = &'f dyn Fn(&FieldRef) -> Result<(Shape, J), String>;
+
+/// Whether a row passes `e`, given each field's shape (references' keys resolved) and value
+/// as serde writes it. It means what it means in `query!`: an `Option` compares its `Some`
+/// with a value (`None` below every `Some`), and values compare as their keys do.
+pub fn passes(e: &Expr, field: FieldValue<'_>) -> Result<bool, String> {
+    let key_of = |f: &FieldRef| -> Result<(Shape, J, Vec<u8>), String> {
+        let (shape, value) = field(f)?;
+        let key = json_key(&shape, &value).ok_or_else(|| format!("{} is a {}, which the console can't compare", f.text(), shape_text(&shape)))?;
+        Ok((shape, value, key))
+    };
+    let lit = |shape: &Shape, v: &QValue| match v {
+        QValue::Literal(lit, _) => literal_key(shape, lit),
+        QValue::Hole { text, .. } => Err(format!("{{{text}}}: values here are literals")),
+    };
+    Ok(match e {
+        Expr::Or(a, b) => passes(a, field)? || passes(b, field)?,
+        Expr::And(a, b) => passes(a, field)? && passes(b, field)?,
+        Expr::Not(a, _) => !passes(a, field)?,
+        Expr::Cmp { field: f, op, value } => {
+            let (shape, _, key) = key_of(f)?;
+            let o = key.cmp(&lit(&shape, value)?);
+            match op {
+                CmpOp::Eq => o.is_eq(),
+                CmpOp::Ne => o.is_ne(),
+                CmpOp::Lt => o.is_lt(),
+                CmpOp::Le => o.is_le(),
+                CmpOp::Gt => o.is_gt(),
+                CmpOp::Ge => o.is_ge(),
+            }
+        }
+        Expr::Between { field: f, low, high } => {
+            let (shape, _, key) = key_of(f)?;
+            lit(&shape, low)? <= key && key <= lit(&shape, high)?
+        }
+        Expr::In { field: f, values } => {
+            let (shape, _, key) = key_of(f)?;
+            let mut any = false;
+            for v in values {
+                any |= lit(&shape, v)? == key;
+            }
+            any
+        }
+        Expr::InHole { field: f, .. } => return Err(format!("{} IN {{..}}: values here are literals", f.text())),
+        Expr::Like { field: f, prefix, .. } => match field(f)? {
+            (Shape::String | Shape::Option(_), J::String(s)) => s.starts_with(prefix.as_str()),
+            (Shape::Option(_), J::Null) => false,
+            (shape, _) => return Err(format!("{} is a {}: LIKE takes a string", f.text(), shape_text(&shape))),
+        },
+        Expr::IsNull { field: f, not } => match field(f)? {
+            (Shape::Option(_), v) => v.is_null() != *not,
+            _ => return Err(format!("`{}` isn't an `Option`, so it is never NULL", f.name.text)),
+        },
+        Expr::Field(f) => match field(f)? {
+            (Shape::Bool | Shape::Option(_), v) => v == J::Bool(true),
+            (shape, _) => return Err(format!("{} is a {}, not a bool", f.text(), shape_text(&shape))),
+        },
     })
 }
 
@@ -424,6 +643,78 @@ pub fn shape_text(shape: &Shape) -> String {
 mod tests {
     use super::super::fields::TimeSource;
     use super::*;
+
+    #[test]
+    fn log_takes_slots_as_a_range_and_json_on_request() {
+        let ask = |line: &str| match parse(line) {
+            Ok(Some(Command::Log(ask))) => Ok((ask.slots, ask.json)),
+            Ok(other) => panic!("{line}: {other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(ask("log"), Ok((None, false)));
+        assert_eq!(ask("log --json"), Ok((None, true)));
+        assert_eq!(ask("log 2"), Ok((Some((Some(2), Some(3))), false)));
+        assert_eq!(ask("log 2..5 --json"), Ok((Some((Some(2), Some(5))), true)));
+        assert_eq!(ask("log --json 2..=5"), Ok((Some((Some(2), Some(6))), true)));
+        assert_eq!(ask("log 7.."), Ok((Some((Some(7), None)), false)));
+        assert_eq!(ask("log ..=3"), Ok((Some((None, Some(4))), false)));
+        assert_eq!(ask("log .."), Ok((Some((None, None)), false)));
+        assert!(ask("log two").unwrap_err().contains("isn't a slot"));
+        assert!(ask("log 2 3").unwrap_err().contains("usage: log"));
+    }
+
+    #[test]
+    fn values_and_literals_key_as_rust_does() {
+        use serde_json::json;
+        let opt = |s: Shape| Shape::Option(Box::new(s));
+        assert_eq!(json_key(&opt(Shape::U32), &json!(5)), Some(Some(5u32).to_key().0));
+        assert_eq!(json_key(&opt(Shape::U32), &J::Null), Some(None::<u32>.to_key().0));
+        assert_eq!(json_key(&Shape::I64, &json!(-3)), Some((-3i64).to_key().0));
+        assert_eq!(json_key(&Shape::String, &json!("a\u{0}b")), Some("a\0b".to_key().0));
+        assert_eq!(json_key(&Shape::Date, &json!("2026-12-24")), Some("2026-12-24".parse::<super::super::time::Date>().unwrap().to_key().0));
+        assert_eq!(json_key(&Shape::Id { model: "U".into(), key: Box::new(Shape::U64) }, &json!(7)), Some(7u64.to_key().0));
+        assert_eq!(json_key(&Shape::Json, &json!({"a": 1})), None, "an app's own type");
+        assert_eq!(json_key(&Shape::U8, &json!(300)), None, "out of range");
+        assert_eq!(literal_key(&opt(Shape::U32), &Literal::Number("5".into())).unwrap(), Some(5u32).to_key().0);
+        assert_eq!(literal_key(&Shape::String, &Literal::Str("x\"y".into())).unwrap(), "x\"y".to_key().0);
+        assert_eq!(literal_key(&Shape::F64, &Literal::Number("-1.5".into())).unwrap(), (-1.5f64).to_key().0);
+        assert!(literal_key(&Shape::U32, &Literal::Str("5".into())).unwrap_err().contains("\"5\" isn't a u32"));
+        assert!(literal_key(&Shape::String, &Literal::Number("5".into())).unwrap_err().contains("5 isn't a String"));
+        assert!(literal_key(&Shape::U8, &Literal::Number("300".into())).is_err());
+    }
+
+    #[test]
+    fn a_row_passes_a_where_as_rust_would_judge_it() {
+        use haplak_db_query::{lex, parse, Dialect};
+        use serde_json::json;
+        let row = json!({"stock": 3, "added": null, "name": "Brown Betty", "on": true, "tags": [1]});
+        let shapes = [("stock", Shape::U32), ("added", Shape::Option(Box::new(Shape::U64))), ("name", Shape::String), ("on", Shape::Bool), ("tags", Shape::Seq(Box::new(Shape::U8)))];
+        let field = |f: &FieldRef| -> Result<(Shape, J), String> {
+            let (_, shape) = shapes.iter().find(|(n, _)| *n == f.name.text).ok_or("no field")?;
+            Ok((shape.clone(), row[&f.name.text].clone()))
+        };
+        let judge = |w: &str| {
+            let q = parse(&lex(&format!("FROM P WHERE {w}")).unwrap(), Dialect::Console).unwrap();
+            passes(&q.filter.unwrap().1, &field)
+        };
+        for (w, want) in [
+            ("stock < 5 AND on", true),
+            ("stock BETWEEN 4 AND 9", false),
+            ("stock IN (1, 3)", true),
+            // `None` is below every `Some`.
+            ("added < 1", true),
+            ("added >= 0", false),
+            ("added IS NULL AND NOT added IS NOT NULL", true),
+            (r#"name LIKE "Brown%" OR stock = 0"#, true),
+            ("added != 2", true),
+        ] {
+            assert_eq!(judge(w), Ok(want), "{w}");
+        }
+        assert!(judge("tags = 1").unwrap_err().contains("can't compare"));
+        assert!(judge("stock IS NULL").unwrap_err().contains("isn't an `Option`"));
+        assert!(judge(r#"stock = "3""#).unwrap_err().contains("isn't a u32"));
+        assert!(judge("stock LIKE \"3%\"").unwrap_err().contains("LIKE takes a string"));
+    }
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -451,7 +742,13 @@ mod tests {
         let e = |line: &str| parse(line).unwrap_err();
         assert!(e("last Order").contains("last 20 Order") && e("last x Order").contains("isn't a number"));
         assert!(e("get Order").contains("usage: get MODEL KEY"), "{}", e("get Order"));
-        assert!(e("select * from Order").contains("no command \"select\""));
+        assert_eq!(ok("select * FROM Order  LIMIT 3"), Command::Select { query: "SELECT * FROM Order  LIMIT 3".into() });
+        assert_eq!(ok("SELECT COUNT(*) FROM Order"), Command::Select { query: "SELECT COUNT(*) FROM Order".into() });
+        assert_eq!(ok("select from Order"), Command::Select { query: "from Order".into() });
+        assert_eq!(ok("explain FROM Order"), Command::Explain { query: "FROM Order".into() });
+        assert_eq!(ok("rust FROM Order WHERE customer = {c}"), Command::Rust { query: "FROM Order WHERE customer = {c}".into() });
+        assert!(e("select").contains("usage: SELECT"));
+        assert!(e("rust").contains("usage: rust QUERY"));
         assert!(e(r#"get Page "a"#).contains("isn't closed"));
     }
 

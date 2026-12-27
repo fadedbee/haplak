@@ -1,7 +1,9 @@
 //! The product form: checked as it's typed, refused when a code is taken,
 //! and saved by the live page when it's sent.
 
+use haplak::db::Freshness;
 use haplak::testing::{LiveClient, Outcome, http};
+use shop::models::Product;
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")
@@ -103,3 +105,37 @@ async fn a_products_code_is_corrected_but_its_address_stays() {
     cluster.stop().await;
 }
 // ANCHOR_END: corrected
+
+// ANCHOR: kept
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_keeps_the_stock_there_is_now() {
+    let cluster =
+        haplak::testing::cluster("ch05-kept", 1, app, shop::router).await;
+    let addr = cluster.addr(0);
+    let path = "/admin/products/8/edit";
+    let mut page = LiveClient::connect(addr, path, None).await.unwrap();
+
+    // While the form is open, one of the twenty towels goes.
+    let db = &cluster.nodes[0].context.db;
+    db.write(|tx| {
+        let towel = tx.get::<Product, _>(&8)?.unwrap();
+        tx.update(Product { stock: 19, ..towel }) // <1>
+    })
+    .unwrap();
+
+    let changed = [
+        ("code", "linen-towel"),
+        ("name", "Linen towel"),
+        ("price", "9.00"),
+        ("stock", "20"), // <2>
+        ("description", "Dries a teapot without a streak."),
+    ];
+    page.submit("save", &changed).await.unwrap();
+    let towel = db
+        .read(Freshness::Latest, |tx| tx.get::<Product, _>(&8))
+        .unwrap()
+        .unwrap();
+    assert_eq!((towel.name.as_str(), towel.stock), ("Linen towel", 19));
+    cluster.stop().await;
+}
+// ANCHOR_END: kept

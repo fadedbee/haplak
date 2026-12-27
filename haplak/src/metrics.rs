@@ -9,6 +9,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use haplak_db::Database;
+use haplak_view::OpenPages;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,19 +37,25 @@ impl Counters {
 /// The route, for merging into an app's router (`haplak::App` does): the node's database,
 /// its file (for its size), and the responses counted.
 pub fn router(db: Arc<Database>, db_path: PathBuf, counters: Arc<Counters>) -> Router {
-    Router::new().route(PATH, get(serve)).with_state((db, Arc::new(db_path), counters))
+    Router::new().route(PATH, get(serve)).with_state((db, Arc::new(db_path), counters, None))
 }
 
-type Served = (Arc<Database>, Arc<PathBuf>, Arc<Counters>);
+/// As [`router`], with the app's live pages' figures too (`haplak::App` gives them).
+pub fn router_with(db: Arc<Database>, db_path: PathBuf, counters: Arc<Counters>, pages: OpenPages) -> Router {
+    Router::new().route(PATH, get(serve)).with_state((db, Arc::new(db_path), counters, Some(pages)))
+}
 
-async fn serve(State((db, db_path, counters)): State<Served>, request: Request) -> Response {
+type Served = (Arc<Database>, Arc<PathBuf>, Arc<Counters>, Option<OpenPages>);
+
+async fn serve(State((db, db_path, counters, pages)): State<Served>, request: Request) -> Response {
     if !crate::up::is_local(&request) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let status = db.node().status().snapshot();
     let health = crate::up::judge(&status, &db);
     let db_bytes = std::fs::metadata(db_path.as_path()).ok().map(|m| m.len());
-    let text = metrics::render(&status, &health, db_bytes, &counters.now());
+    let figures = pages.as_ref().map(|p| (p.open(), p.figures()));
+    let text = metrics::render_with(&status, &health, db_bytes, &counters.now(), figures.as_ref().map(|(open, f)| (*open, f)));
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], text).into_response()
 }
 

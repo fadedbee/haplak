@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..<signature>
-//! {"qpx":9,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}
+//! {"qpx":10,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}
 //! ```
 //!
 //! The first line is a compact JWS whose payload part is empty (detached):
@@ -72,7 +72,7 @@ use super::types::NodeId;
 use serde::{Deserialize, Serialize};
 
 /// The payload format, `qpx` in every frame.
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// Largest frame accepted over TCP (from peers, and from clients).  The
 /// largest legitimate one is a message holding [`MAX_MESSAGE_BYTES`] of
@@ -534,7 +534,7 @@ mod tests {
             format!(
                 "{}..\n{}",
                 b64url(UNSIGNED_HEADER.as_bytes()),
-                r#"{"qpx":9,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}"#
+                r#"{"qpx":10,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}"#
             )
         );
         let signed = String::from_utf8(Framer::new(Some(b"k"), "demo", 1).seal(0, 4, Stream::Tcp, 0, S, &status())).unwrap();
@@ -627,7 +627,7 @@ mod tests {
         let hs = Handshake { kind: INIT, from: 0x0102, to: 3, inc: 7, hid: 9, noise: [0xaa; NOISE_LEN] };
         let bytes = hs.encode();
         assert_eq!(bytes.len(), HANDSHAKE_LEN);
-        assert_eq!(&bytes[..20], &[1, 9, 0, 0, 2, 1, 3, 0, 7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[..20], &[1, 10, 0, 0, 2, 1, 3, 0, 7, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(Handshake::parse(&bytes), Some(hs));
         let reply = Handshake { kind: REPLY, ..hs };
         assert_eq!(Handshake::parse(&reply.encode()), Some(reply));
@@ -643,7 +643,7 @@ mod tests {
         let h = DataHeader { flags: COMPRESSED, stream: Stream::Tcp, session: [5; SESSION_ID], ctr: 0x0102, stamp };
         let mut frame = h.encode().to_vec();
         assert_eq!(frame.len(), DATA_HEADER);
-        assert_eq!(&frame[..4], &[DATA, 9, 1, 1]);
+        assert_eq!(&frame[..4], &[DATA, 10, 1, 1]);
         assert_eq!(&frame[16..24], &[2, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&frame[24..36], &[0x0d, 0x0c, 0x0b, 0x0a, 7, 0, 0, 0, 0, 1, 0, 0]);
         assert_eq!(&frame[36..], &[8, 7, 6, 5, 4, 3, 2, 1], "the sender's clock");

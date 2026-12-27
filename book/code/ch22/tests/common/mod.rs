@@ -71,17 +71,29 @@ pub async fn admin(cluster: &Cluster, node: usize, name: &str) -> String {
 
 /// Sets up two-factor login for the session's user, on the account page,
 /// as they would with an authenticator app; the secret.
-pub async fn enrol(addr: SocketAddr, session: &str, password: &str) -> String {
+pub async fn enrol(
+    addr: SocketAddr,
+    session: &str,
+    password: &str,
+) -> String {
     let path = haplak::auth::paths::two_factor();
     let page = LiveClient::connect(addr, &path, Some(session)).await;
     let mut page = page.unwrap();
-    page.submit("begin", &[("password", password)]).await.unwrap();
+    page.submit("begin", &[("password", password)])
+        .await
+        .unwrap();
     let html = page.html();
     let start = html.find("id=\"secret\">").expect("the secret") + 12;
     let secret = html[start..].split('<').next().unwrap().to_string();
     let code = haplak::auth::testing::current_code(&secret).unwrap();
-    page.submit("confirm", &[("code", code.as_str())]).await.unwrap();
-    assert!(page.html().contains("Your recovery codes"), "{}", page.html());
+    page.submit("confirm", &[("code", code.as_str())])
+        .await
+        .unwrap();
+    assert!(
+        page.html().contains("Your recovery codes"),
+        "{}",
+        page.html()
+    );
     secret
 }
 

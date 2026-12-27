@@ -36,14 +36,49 @@ struct LogLine<C> {
     dup: Vec<bool>,
 }
 
-/// One line of `recorder.wal`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One line of `recorder.wal`: which one, its keys say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum WalLine {
     Isr { slot: Slot, isr: Isr },
     Led { led: Slot },
     /// A floor promise, `[floor, from]` (see [`super::floor`]; prototype).
     Promise { promise: (u64, Slot) },
+}
+
+// Not derived (`untagged`): that reads a line into serde's own buffer first, in which a
+// command written as JSON (`"json":{..}`, see `Command`) can't be read back as its text.
+impl<'de> Deserialize<'de> for WalLine {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<WalLine, D::Error> {
+        struct Line;
+        impl<'de> serde::de::Visitor<'de> for Line {
+            type Value = WalLine;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a recorder WAL line")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<WalLine, A::Error> {
+                let (mut slot, mut isr, mut led, mut promise) = (None, None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "slot" => slot = Some(map.next_value()?),
+                        "isr" => isr = Some(map.next_value()?),
+                        "led" => led = Some(map.next_value()?),
+                        "promise" => promise = Some(map.next_value()?),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match (slot, isr, led, promise) {
+                    (Some(slot), Some(isr), _, _) => Ok(WalLine::Isr { slot, isr }),
+                    (_, _, Some(led), _) => Ok(WalLine::Led { led }),
+                    (_, _, _, Some(promise)) => Ok(WalLine::Promise { promise }),
+                    _ => Err(serde::de::Error::custom("data did not match any variant of WalLine")),
+                }
+            }
+        }
+        d.deserialize_map(Line)
+    }
 }
 
 /// The log line for `entry` at `slot`, with its newline.  `dup` has a flag
@@ -85,7 +120,7 @@ impl IdxRow {
             return None;
         }
         let u = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
-        Some(bytes.chunks_exact(Self::BYTES).map(|c| IdxRow { offset: u(&c[..8]), index: u(&c[8..16]), time: u(&c[16..]) }).collect())
+        Some(bytes.as_chunks::<{ Self::BYTES }>().0.iter().map(|c| IdxRow { offset: u(&c[..8]), index: u(&c[8..16]), time: u(&c[16..]) }).collect())
     }
 }
 
@@ -397,6 +432,20 @@ mod tests {
         let (recorder, led) = parse_wal(&lines(&wal), 2).unwrap();
         assert_eq!((recorder.keys().copied().collect::<Vec<_>>(), led), (vec![3], BTreeSet::from([3])), "slot 1 is decided");
         assert!(parse_wal(&["{\"slot\":1}".into()], 0).unwrap_err().starts_with("line 1"));
+    }
+
+    #[test]
+    fn a_json_command_reads_back_exactly_from_the_log_and_the_wal() {
+        let text = r#"{"format":7,"writes":[{"n":1.0}]}"#;
+        let cmd = Command { id: CmdId { node: 0, inc: 1, seq: 3 }, key: Some("k".into()), text: text.into(), items: Vec::new() };
+        let e = Entry { at: 5, by: 1, cmds: vec![cmd.clone()] };
+        let line = log_line(0, &e, &[]);
+        assert!(String::from_utf8(line.clone()).unwrap().contains(&format!(r#""json":{text}"#)), "written as JSON");
+        assert_eq!(parse_log(&lines(&line)).unwrap(), vec![(e, vec![])]);
+        let mut i = Isr::default();
+        i.record(4, Proposal { stamp: 0, priority: 1, proposer: 0, cmds: vec![cmd] });
+        let (recorder, _) = parse_wal(&lines(&wal_line(&WalLine::Isr { slot: 0, isr: i.clone() })), 0).unwrap();
+        assert_eq!(recorder.get(&0), Some(&i));
     }
 
     #[test]

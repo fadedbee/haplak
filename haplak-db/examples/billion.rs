@@ -12,6 +12,8 @@
 //!
 //! Each node reports when its database has opened (caught up with what the cluster had
 //! decided when it began), and at the end its peak memory (`VmHWM`) and its files' sizes.
+//! Once every node has stopped, the three databases are checked to be at the same slot with
+//! the same contents; the run exits with an error if they aren't.
 //! The results are printed, and written to `<dir>/results.json`.
 //!
 //! **It is not run by `cargo test`, and must not be run at full size in the development VM**
@@ -351,6 +353,12 @@ struct Results {
     peak_memory: Vec<Option<u64>>,
     db_bytes: Vec<u64>,
     node_dir_bytes: Vec<u64>,
+    /// Whether, once all were stopped, the three databases were at the same slot with the same
+    /// contents (haplak-db's `verify`, as `run.sh` uses): a node that started but diverged would
+    /// pass the timings, not this.
+    agree: bool,
+    /// `verify`'s report: each file's slot and state hash.
+    agreement: String,
 }
 
 /// Bytes a row takes on disk, over the three nodes, as estimated for the free-space check:
@@ -437,6 +445,10 @@ fn run(a: RunArgs) {
     for i in 0..3 {
         c.stop(i);
     }
+    // Every case over, every node stopped: do the three databases agree?
+    let files: Vec<PathBuf> = (0..3).map(|i| s.dir.join(format!("n{i}.redb"))).collect();
+    let verified = haplak_db::verify::verify(&files).expect("the databases can be read");
+    println!("{}", verified.report());
     let results = Results {
         rows: a.rows,
         load_ms,
@@ -451,8 +463,14 @@ fn run(a: RunArgs) {
         peak_memory,
         db_bytes: (0..3).map(|i| dir_bytes(&s.dir.join(format!("n{i}.redb")))).collect(),
         node_dir_bytes: (0..3).map(|i| dir_bytes(&s.dir.join(format!("n{i}")))).collect(),
+        agree: verified.agree(),
+        agreement: verified.report(),
     };
     let json = serde_json::to_string_pretty(&results).expect("results serialise");
     std::fs::File::create(s.dir.join("results.json")).and_then(|mut f| f.write_all(json.as_bytes())).expect("results.json");
     println!("{json}");
+    if !results.agree {
+        eprintln!("billion: the databases DIFFER (see results.json)");
+        std::process::exit(1);
+    }
 }

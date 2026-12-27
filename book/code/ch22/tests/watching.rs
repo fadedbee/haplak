@@ -1,5 +1,6 @@
 //! Watching the shop run: the status page, for admins only, kept up to
-//! date; the data pages, which show no one's personal data; and `/metrics`, for monitoring on the node's own machine.
+//! date; the data pages, which show no one's personal data; and
+//! `/metrics`, for monitoring on the node's own machine.
 
 mod common;
 
@@ -64,6 +65,8 @@ async fn admins_see_the_data_but_not_what_is_hidden() {
     let products = look(dear).await;
     assert!(products.contains("brown-betty-4"), "{products}");
     assert!(!products.contains("tea-towel"), "{products}");
+    let stock = look("/admin/data/Stock").await;
+    assert!(stock.contains("available"), "{stock}");
     let users = look("/admin/data/User").await;
     assert!(users.contains("staff") && users.contains("(secret)"));
     assert!(users.contains("(hidden)"), "an email address: {users}");
@@ -85,6 +88,7 @@ async fn metrics_for_the_nodes_own_machine() {
     assert!(metrics.contains("\nhaplak_nodes_functioning 3\n"));
     assert!(metrics.contains("haplak_node_functioning{node=\"2\"} 1"));
     assert!(metrics.contains("haplak_http_responses_total{class=\"2xx\"}"));
+    assert!(metrics.contains("\nhaplak_live_pages 0\n"));
     cluster.stop().await;
 }
 // ANCHOR_END: metrics

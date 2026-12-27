@@ -36,15 +36,33 @@ pub fn models() -> Result<Models, haplak::db::Error> {
 // ANCHOR: app
 /// The app, ready to run or to start in a test.
 pub fn app() -> haplak::Result<haplak::App> {
-    Ok(haplak::App::new(models()?).catalogue(CATALOGUE))
+    Ok(haplak::App::new(models()?)
+        .catalogue(CATALOGUE)
+        .on_start(on_start))
 }
 // ANCHOR_END: app
+
+// ANCHOR: on_start
+/// What each node does as it starts, with its database open: fill an empty
+/// catalogue.
+fn on_start(ctx: &haplak::Context) -> Result<(), String> {
+    match seed(&ctx.db) {
+        Ok(0) => {}
+        Ok(n) => println!(
+            "n{}: seeded the catalogue with {n} products",
+            ctx.node
+        ),
+        Err(e) => return Err(format!("seeding the catalogue: {e}")),
+    }
+    Ok(())
+}
+// ANCHOR_END: on_start
 
 // ANCHOR: state
 /// What every page can reach: the database, and which node this is.
 pub struct App {
     pub db: Arc<Database>,
-    pub node: u16,
+    pub node: String,
 }
 // ANCHOR_END: state
 
@@ -53,13 +71,13 @@ pub struct App {
 #[derive(haplak::Template)]
 #[template("layout.heex")]
 struct Layout {
-    node: u16,
+    node: String,
     inner: Rendered,
 }
 
 fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     Layout {
-        node: ctx.state().node,
+        node: ctx.state().node.clone(),
         inner,
     }
     .render(ctx.lang())
@@ -99,21 +117,9 @@ fn root(page: &Page) -> String {
 pub fn router(
     ctx: &haplak::Context,
 ) -> Result<haplak::axum::Router, String> {
-    // ANCHOR: seeding
-    // The router is built once, as the node starts, with its database open:
-    // a place to fill an empty catalogue.
-    match seed(&ctx.db) {
-        Ok(0) => {}
-        Ok(n) => println!(
-            "n{}: seeded the catalogue with {n} products",
-            ctx.node
-        ),
-        Err(e) => return Err(format!("seeding the catalogue: {e}")),
-    }
-    // ANCHOR_END: seeding
     let app = Arc::new(App {
         db: ctx.db.clone(),
-        node: ctx.node,
+        node: ctx.node_name.clone(),
     });
     let pages = LiveSession::new("main").layout(layout);
     let pages = pages::routes(pages);

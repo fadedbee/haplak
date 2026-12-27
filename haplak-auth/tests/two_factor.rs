@@ -68,7 +68,7 @@ async fn codes_log_in_once_on_any_node() {
     assert_eq!(to.as_deref(), Some("/"));
     let waiting = password(n[0], "bob", "correct horse").await;
     assert_eq!(code(n[0], &waiting, &recovery[0]).await.0.as_deref(), Some("/login/code?problem=wrong"), "used");
-    assert_eq!(apps[0].auth.two_factor_of(bob.id).map(|t| t.recovery.len()), Some(9));
+    assert_eq!(apps[0].auth.recovery_codes_left(bob.id), 9);
 
     // Five wrong codes in a row, spread over the nodes, lock bob's code step on every node
     // (the used recovery code was the first).
@@ -129,5 +129,29 @@ async fn a_password_reset_leaves_it_on() {
     let token = haplak_auth::core::tokens::reset_token(&signer, bob.id, &user(&apps[1], "bob").password_hash, now);
     let r = post(n[1], "/reset", &[("token", &token), ("password", "second horse"), ("confirm", "second horse")]).await;
     assert_eq!(r.location(), Some("/login/code"), "the new password, and still a code");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_recovery_codes_replace_the_old_and_go_with_the_login() {
+    let (dir, n, apps) = cluster_with("2fa-codes", AuthConfig { first_user: None, ..AuthConfig::default() }).await;
+    post(n[0], "/register", &[("username", "bob"), ("password", "correct horse"), ("confirm", "correct horse")]).await;
+    let (auth, bob) = (&apps[0].auth, user(&apps[0], "bob"));
+    let secret = auth.begin_two_factor(None, &bob, "correct horse").await.unwrap();
+    let first = auth.confirm_two_factor(&bob, &totp::code(&secret, now_step()), None).await.unwrap();
+    assert_eq!((first.len(), auth.recovery_codes_left(bob.id)), (10, 10));
+
+    // One of the first is spent on asking for new ones: ten again, and the rest of the first
+    // no longer work.
+    let second = auth.new_recovery_codes(None, &bob, "correct horse", &first[0]).await.unwrap();
+    assert_eq!((second.len(), auth.recovery_codes_left(bob.id)), (10, 10));
+    assert!(auth.check_code(None, bob.id, &first[1], None).await.is_err(), "replaced");
+    assert!(auth.check_code(None, bob.id, &second[1], None).await.is_ok());
+    assert_eq!(auth.recovery_codes_left(bob.id), 9);
+
+    // Turned off: its codes go with it.
+    auth.disable_two_factor(None, &bob, "correct horse", &second[0], None).await.unwrap();
+    assert!(auth.two_factor_of(bob.id).is_none());
+    assert_eq!(auth.db.read(haplak_db::Freshness::Latest, |tx| tx.count::<haplak_auth::RecoveryCode>()).unwrap(), 0);
     let _ = std::fs::remove_dir_all(dir);
 }

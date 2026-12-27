@@ -27,12 +27,12 @@ mod worker;
 
 pub use crate::config::{MailConfig, Security};
 pub use crate::core::message::Outgoing;
-pub use crate::core::outbox::{Content, Email, EmailIndex, State};
+pub use crate::core::outbox::{Dead, Email, EmailContent, EmailIndex, State};
 pub use crate::mail::{Mail, forget};
 pub use crate::transport::{Journal, Memory, SendError, Smtp, Transport};
 pub use crate::worker::{Deliverer, deliver};
 
-/// haplak-mail's models (the outbox), added to the app's.
+/// haplak-mail's models (the outbox: each email, and what it says), added to the app's.
 pub fn models(models: haplak_db::Models) -> Result<haplak_db::Models, haplak_db::Error> {
-    models.define::<Email>()
+    models.define::<Email>()?.define::<EmailContent>()
 }

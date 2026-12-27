@@ -6,6 +6,7 @@
 use crate::core::cookie;
 use crate::core::token::{DEFAULT_MAX_AGE_SECS, Signer};
 use crate::live_view::Session;
+use crate::pages::OpenPages;
 use axum::http::{HeaderMap, HeaderName, header};
 use std::sync::Arc;
 
@@ -32,13 +33,15 @@ pub struct SessionCookie {
     /// How long a remembered session lasts ("remember me").
     long_secs: i64,
     secure: bool,
+    /// The pages open with it, which `Live` shares when given this cookie.
+    pages: OpenPages,
 }
 
 impl SessionCookie {
     /// A cookie called `name`, signed with a key derived from `secret`
     /// (the same secret `Live::new` takes).
     pub fn new(secret: &[u8], name: &str) -> Self {
-        SessionCookie { name: name.to_string(), signer: Arc::new(Signer::new(secret)), max_age_secs: DEFAULT_MAX_AGE_SECS, long_secs: DEFAULT_MAX_AGE_SECS, secure: false }
+        SessionCookie { name: name.to_string(), signer: Arc::new(Signer::new(secret)), max_age_secs: DEFAULT_MAX_AGE_SECS, long_secs: DEFAULT_MAX_AGE_SECS, secure: false, pages: OpenPages::default() }
     }
 
     /// How long a session lasts (two weeks by default).
@@ -61,6 +64,12 @@ impl SessionCookie {
     /// The longest a session can last: what page tokens should allow.
     pub fn longest_secs(&self) -> i64 {
         self.max_age_secs.max(self.long_secs)
+    }
+
+    /// The live pages open with this cookie (once [`Live::session_cookie`](crate::Live::session_cookie)
+    /// has it), which can be told to leave this node.
+    pub fn pages(&self) -> &OpenPages {
+        &self.pages
     }
 
     /// Whether the cookie is marked `Secure` (sent over HTTPS only); off by

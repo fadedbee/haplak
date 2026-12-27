@@ -1,27 +1,33 @@
-//! A visitor's basket.
+//! A visitor's basket, and its lines: a table each.
 
 use super::Product;
 use haplak::db::Ref;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: basket
-/// A visitor's basket: what they mean to buy. Its products are held for
-/// it, out of the shop's stock, until they buy them or put them back.
+/// A visitor's basket: what they mean to buy. Its lines are rows of their
+/// own, in the basket lines table.
 #[haplak::model(table_id = 2, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Basket {
     /// Its id, which the visitor's session cookie carries.
     #[primary_key]
     pub id: String,
-    pub lines: Vec<Line>,
 }
 
-/// So many of one product.
-#[haplak::embedded] // <1>
+/// So many of one product, in one basket.
+#[haplak::model(table_id = 3, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Line {
-    /// A checked reference (foreign key) to a row of the products table.
-    pub product: Ref<Product>, // <2>
+pub struct BasketLine {
+    /// The basket it's in.
+    #[primary_key] // <1>
+    #[reference(on_delete = "cascade")] // <2>
+    pub basket: Ref<Basket>,
+    /// The product it holds.
+    #[primary_key]
+    pub product: Ref<Product>, // <3>
+    /// How many: the database keeps their total for each product.
+    #[sum(by = product)] // <4>
     pub quantity: u32,
 }
 // ANCHOR_END: basket

@@ -1,7 +1,7 @@
 # Securing the Cluster
 
 Kettle & Crumb has been careful from the start. Its templates escape everything they show
-(Chapter 2), its forms carry tokens against forgery (Chapter 5), its cookies are signed and
+(Chapter 2), its forms carry tokens against forgery (Chapter 6), its cookies are signed and
 its passwords hashed (Chapter 7), its logins, sign-ups and API are rate-limited (Chapters 7
 and 15), and its customers' personal data is deleted when they ask (Chapter 13). Those
 protect the shop's pages. Now that it runs on the internet, four more things need
@@ -109,7 +109,9 @@ The shop can live with so strict a policy because nothing in it is inline: its s
 and LiveView's scripts are files, served from the shop itself (Chapter 2), and no template
 has a `style` or `onclick` attribute. Pictures may also be `data:` URLs (small images in a
 stylesheet), or `blob:` ones, which are how an upload's preview (Chapter 12) shows a file
-before it's sent. Connections, the live pages' WebSockets included, go only to the shop.
+before it's sent. Connections, the live pages' WebSockets included, go only to the shop: to
+its own name, and to the names a live page moves by when its node goes (Chapter 20), which
+haplak adds.
 
 A shop that needs more says so, a source at a time. Here, pictures from a server of its own:
 
@@ -148,12 +150,12 @@ Chapter 20's firewall lets in five things:
   large a packet a path takes). ufw lets in the kinds that matter by itself (its
   `before.rules`), so it isn't among the rules above.
 
-Everything else arriving is dropped, by ufw's default. Nothing else needs to be reached: each node's pages and
-DNS are on loopback ports, which only haplak-mux reaches. The health check every node serves,
-`/up`, which `run.sh status` and `deploy.sh check` read (Chapter 22 has more),
-answers anyone with only its status code (200 or 503), and gives its figures only to the
-host itself. What the nodes send out isn't limited, since they reach Let's Encrypt, your mail
-server, and each other.
+Everything else arriving is dropped, by ufw's default. Nothing else needs to be reached:
+each node's pages and DNS are on loopback ports, which only haplak-mux reaches. The health
+check every node serves, `/up`, which `run.sh status` and `deploy.sh check` read (Chapter 22
+has more), answers anyone with only its status code (200 or 503), and gives its figures only
+to the host itself. What the nodes send out isn't limited, since they reach Let's Encrypt,
+your mail server, and each other.
 
 ## Two-Factor Login for Admins
 

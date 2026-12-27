@@ -26,7 +26,7 @@ async fn french(
 #[tokio::test(flavor = "multi_thread")]
 async fn choosing_french_turns_the_shop_and_its_users_pages_french() {
     let cluster =
-        haplak::testing::cluster("ch17-fr", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-fr", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let fr = french(addr, None).await;
     let get = |path: &'static str| {
@@ -80,7 +80,7 @@ async fn an_american_gets_a_cart_and_the_rest_in_british_english() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_french_admin_types_a_french_price() {
     let cluster =
-        haplak::testing::cluster("ch17-price", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-price", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let staff = common::admin(&cluster, 0, "staff").await;
     let staff = french(addr, Some(&staff)).await;
@@ -106,7 +106,7 @@ async fn a_french_admin_types_a_french_price() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_confirmation_is_in_the_language_the_customer_shopped_in() {
     let cluster =
-        haplak::testing::cluster("ch17-mail", 1, app, shop::router).await;
+        haplak::testing::cluster("ch20-mail", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let ann = common::customer(&cluster, 0, "ann").await;
     let ann = french(addr, Some(&ann)).await;

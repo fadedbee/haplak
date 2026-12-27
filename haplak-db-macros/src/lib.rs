@@ -109,6 +109,10 @@
 //! haplak under another name, say) says where: `crate = "my_reexport::db"`, as serde's
 //! `#[serde(crate = "..")]`.
 
+mod described;
+mod query;
+mod view;
+
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::{format_ident, quote};
@@ -151,9 +155,138 @@ fn found_path() -> proc_macro2::TokenStream {
     }
 }
 
+/// A read, in a SQL-like language checked as the crate compiles: a `haplak_db::Query`, run by
+/// `tx.select` (the rows), `tx.select_one` (the one row, or `None`) and `tx.select_count`, and
+/// watched by `db.watch_query`; or, for totals, a `haplak_db::GroupQuery` (`GROUP BY`, run by
+/// `tx.select`) or a `haplak_db::ValueQuery` (one `COUNT(*)`, `SUM`, `MIN` or `MAX`, run by
+/// `tx.select_value`).
+///
+/// ```ignore
+/// use haplak_db::query;
+///
+/// let low: Vec<Product> = tx.select(&query!(FROM Product WHERE stock <= {low} AND NOT discontinued))?;
+/// let mine: Vec<Order> = tx.select(&query!(FROM Order WHERE customer = {me} ORDER BY id DESC LIMIT 20))?;
+/// let page: Vec<Product> = tx.select(&query!(FROM Product USE INDEX (on_sale) LIMIT {want}))?;
+/// let names: Vec<(String, u64)> = tx.select(&query!(SELECT name, price_pence FROM Product))?;
+/// let teapot: Option<Product> = tx.select_one(&query!(FROM Product WHERE code = {code}))?;
+/// let theirs: Vec<(Order, User)> = tx.select(&query!(FROM Order JOIN User WHERE User.admin))?;
+///
+/// let spent: Vec<(Ref<User>, usize, u128)> =
+///     tx.select(&query!(SELECT customer, COUNT(*), SUM(total_pence) FROM Order GROUP BY customer))?;
+/// let takings: u128 = tx.select_value(&query!(SELECT SUM(total_pence) FROM Order WHERE customer = {me}))?;
+/// let cheapest: Option<u64> = tx.select_value(&query!(SELECT MIN(price_pence) FROM Product))?;
+/// ```
+///
+/// ```text
+/// query      := [SELECT projection [INTO Type]] FROM Model [USE INDEX "(" index ")"] [join]*
+///               [WHERE expr] [GROUP BY field ("," field)*] [ORDER BY order ("," order)*]
+///               [LIMIT count]
+/// projection := "*" | item ("," item)*
+/// item       := field | COUNT "(" "*" ")" | SUM "(" field ")" | MIN "(" field ")" | MAX "(" field ")"
+/// join       := JOIN Model [ON field "=" field]
+/// order      := (field | COUNT "(" "*" ")" | SUM "(" field ")") [ASC | DESC]
+/// expr       := expr OR expr | expr AND expr | NOT expr | "(" expr ")"
+///             | field cmp value | field BETWEEN value AND value
+///             | field IN "(" value ("," value)* ")" | field IN {rust_expr}
+///             | field LIKE "prefix%" | field IS [NOT] NULL | field          (a bool field)
+/// cmp        := "=" | "!=" | "<" | "<=" | ">" | ">="
+/// value      := number | "string" | TRUE | FALSE | {rust_expr}
+/// count      := number | {rust_expr}
+/// field      := name | Model "." name
+/// ```
+///
+/// Keywords are in capitals and strings use double quotes. A `{rust_expr}` (a hole) is
+/// evaluated once, when the query is made, and borrowed; its value is compared as a key, and
+/// never becomes text, so nothing it holds can change the query. A `Ref<M>` field compares
+/// with an `Id<M>`, and an `Id<M>` field with a `Ref<M>`. Models and fields have their Rust
+/// names, and fields compare as Rust compares them: an `Option` field with a value compares
+/// its `Some` (`None` is below every `Some`, and there is no three-valued `NULL`: test for it
+/// with `IS NULL`). Strings compare by bytes, and `LIKE` takes only a prefix.
+///
+/// **What it gives.** `SELECT *`, or no `SELECT`, gives whole rows: the model's, or with a
+/// `JOIN`, a tuple of each model's row (`(Order, User)`). One field selected gives its values;
+/// several give tuples, or fill a struct of your own by name with `INTO`. With a `JOIN`, every
+/// field is written `Model.field`. Without `ORDER BY`, rows come in the order of the key read.
+///
+/// **How it reads.** The query reads a range of the primary key or of an index, chosen from
+/// the `WHERE` terms joined by `AND` (`USE INDEX` chooses one by name, and is how an index made
+/// by a function is read; an optional index is read only for a query that leaves out the rows
+/// it does, such as with `field IS NOT NULL`). What is left of the `WHERE` filters the rows
+/// read. A `LIMIT` stops the reading when the rows come in the order asked for, so `ORDER BY
+/// id DESC LIMIT 20` under one key of an index reads twenty rows, as `last_n_by` does. A query
+/// whose `WHERE` or `LIMIT` still has it read every row compiles with a warning, which
+/// `#[allow(deprecated)]` allows. `query.explain()` says how it reads, and in a transaction a
+/// query covers what the same `Tx` calls would, so it conflicts with the same writes.
+///
+/// **Joins.** Each `JOIN` looks up its model for each row read: by primary key when `ON` names
+/// a top-level `Ref` or `Id` (`ON Order.customer = User.id`), or through the index of one the
+/// other way (`ON User.id = Order.customer`). Only inner joins: a row with nothing to join, or
+/// whose reference is `None`, is left out. `ON` may be left out when exactly one top-level
+/// `Ref` links the two models. A reference inside a list or a struct can't be joined: use
+/// `tx.follow` or `tx.belonging_to`.
+///
+/// **Totals.** Only what the database keeps is added up, and no row is read to do it; anything
+/// else is a compile error naming the `#[index]` or `#[sum]` that would allow it. `GROUP BY a,
+/// b` needs an index whose key is `(a, b)`: its kept counts are the groups, in key order
+/// (`tx.groups_by`). The `SELECT` gives any of the grouped fields, `COUNT(*)` and `SUM(f)`, in
+/// any order, as a tuple (or one value); `SUM(f)` needs a sum of `f` kept by that index
+/// (`#[sum(by = a)]` on `f`, read as `tx.sums_by` does). The `WHERE` may only narrow the
+/// groups, with terms on the index's key. `ORDER BY` a total sorts the groups after reading
+/// them all (with a `LIMIT`, that warns, as for rows). Without `GROUP BY`, one item is the
+/// value: `COUNT(*)` as `tx.select_count` counts, `SUM(f)` from a kept sum (`tx.sum`, or
+/// `tx.sum_by` for one key of its index, or a range of its groups added up), and `MIN(f)` or
+/// `MAX(f)` as the first or last key of an index on `f` (`tx.min_by`, `tx.max_by`), `None` if
+/// there are none. There is no `HAVING`, `AVG` or `COUNT(field)`, and totals don't `JOIN`
+/// (but `COUNT(*)` counts joined rows).
+///
+/// **Pages.** There is no `OFFSET`. `query.after(&last)` gives the rows after `last`, a row the
+/// query gave, so the next page starts where the last one ended, reading no rows to skip them.
+/// For a `SELECT` of fields, they must include the order's fields and each model's primary key,
+/// or `.after` is a compile error naming the fields to add. A grouped query pages the same way,
+/// from a group that holds every grouped field (and what its `ORDER BY` names).
+///
+/// Reads only: writes stay `tx.insert`, `tx.update` and the rest.
+#[proc_macro]
+pub fn query(input: TokenStream) -> TokenStream {
+    query::query(input.into()).into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __view_expand(input: TokenStream) -> TokenStream {
+    match view::expand_macro(input.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn __query_expand(input: TokenStream) -> TokenStream {
+    query::expand(input.into()).into()
+}
+
 #[proc_macro_attribute]
 pub fn model(attr: TokenStream, item: TokenStream) -> TokenStream {
     match expand(attr.into(), item.into()) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// `#[haplak_db::db_view(of = Product)]`: a struct of a model's row (`#[row]`), totals other
+/// models keep for it (`#[sum(BasketLineSum::quantity_by_product)]`, a sum grouped by a
+/// reference to the model), and values worked out from those
+/// (`#[value(product.stock - held)]`, an expression over the fields before it, by name; the
+/// row's is a reference). It's read with `tx.get`, `tx.range` and `tx.first_n` by the model's
+/// keys, and by `query!` (`FROM Stocked WHERE available = 0`), made from rows read any other
+/// way with `tx.views`, and watched with `db.watch`. Nothing is stored for it. It derefs to
+/// its row, so the row's fields and methods are its own (`stocked.name`). A total's field may
+/// be any type its sum's total converts to (`u32` for a sum of `u32`s, whose total is a
+/// `u64`): one that doesn't fit is an error.
+#[proc_macro_attribute]
+pub fn db_view(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match view::expand(attr.into(), item.into()) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -312,6 +445,9 @@ struct SumAttr {
     /// The type of what it adds up (`u8` to `i128`), and of its total.
     of: &'static str,
     total: &'static str,
+    /// `#[at_least(OtherSum::name)]`: each row's value is at least that sum, for the group
+    /// that is the row.
+    at_least: Option<syn::Path>,
 }
 
 /// What a sum adds up.
@@ -380,7 +516,7 @@ fn field_sum(field: &Ident, ty: &Type, by: Option<Ident>, name: Option<Ident>) -
         Some(by) => format_ident!("{}_by_{}", plain(field), plain(by)),
         None => format_ident!("{}", plain(field)),
     });
-    Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::Field(field.clone(), optional), of, total })
+    Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::Field(field.clone(), optional), of, total, at_least: None })
 }
 
 /// A sum from the model's line.
@@ -393,7 +529,7 @@ fn model_sum(args: SumArgs, at: &syn::MetaList, types: &[(Ident, Type)]) -> syn:
         }
         (None, Some(path)) => {
             let constant = name.ok_or_else(|| syn::Error::new_spanned(at, "a sum of what a function makes needs a `name = \"..\"`"))?;
-            Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::By(path), of: "i64", total: "i128" })
+            Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::By(path), of: "i64", total: "i128", at_least: None })
         }
         (Some(_), Some(_)) => Err(syn::Error::new_spanned(at, "a sum is of a field (`of = ..`), or of what a function makes of the row (`value = ..`): not both")),
         (None, None) => Err(syn::Error::new_spanned(at, "say what the sum adds up: `of = field`, or `value = fn`")),
@@ -545,6 +681,8 @@ struct TopRef {
 /// What `fields()` says about one field.
 struct Described {
     name: String,
+    /// The field's Rust name, where serde's differs (`r#` left off).
+    rust_name: Option<String>,
     shape: proc_macro2::TokenStream,
     primary: bool,
     serial: bool,
@@ -745,7 +883,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     let Fields::Named(fields) = &mut data.fields else { return Err(syn::Error::new_spanned(&input.ident, "a model's fields are named")) };
 
     let rule: Option<String> = serde_items(&input.attrs).iter().find(|m| m.path().is_ident("rename_all")).and_then(serialize_name);
-    let mut primary: Option<(Ident, Type)> = None;
+    let mut primary: Vec<(Ident, Type)> = Vec::new();
     let mut serial = false;
     let mut secondaries: Vec<IndexAttr> = Vec::new();
     let mut deadlines: Vec<String> = Vec::new();
@@ -820,20 +958,33 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
                     return Err(syn::Error::new_spanned(&field.ty, "an AgreedTime can't be a primary key: two writes agreed together have the same one"));
                 }
                 is_primary = true;
-                if primary.is_some() {
-                    return Err(syn::Error::new_spanned(&a, "a model has one #[primary_key]"));
+                if serial {
+                    return Err(syn::Error::new_spanned(&a, "a serial key is the model's only #[primary_key]"));
                 }
                 if let Meta::List(_) = &a.meta {
+                    if !primary.is_empty() {
+                        return Err(syn::Error::new_spanned(&a, "a serial key is the model's only #[primary_key]"));
+                    }
                     a.parse_nested_meta(|m| if m.path.is_ident("serial") { Ok(()) } else { Err(m.error("expected #[primary_key(serial)]")) })?;
                     if !is_named(&field.ty, "u64") {
                         return Err(syn::Error::new_spanned(&field.ty, "a serial key is a u64"));
                     }
                     serial = true;
                 }
-                primary = Some((fident.clone(), field.ty.clone()));
+                primary.push((fident.clone(), field.ty.clone()));
             } else if a.path().is_ident("blob") {
                 blobs.push(fident.clone());
                 is_blob = true;
+            } else if a.path().is_ident("at_least") {
+                // A bound: the field is a sum of its own (each row's value, and the table's
+                // total), which may never be less than the other model's sum for this row.
+                let bound: syn::Path = a.parse_args().map_err(|e| syn::Error::new(e.span(), "expected #[at_least(OtherModelSum::sum_by_reference)]: a sum grouped by a reference to this model"))?;
+                if option_inner(&field.ty).is_some() {
+                    return Err(syn::Error::new_spanned(&field.ty, "a bounded field is a whole number, not an Option: every row has a value to compare"));
+                }
+                let mut s = field_sum(&fident, &field.ty, None, None)?;
+                s.at_least = Some(bound);
+                sums.push(s);
             } else if a.path().is_ident("sum") {
                 let mut args = SumArgs::default();
                 if let Meta::List(_) = &a.meta {
@@ -913,9 +1064,31 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         } else {
             probe(ty)
         };
-        described.push(Described { name, shape, primary: is_primary, serial: is_primary && serial, index, flatten: serde.flatten, mariadb_type, postgres_type, export_skip, secret });
+        let rust_name = (raw != name).then(|| raw.clone());
+        described.push(Described { name, rust_name, shape, primary: is_primary, serial: is_primary && serial, index, flatten: serde.flatten, mariadb_type, postgres_type, export_skip, secret });
     }
-    let (pk, pk_ty) = primary.ok_or_else(|| syn::Error::new_spanned(&ident, "a model needs a #[primary_key] field"))?;
+    if primary.is_empty() {
+        return Err(syn::Error::new_spanned(&ident, "a model needs a #[primary_key] field"));
+    }
+    // One key field: its own type. Several: the tuple of them in order. Each is as it is looked
+    // up, so a `Ref<M>` field is an `Id<M>` in the key (looked up from outside, unchecked).
+    let part = |(f, ty): &(Ident, Type)| match generic_of(ty, "Ref") {
+        Some(to) => (quote!(#db::Id<#to>), quote!(::core::clone::Clone::clone(#db::Ref::id(&self.#f)))),
+        None => (quote!(#ty), quote!(::core::clone::Clone::clone(&self.#f))),
+    };
+    let (pk_ty, pk_value) = match primary.as_slice() {
+        [one] => part(one),
+        several => {
+            for (f, ty) in several {
+                if option_inner(ty).is_some() {
+                    return Err(syn::Error::new_spanned(ty, format!("{f} is part of the primary key, so it can't be an Option: every row has the whole key")));
+                }
+            }
+            let (types, values): (Vec<_>, Vec<_>) = several.iter().map(part).unzip();
+            (quote!((#(#types,)*)), quote!((#(#values,)*)))
+        }
+    };
+    let pks: Vec<Ident> = primary.iter().map(|(f, _)| f.clone()).collect();
 
     let encoding = match encoding.as_deref() {
         Some("postcard") => quote!(#db::Encoding::Postcard),
@@ -1114,7 +1287,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             Some(s) => quote!(::core::option::Option::Some(::std::string::String::from(#s))),
             None => quote!(::core::option::Option::None),
         };
-        let (index, mariadb, postgres) = (opt(&d.index), opt(&d.mariadb_type), opt(&d.postgres_type));
+        let (index, mariadb, postgres, rust_name) = (opt(&d.index), opt(&d.mariadb_type), opt(&d.postgres_type), opt(&d.rust_name));
         quote! {{
             let mut f = #db::FieldDef::new(#name, #shape);
             f.primary = #primary;
@@ -1125,6 +1298,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             f.postgres_type = #postgres;
             f.export_skip = #export_skip;
             f.secret = #secret;
+            f.rust_name = #rust_name;
             f
         }}
     });
@@ -1141,6 +1315,22 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         let (f, ty, n) = (&r.field, &r.ty, path(&r.field));
         key_consts.push(quote!(pub const #f: #db::Index<#ident, #ty> = #db::Index::new(#n);));
     }
+    // The same, on the model itself, for `query!`, which knows only the model's path.
+    let query_consts = secondaries
+        .iter()
+        .map(|s| (s.name.clone(), lookup_type(&s.ty, &db)))
+        .chain(top_refs.iter().filter(|r| !secondaries.iter().any(|s| s.constant == r.field)).map(|r| { let ty = &r.ty; (path(&r.field), quote!(#ty)) }))
+        .map(|(n, ty)| {
+            let f = described::query_const(&n);
+            quote!(#vis const #f: #db::Index<#ident, #ty> = #db::Index::new(#n);)
+        });
+    let query_consts = quote! {
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals, dead_code)]
+        impl #ident {
+            #(#query_consts)*
+        }
+    };
     let key_type = if key_consts.is_empty() {
         quote!()
     } else {
@@ -1173,7 +1363,12 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             SumValue::By(_) => Some("by(row)".to_string()),
         });
         let of = format_ident!("{}", s.of.to_uppercase());
-        quote!((::std::string::String::from(#n), #db::SumDef { by: #by, over: #over, building: false, of: #db::IntType::#of }))
+        // The other sum, checked to be grouped by a reference to this model.
+        let at_least = match &s.at_least {
+            Some(path) => quote!(::core::option::Option::Some(#db::bound_of::<#ident, _, _>(#path))),
+            None => quote!(::core::option::Option::None),
+        };
+        quote!((::std::string::String::from(#n), #db::SumDef { by: #by, over: #over, building: false, of: #db::IntType::#of, at_least: #at_least }))
     });
     let sum_values = sums.iter().map(|s| {
         let n = &s.name;
@@ -1214,8 +1409,10 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
                 None => quote!(::core::option::Option::None),
             };
             let total = format_ident!("{}", s.total);
-            quote!(pub const #c: #db::Sum<#ident, #g, #total> = #db::Sum::new(#n, #by);)
+            let q = described::query_sum_const(n);
+            (quote!(pub const #c: #db::Sum<#ident, #g, #total> = #db::Sum::new(#n, #by);), quote!(#vis const #q: #db::Sum<#ident, #g, #total> = #db::Sum::new(#n, #by);))
         });
+        let (consts, query_consts): (Vec<_>, Vec<_>) = consts.unzip();
         let doc = format!("The sums of [`{ident}`], for `sum` and `sum_by`.");
         quote! {
             #[doc = #doc]
@@ -1224,13 +1421,19 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             impl #sum_ident {
                 #(#consts)*
             }
+            // The same, on the model itself, for `query!`, which knows only the model's path.
+            #[doc(hidden)]
+            #[allow(non_upper_case_globals, dead_code)]
+            impl #ident {
+                #(#query_consts)*
+            }
         }
     };
 
     let serial_fn = if serial {
         quote! {
             fn serial_id(&self) -> ::core::option::Option<u64> {
-                ::core::option::Option::Some(self.#pk)
+                ::core::option::Option::Some(self.#(#pks)*)
             }
         }
     } else {
@@ -1238,9 +1441,23 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
     };
 
     let untyped = untyped.errors();
+    let hidden = described::hidden_macro(&described::Model {
+        ident: &ident,
+        vis: &vis,
+        table_id: id,
+        version,
+        pks: &pks,
+        pk_ty: &pk_ty,
+        fields: &types,
+        indexes: &secondaries,
+        top_refs: &top_refs,
+        sums: &sums,
+        item: quote!(#input).to_string(),
+    });
     Ok(quote! {
         #input
         #untyped
+        #hidden
 
         impl #db::Model for #ident {
             const TABLE_ID: u32 = #id;
@@ -1251,7 +1468,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             const SERIAL: bool = #serial;
 
             fn primary_key(&self) -> #pk_ty {
-                ::core::clone::Clone::clone(&self.#pk)
+                #pk_value
             }
 
             #serial_fn
@@ -1298,6 +1515,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         }
 
         #key_type
+        #query_consts
         #sum_type
     })
 }
@@ -1356,6 +1574,19 @@ mod tests {
             let (f, ty): (Ident, Type) = (format_ident!("{name}"), syn::parse_str(ty).unwrap());
             assert_eq!(refusal(quote!(#f: #ty)), None, "{name}");
         }
+    }
+
+    #[test]
+    fn a_key_of_several_fields_is_their_tuple_with_refs_as_ids() {
+        let model = |item| expand(quote!(table_id = 1, version = 1, crate = "haplak_db"), item);
+        let said = |item| model(item).expect_err("refused").to_string();
+        let out = model(quote!(struct Line { #[primary_key] basket: Ref<Basket>, #[primary_key] product: Ref<Product>, quantity: u32 })).unwrap().to_string();
+        assert!(out.contains("type Key = (haplak_db :: Id < Basket > , haplak_db :: Id < Product > ,)"), "{out}");
+        let out = model(quote!(struct Content { #[primary_key] email: Ref<Email>, text: String })).unwrap().to_string();
+        assert!(out.contains("type Key = haplak_db :: Id < Email > ;"), "a reference alone, likewise: {out}");
+        assert!(said(quote!(struct T { #[primary_key(serial)] id: u64, #[primary_key] part: u8 })).contains("a serial key is the model's only #[primary_key]"));
+        assert!(said(quote!(struct T { #[primary_key] part: u8, #[primary_key(serial)] id: u64 })).contains("a serial key is the model's only #[primary_key]"));
+        assert!(said(quote!(struct T { #[primary_key] a: u8, #[primary_key] b: Option<u8> })).contains("can't be an Option"));
     }
 
     #[test]

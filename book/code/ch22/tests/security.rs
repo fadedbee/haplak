@@ -13,7 +13,7 @@ fn app() -> haplak::App {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_carries_the_security_headers() {
     let cluster =
-        haplak::testing::cluster("ch21-headers", 1, app, shop::router)
+        haplak::testing::cluster("ch22-headers", 1, app, shop::router)
             .await;
     let paths = [
         "/", // a live page
@@ -49,7 +49,7 @@ async fn a_shop_may_loosen_its_policy() {
         app().security(policy)
     };
     let cluster =
-        haplak::testing::cluster("ch21-looser", 1, looser, shop::router)
+        haplak::testing::cluster("ch22-looser", 1, looser, shop::router)
             .await;
     let home = http(cluster.addr(0), "GET", "/", None, &[]).await.unwrap();
     let policy = home.header("content-security-policy").unwrap();

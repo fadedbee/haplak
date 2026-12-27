@@ -24,10 +24,9 @@ async fn the_first_user_is_an_admin() {
     let db = &cluster.nodes[2].context.db;
     let mut admin = None;
     for _ in 0..50 {
-        let read = db
-            .read(Freshness::Latest, |tx| {
-                tx.get_by(UserIndex::username, "admin")
-            });
+        let read = db.read(Freshness::Latest, |tx| {
+            tx.get_by(UserIndex::username, "admin")
+        });
         admin = read.unwrap();
         if admin.is_some() {
             break;

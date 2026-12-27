@@ -11,7 +11,9 @@ routes beside the live pages; the exports come with haplak.
 
 An API is a promise to programs you don't control, so it shouldn't simply serialise the
 shop's own models: those change (Chapter 14 just changed `Product`), and every change would
-break someone. The API has its own shape, built from the model:
+break someone. The API has its own shape, built from the view of a product that the pages
+use, and it gives one number for the stock, how many can be bought now: how many the shop
+owns, and how many are in baskets, are its own business:
 
 ```{.rust include="ch15/src/api.rs" anchor="shape"}
 ```
@@ -24,16 +26,17 @@ Its routes are plain axum handlers, at addresses named with the others:
 ```{.rust include="ch15/src/api.rs" anchor="routes"}
 ```
 
-The list of products pages exactly as the catalogue does (Chapter 11), each starting after
-a price and an id in the same `on_sale` index, so a program can walk every product still sold without missing
-or repeating one, however the prices fall. Each page says where the next one is:
+The list of products pages exactly as the catalogue does (Chapter 11), each starting after a
+price and an id in the same `on_sale` index, so a program can walk every product still sold
+without missing or repeating one, however the prices fall. Each page says where the next one
+is:
 
 ```{.rust include="ch15/src/api.rs" anchor="products"}
 ```
 
 ```console
 $ curl -s http://127.0.0.1:8081/api/products/1
-{"id":1,"code":"brown-betty-4","name":"Brown Betty teapot, four cups","price_pence":2400,"stock":6,"description":"The classic round teapot, in red clay with a brown glaze.","discontinued":false,"url":"/products/1","picture":null}
+{"id":1,"code":"brown-betty-4","name":"Brown Betty teapot, four cups","price_pence":2400,"available":6,"description":"The classic round teapot, in red clay with a brown glaze.","discontinued":false,"url":"/products/1","picture":null}
 ```
 
 A discontinued product (Chapter 8) is left out of the list, but asked for by its id it's
@@ -46,8 +49,8 @@ client network, on each node:
 ```{.rust include="ch15/src/lib.rs" anchor="outside"}
 ```
 
-5. A program asking more than 120 times a minute from one network gets `429 Too Many Requests`,
-   with a `Retry-After`.
+5. A program asking more than 120 times a minute from one network gets
+   `429 Too Many Requests`, with a `Retry-After`.
 6. The export download, below.
 
 ```{.rust include="ch15/tests/outside.rs" anchor="api"}
@@ -56,20 +59,20 @@ client network, on each node:
 ::: note
 The API reads `Freshness::Local`, as the pages do: a program asking two nodes in turn may, for
 a few milliseconds, see a change on one and not the other. An API that writes would use the
-plain-route pattern of Chapter 5 (check, then transact), and could return the slot its write
+plain-route pattern of Chapter 6 (check, then transact), and could return the slot its write
 committed at, for the caller to ask for `AtLeast` that slot next time.
 :::
 
 ## Getting Your Data Out: Exports to SQL and JSON
 
-Haplak has no query language, and that's deliberate (Chapter 1); but the shop's owner will
-want reports: sales by month, best sellers, customers who haven't ordered in a year. Those
-belong in a database built for them. haplak's `export` feature writes the whole database as
-PostgreSQL or MariaDB SQL, or as JSON Lines, and comes with two ways in. Turn it on beside
-`auth`:
+Haplak's reads go through keys and indexes, and that's deliberate (Chapter 1), even when
+they're written in SQL (Appendix G); but the shop's owner will want reports: sales by month,
+best sellers, customers who haven't ordered in a year. Those belong in a database built for
+them. haplak's `export` feature writes the whole database as PostgreSQL or MariaDB SQL, or
+as JSON Lines, and comes with two ways in. Turn it on beside `auth`:
 
 ```toml
-haplak = { version = "0.2", default-features = false, features = ["auth", "export"] }
+haplak = { version = "0.4", default-features = false, features = ["auth", "export"] }
 ```
 
 **From the command line,** the shop's binary gains an `export` subcommand, which reads a
@@ -78,9 +81,9 @@ stopped node's database:
 ```console
 $ ./run.sh stop 0
 $ shop --config .haplak/dev/n0.json export --format postgres -o dump.sql
-exported 99 rows of Product, Basket, Order, Task, Word, User, AuthSettings, InviteUsed, TwoFactor, Email, NodeCode; every slot below 12 is included: next time, export with --since 12
+exported 148 rows of Product, Basket, BasketLine, Order, OrderLine, Task, Word, Delivery, User, AuthSettings, InviteUsed, TwoFactor, Recovery, PasswordLink, RecoveryCode, Email, EmailContent, KnownModel; every slot below 38 is included: next time, export with --since 38
 $ head -23 dump.sql
--- haplak-db export (postgres): a snapshot of cluster "shop", every slot below 12 (to 2026-12-17T09:12:51.981000Z).
+-- haplak-db export (postgres): a snapshot of cluster "shop", every slot below 38 (to 2026-12-27T11:47:57.327000Z).
 -- Load it into an empty database with psql: psql -d DB -f FILE.
 \set ON_ERROR_STOP on
 SET client_encoding = 'UTF8';
@@ -103,10 +106,48 @@ CREATE TABLE "product" (
 ```
 
 Every model becomes a table, with typed columns from its fields (a time is a timestamp, an
-`Option` may be null, and a serial key is an identity column), and its indexes become SQL indexes, so `code` has a unique one there too. Rows not yet
-migrated are written in the current version, through the migration function. An export
-records the slot it reached, so `--since 12` next time writes only the changes since: a
-reporting copy can be kept up to date cheaply.
+`Option` may be null, and a serial key is an identity column), and its indexes become SQL
+indexes, so `code` has a unique one there too. Rows not yet migrated are written in the
+current version, through the migration function. An export records the slot it reached, so
+`--since 38` next time writes only the changes since: a reporting copy can be kept up to
+date cheaply.
+
+The order lines are a table too, keyed by their order and their product, and each `Ref` is a
+foreign key:
+
+```console
+$ grep -A 7 'CREATE TABLE "order_line"' dump.sql
+CREATE TABLE "order_line" (
+  "order" BIGINT NOT NULL,
+  "product" BIGINT NOT NULL,
+  "name" TEXT NOT NULL,
+  "quantity" BIGINT NOT NULL,
+  "price_pence" NUMERIC(20,0) NOT NULL,
+  PRIMARY KEY ("order", "product")
+);
+```
+
+So the reports are ordinary SQL. Here are the best sellers, once the file is loaded into an
+empty PostgreSQL database:
+
+```console
+$ createdb shop && psql -q -d shop -f dump.sql
+$ psql -d shop
+shop=# SELECT p.name, SUM(l.quantity) AS sold,
+shop-#        SUM(l.quantity * l.price_pence) AS pence
+shop-#   FROM order_line l JOIN product p ON p.id = l.product
+shop-#   GROUP BY p.name ORDER BY sold DESC, p.name LIMIT 3;
+             name              | sold | pence
+-------------------------------+------+-------
+ Linen tea towel               |    5 |  4500
+ Brown Betty teapot, four cups |    2 |  4800
+ Glass teapot with infuser     |    2 |  3900
+(3 rows)
+```
+
+Any tool that speaks SQL can ask the same, with no code of the shop's. That's the reward for
+first normal form (Chapter 6): a list kept inside an order's row would have come out as a
+column of JSON, for each report to unpick.
 
 **From the browser,** admins can download an export of a running node from `/admin/export`
 (the layout's "Export" link), behind the shop's own check:
@@ -119,11 +160,11 @@ reporting copy can be kept up to date cheaply.
 
 ::: warning
 **An export is sensitive.** It holds every customer's username, every order, and every
-password hash. Fields marked `#[export(skip)]` (an order's `delivery`, a user's `email`)
-are left out, so addresses aren't in it unless you ask for a backup on the command line
-(`--backup`), which the download never allows. Treat the file as you'd treat the database,
-and remember Chapter 13: an export taken before a customer was forgotten still holds what
-the export held.
+password hash. Fields marked `#[export(skip)]` (a delivery's name and address, a user's
+`email`) are left out, so addresses aren't in it unless you ask for a backup on the command
+line (`--backup`), which the download never allows. Treat the file as you'd treat the
+database, and remember Chapter 13: an export taken before a customer was forgotten still
+holds what the export held.
 :::
 
 A JSON Lines export made with `--backup` is a backup: `shop import` loads one into a new,
@@ -159,11 +200,11 @@ browser or feed reader finds it from any page.
 ## Summary
 
 Other programs get a JSON API with a shape of its own, paged like the catalogue and
-rate-limited. The whole database goes out as PostgreSQL or MariaDB SQL, or JSON Lines, from a
-stopped node's command line or from a running node's admin download, with personal data
-left out unless a backup is asked for, and with each export recording where the next should start.
-Search engines get a sitemap, and feed readers an Atom feed of new products, both plain
-routes built from the same models as the pages.
+rate-limited. The whole database goes out as PostgreSQL or MariaDB SQL, or JSON Lines, from
+a stopped node's command line or from a running node's admin download, with personal data
+left out unless a backup is asked for, and with each export recording where the next should
+start. Search engines get a sitemap, and feed readers an Atom feed of new products, both
+plain routes built from the same models as the pages.
 
 In the next chapter, the catalogue's pages get richer: stateful components, and streams for
 long lists.

@@ -55,7 +55,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -175,6 +175,9 @@ struct Shared {
     rtt_min_us: Vec<AtomicU64>,
     /// The current leader, as [`NodeCore::leader`].
     leader: AtomicU16,
+    /// Whether the application can serve here, as it last said
+    /// ([`NodeHandle::set_serving`]): the DNS lists this node last while not.
+    serves: AtomicBool,
     /// Large frames dropped because a peer's TCP queue was full.
     dropped_large: AtomicU64,
     /// The longest log this node knows of, as [`NodeCore::known_len`].
@@ -286,6 +289,14 @@ impl NodeHandle {
     /// Where clients on this host may submit (empty without `client_port`).
     pub fn client_addrs(&self) -> &[SocketAddr] {
         &self.client_addrs
+    }
+
+    /// Says whether the application can serve on this node (as its health
+    /// check judges, say), or is stopping: while it can't, the cluster's DNS,
+    /// as this node answers it, lists this node last rather than first.  A
+    /// node serves until told otherwise.
+    pub fn set_serving(&self, serves: bool) {
+        self.status.serves.store(serves, Ordering::SeqCst);
     }
 
     /// Where this node serves DNS (empty without a `dns` config).
@@ -775,6 +786,12 @@ impl NodeStatus {
         self.status.leader.load(Ordering::SeqCst)
     }
 
+    /// Whether the application last said it can serve here
+    /// ([`NodeHandle::set_serving`]); true until it says otherwise.
+    pub fn serves(&self) -> bool {
+        self.status.serves.load(Ordering::SeqCst)
+    }
+
     /// Cluster time now, in ms since the Unix epoch: this node's clock, corrected by the
     /// median of how far the cluster's clocks are from it (see [`crate::core::clock`]). While
     /// no quorum is heard from it keeps the last correction, and before the first it is this
@@ -980,6 +997,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
         heard: never(),
         rtt_us: never(),
         rtt_min_us: never(),
+        serves: AtomicBool::new(true),
         leader: AtomicU16::new(0),
         dropped_large: AtomicU64::new(0),
         known: AtomicU64::new(rec.log.len()),
@@ -1015,6 +1033,9 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
             let reader = NodeStatus { status: status.clone(), id };
             let view = move || crate::core::dns::zone::View {
                 functioning: reader.functioning(window),
+                // The path's own delay, without queueing: the nearest by distance.
+                rtt_us: reader.status.rtt_min_us.iter().map(|a| Some(a.load(Ordering::SeqCst)).filter(|&x| x != NEVER)).collect(),
+                serves: reader.status.serves.load(Ordering::SeqCst),
                 leader: reader.leader(),
                 records: reader.status.records.read().expect("records lock").clone(),
                 txt: reader.txt_records().into_iter().filter_map(|(n, v)| Some((crate::core::dns::wire::Name::parse(&n).ok()?, v))).collect(),

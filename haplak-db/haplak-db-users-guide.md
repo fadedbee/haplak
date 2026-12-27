@@ -7,7 +7,7 @@ your data as ordinary Rust structs. You read and write it with transactions: clo
 that run against a local snapshot.
 
 This guide builds one small application, a lending library. It shows every facility
-through that application: the models, 34 queries, writes and their errors, times,
+through that application: the models, 41 queries, writes and their errors, times,
 watches, deadlines, blobs, async code, migrations, the tools for looking inside, and
 the raw layer. The last section lists what can't be done efficiently yet, with
 suggestions for the API.
@@ -60,6 +60,9 @@ Contents:
   scan you didn't write yourself.
 - **References are checked.** A `Ref<M>` field must name a row that exists, and deleting
   that row is refused, cascades, or sets the field to `None`, as the model says.
+- **Totals are kept.** A `#[sum]` is added up as rows are written, so reading it reads no
+  row. A *view* (`#[haplak_db::db_view]`) is a row read together with such totals, and a
+  *bound* (`#[at_least(..)]`) refuses a write that would take a total past a limit.
 - **Times are agreed.** Each committed write has one cluster time, the same on every
   node, so rows never record times from different nodes' clocks.
 
@@ -115,8 +118,9 @@ rather than when a page first reads such a row.
 
 ## 3. The demonstration schema
 
-The library has branches, books, members, physical copies of books (`Item`, so as not
-to clash with the standard `Copy` trait), loans, reading lists, fines and reviews.
+The library has branches, books, members, physical copies of books (`Item`, so as not to
+clash with the standard `Copy` trait), loans, reading lists, fines, reviews, and evening
+talks that members book seats at.
 
 ```rust
 use haplak_db::{AgreedTime, Blob, ClusterTime, Date, ExternalTime, Id, Ref};
@@ -214,35 +218,53 @@ pub struct Loan {
 }
 
 /// A member's named list of books to read.
-#[haplak_db::model(table_id = 6, version = 1)]
+#[haplak_db::model(table_id = 6, version = 1, index(fields(owner, name), unique))]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReadingList {
-    #[primary_key]
-    pub key: (u64, String), // (member id, list name)
+    #[primary_key(serial)]
+    pub id: u64,
     #[reference(on_delete = "cascade")]
     pub owner: Ref<Member>,
-    pub entries: Vec<Entry>,
+    pub name: String, // a member's lists have different names: ReadingListIndex::owner_name
 }
 
-#[haplak_db::embedded] // so the Refs inside are checked too
+/// One book on a reading list: a row of its own, keyed by both.
+#[haplak_db::model(table_id = 9, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Entry {
-    pub book: Ref<Book>, // indexed as "entries.book"
+pub struct ReadingListEntry {
+    #[primary_key]
+    #[reference(on_delete = "cascade")] // deleting a list deletes its entries
+    pub list: Ref<ReadingList>,
+    #[primary_key]
+    pub book: Ref<Book>, // a book is on a list once
     pub note: String,
 }
 
-#[haplak_db::model(table_id = 7, version = 1, encoding = "postcard")]
+#[haplak_db::model(
+    table_id = 7,
+    version = 1,
+    encoding = "postcard",
+    sum(value = Fine::owed, by = member, name = "owed") // FineSum::owed: what each member owes
+)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Fine {
     #[primary_key(serial)]
     pub id: u64,
     pub member: Ref<Member>,
     pub loan: Id<Loan>, // unchecked: the fine outlives the loan
+    #[sum] // FineSum::pence: the total of every fine, paid or not
     pub pence: i64,
     pub issued_on: Date,
     pub paid_at: Option<ExternalTime>, // by the card provider's clock
     #[not_a_time] // a duration, though its name looks like a time
     pub late_ms: u64,
+}
+
+impl Fine {
+    /// What is still to pay.
+    fn owed(&self) -> i64 {
+        if self.paid_at.is_none() { self.pence } else { 0 }
+    }
 }
 
 #[haplak_db::model(table_id = 8, version = 1)]
@@ -266,6 +288,34 @@ pub struct Review {
 pub fn words(text: &str) -> u32 {
     text.split_whitespace().count() as u32
 }
+
+/// An evening talk at a branch, with so many seats.
+#[haplak_db::model(table_id = 10, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Talk {
+    #[primary_key(serial)]
+    pub id: u64,
+    pub branch: Ref<Branch>,
+    pub title: String,
+    #[index]
+    pub starts_at: ClusterTime,
+    #[at_least(BookingSum::seats_by_talk)] // never fewer than its bookings take
+    pub seats: u32,
+}
+
+/// The seats a member has booked at a talk.
+#[haplak_db::model(table_id = 11, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Booking {
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub talk: Ref<Talk>,
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub member: Ref<Member>,
+    #[sum(by = talk)] // BookingSum::seats_by_talk: each talk's total
+    pub seats: u32,
+}
 ```
 
 The models are registered together. The order doesn't matter, but every model a
@@ -280,16 +330,44 @@ fn models() -> R<Models> {
         .define::<Item>()?
         .define::<Loan>()?
         .define::<ReadingList>()?
+        .define::<ReadingListEntry>()?
         .define::<Fine>()?
         .define::<Review>()?
+        .define::<Talk>()?
+        .define::<Booking>()?
+        .view::<TalkSeats>()? // for the data console: see section 13
+        .view::<Account>()?
         .upgrade::<v1::Branch, Branch>(town_of)? // older rows need a function
         .reads_older::<Book>(); // older rows read as they are
     Ok(models)
 }
 ```
 
-(`upgrade` and `reads_older` are explained in [section 12](#12-changing-models-versions-and-migrations).
+(`view` is explained [below](#views), and `upgrade` and `reads_older` in
+[section 12](#12-changing-models-versions-and-migrations).
 `R<T>` is `Result<T, haplak_db::Error>` throughout.)
+
+### One value in each field
+
+Every field of these models holds one value, and a list is a table of its own: this is
+*first normal form*. So a reading list's books aren't a `Vec` inside its row. Each is a row
+of `ReadingListEntry`, which refers to its list, and is deleted with it.
+
+- **Changes stay small.** Adding a book writes one short row, and two people changing
+  different entries of one list don't conflict.
+- **Everything can be queried.** Each entry's `book` is an ordinary reference, with an index
+  that can be counted, paged and watched.
+- **The key says what is unique.** `ReadingListEntry` has two `#[primary_key]` fields, so its
+  key is the pair (list, book), and a book is on a list once. In the same way a `Booking` is
+  one member's seats at one talk.
+
+`ReadingList` could itself be keyed by its owner and name. It has a serial `id` instead, so
+that a reference to it is one value too, and a unique index over the two fields keeps a
+member's list names apart. (A key of several fields is still fine to refer to. haplak-export
+gives each part of it a column.)
+
+A model may hold a `Vec`, or a struct of your own, and haplak-db stores it. Section
+[17.10](#1710-references-inside-a-list-cant-be-queried-directly) says what you give up.
 
 ### What the attributes mean
 
@@ -305,18 +383,24 @@ fn models() -> R<Models> {
 | `index(fields(a, b))` | an index over several fields, in order: `XIndex::a_b` |
 | `index(fields(..), unique)` | the same, unique |
 | `index(name = "n", by = f, key = T, optional)` | an index over a computed key. `f(&self)` returns `T`, or `Option<T>` if `optional`, when a `None` leaves the row out. |
+| `sum(of = field, by = i, name = "n")` | keeps the total of a field, for each key of index `i` (or, without `by`, of the whole table): `XSum::n` |
+| `sum(value = f, by = i, name = "n")` | the same, of what `f(&self) -> i64` makes of each row |
 
 **On a field:**
 
 | attribute | meaning |
 |---|---|
 | `#[primary_key]` | the row's key. Any key type: strings, integers, dates, tuples. |
+| `#[primary_key]` on several fields | the key is all of them, in order. It is looked up with a tuple, in which a `Ref<M>` field is an `Id<M>`. |
 | `#[primary_key(serial)]` | a `u64` key the database numbers, with no gaps and no reuse |
 | `#[index]` | a secondary index on the field: `XIndex::field` |
 | `#[index(unique)]` | the same, and no two rows may share a value |
 | `#[index(optional)]` | for an `Option` field: rows with `None` aren't indexed (so a unique optional index allows many `None`s) |
 | `#[index(by = f)]` | index `f(&field)` rather than the field (here, lower case) |
 | `#[index(by = f, key = T)]` | the same, where `f` returns another type `T` |
+| `#[sum]` | keeps the total of the field (a whole number) over the whole table: `XSum::field` |
+| `#[sum(by = i)]` | keeps its total for each key of the index `i`: `XSum::field_by_i` |
+| `#[at_least(YSum::n)]` | a bound: the field may never be less than that total of another model's rows, for the rows that refer to this one |
 | `#[reference(on_delete = "restrict" \| "set_null" \| "cascade")]` | what deleting the row a `Ref` names does to this row. A plain `Ref` restricts by default; an `Option<Ref>` sets it to `None`. |
 | `#[deadline]` | on a `ClusterTime` or `Option<ClusterTime>`: a handler runs when the time passes |
 | `#[not_a_time]` | says that a field whose name looks like a time (ending `_at`, `_ms`, `_us`, `_secs` or `_timestamp`) isn't one |
@@ -325,8 +409,10 @@ fn models() -> R<Models> {
 | `#[secret]` | never shown by the data console, even with `show_hidden` |
 | `#[sql(postgres_type = .., mariadb_type = ..)]` | the column type for SQL exports |
 
-**Struct attributes:** `#[haplak_db::embedded]` on a struct used inside a model makes
-the `Ref`s inside it checked and indexed, under their path (`entries.book`).
+**On other structs:** `#[haplak_db::db_view(of = M)]` makes a [view](#views).
+`#[haplak_db::embedded]` is for a struct held inside a row: it makes the `Ref`s in it
+checked, and indexed under their path. The library has no use for it, as it keeps its lists
+in tables.
 
 **References:**
 
@@ -348,9 +434,57 @@ The generated index constants used below are:
 - `MemberIndex::email`, `card`, `home` and `referred_by`
 - `ItemIndex::book`, `branch` and `branch_book`
 - `LoanIndex::item`, `member`, `due_at` and `member_out_at`
-- `ReadingListIndex::owner`
+- `ReadingListIndex::owner` and `owner_name`
+- `ReadingListEntryIndex::list` and `book`
 - `FineIndex::member`
 - `ReviewIndex::book`, `reviewer`, `reply_to`, `stars` and `text`
+- `TalkIndex::branch` and `starts_at`
+- `BookingIndex::talk` and `member`
+
+And the sums:
+
+- `FineSum::pence` and `owed`
+- `TalkSum::seats` (a bounded field is a sum too)
+- `BookingSum::seats_by_talk`
+
+### Views
+
+A view is a model's row, read together with totals that other models keep for it, and values
+worked out from those:
+
+```rust
+/// A talk, with how many of its seats are booked and free.
+#[haplak_db::db_view(of = Talk)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TalkSeats {
+    #[row]
+    pub talk: Talk,
+    #[sum(BookingSum::seats_by_talk)]
+    pub booked: u32,
+    #[value(talk.seats - booked)]
+    pub free: u32,
+}
+
+/// A member, with what they owe.
+#[haplak_db::db_view(of = Member)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Account {
+    #[row]
+    pub member: Member,
+    #[sum(FineSum::owed)]
+    pub owed: i64,
+}
+```
+
+- `#[row]` is the model's row. The view derefs to it, so `talk_seats.title` works.
+- `#[sum(..)]` is a kept total, grouped by a reference to the view's model. Its field may be
+  any type the total fits in: `booked` is a `u32`, though the total of `u32`s is a `u64`.
+- `#[value(..)]` is an expression over the fields before it.
+
+A view is read, queried and watched as its model is ([Q32 and Q33](#reading-views), Q41, and
+[section 8](#8-watches)). Nothing is stored for it: reading one reads its row, and one number
+for each total, however many rows that total adds up. So there is no count of free seats to
+keep in step with the bookings by hand.
 
 ## 4. Transactions
 
@@ -406,14 +540,27 @@ after seeding:
 - three branches: Leeds Central `LDS-C`, Leeds Headingley `LDS-H` and York Minster `YRK-M`;
 - seven books;
 - five members: Ann, Bob, Cy, Dee and Eve;
-- seven items, three loans (Bob's is overdue), three reading lists, three reviews and
-  two fines.
+- seven items, three loans (Bob's is overdue), three reading lists with four entries, three
+  reviews and two fines;
+- two talks: talk 1 has 12 seats, of which Ann has booked 2 and Bob 4, and talk 2 has 8, of
+  which Ann has booked 1.
 
-Every query's results come back as a `Vec<M>` or `Option<M>`.
+Rows come back as a `Vec<M>` or an `Option<M>`. Each query is a `Tx` method; Q40 and Q41
+write some of them again in SQL, with `query!`, which compiles to the same reads.
 
-> **Inside a write, a range read is also a promise.** If any row in the range is
-> inserted, changed or deleted before your write commits, the write conflicts and runs
-> again. Keep ranges in writes narrow. In reads, ranges cost only the rows returned.
+> **Inside a write, a read is also a promise.** If what it read changes before your write
+> commits, the write conflicts and runs again. What counts as "what it read" depends on the
+> query:
+>
+> - **A row** (`get`, `follow`): that row.
+> - **The rows with one key** (`all_by`, `belonging_to`): those rows, and any that join them,
+>   if there are fewer than 100.
+> - **A page** (`first`, `last_n`, `first_n_by` and so on, of at most 100 rows): the rows it
+>   returned, and any that would have been among them, unless this write has already changed
+>   the same model.
+> - **A count or a total** (`count_by`, `sum_by`): that number.
+> - **Anything longer** (`all`, `range`, `range_by`, a list of groups): *any* write to the
+>   model. Keep these for reads, where they cost only the rows returned.
 
 ### Single rows
 
@@ -425,13 +572,15 @@ let leeds: Option<Branch> = tx.get("LDS-C")?;
 
 Result: `Some("Leeds Central")`.
 
-**Q2. Get by a tuple key.** Tuples are keys like any other.
+**Q2. Get by a key of several fields.** The key is a tuple of the `#[primary_key]` fields, in
+order, with an `Id` for each `Ref`.
 
 ```rust
-let summer: Option<ReadingList> = tx.get(&(1, "summer".to_string()))?;
+let key = (Id::<ReadingList>::new(1), Id::<Book>::new("978-0-19-000006".to_string()));
+let entry: Option<ReadingListEntry> = tx.get(&key)?;
 ```
 
-Result: two entries.
+Result: Ann's note on Orlando, `Some("for the train")`.
 
 **Q3. Get by a unique index, ignoring case.** The index is over `lower(email)`, so look
 it up by the lower-case form of whatever the person typed.
@@ -451,7 +600,16 @@ let holder: Option<Member> = tx.get_by(MemberIndex::card, "C-0001")?;
 
 Result: Ann Smith.
 
-**Q5. Follow references.** `follow` on a `Ref` returns the row itself (not an
+**Q5. Get by a unique index over several fields.** The key is a tuple again, here with a
+`Ref`, as the index's fields have.
+
+```rust
+let summer: Option<ReadingList> = tx.get_by(ReadingListIndex::owner_name, &(Ref::of(&ann), "summer".to_string()))?;
+```
+
+Result: list 1.
+
+**Q6. Follow references.** `follow` on a `Ref` returns the row itself (not an
 `Option`), because a checked reference always names a row that exists.
 
 ```rust
@@ -462,7 +620,7 @@ let book: Book = tx.follow(&item.book)?;
 
 Result: loan 1 is of Middlemarch, on shelf 12.
 
-**Q6. Follow an `Id`.** An `Id` isn't checked, so `follow` returns an `Option`.
+**Q7. Follow an `Id`.** An `Id` isn't checked, so `follow` returns an `Option`.
 
 ```rust
 let fine: Fine = tx.first()?.expect("a fine");
@@ -471,22 +629,23 @@ let its_loan: Option<Loan> = tx.follow(&fine.loan)?; // an Id may name a row tha
 
 Result: `None` (fine 1 names loan 99, which no longer exists).
 
-**Q7. The rows that refer to a row (`belonging_to`).** haplak-db finds the reference
-field from the two types. It works through embedded structs too.
+**Q8. The rows that refer to a row (`belonging_to`).** haplak-db finds the reference
+field from the two types. It takes a row, a `Ref` or an `Id`.
 
 ```rust
 let middlemarch: Book = tx.get("978-0-14-000001")?.expect("Middlemarch");
 let copies: Vec<Item> = tx.belonging_to(&middlemarch)?; // through Item::book
-let lists: Vec<ReadingList> = tx.belonging_to(&middlemarch)?; // through entries.book
+let entries: Vec<ReadingListEntry> = tx.belonging_to(&summer)?; // through ReadingListEntry::list
+let on_lists: Vec<ReadingListEntry> = tx.belonging_to(&middlemarch)?; // through ReadingListEntry::book
 ```
 
-Result: two copies, on one reading list. If a model refers to another through more than
-one field, the call is ambiguous (`Error::AmbiguousReference`): use `all_by` with the
-field's index instead, as in Q17.
+Result: two copies; two entries on Ann's summer list; Middlemarch is on one list. If a model
+refers to another through more than one field, the call is ambiguous
+(`Error::AmbiguousReference`): use `all_by` with the field's index instead.
 
 ### Lists by primary key
 
-**Q8. Every row.**
+**Q9. Every row.**
 
 ```rust
 let branches: Vec<Branch> = tx.all()?;
@@ -494,7 +653,7 @@ let branches: Vec<Branch> = tx.all()?;
 
 Result: `["LDS-C", "LDS-H", "YRK-M"]`, in key order.
 
-**Q9. A key range: keys with a prefix.** For a string prefix, the range ends at the
+**Q10. A key range: keys with a prefix.** For a string prefix, the range ends at the
 prefix with its last character's successor.
 
 ```rust
@@ -503,15 +662,18 @@ let penguin: Vec<Book> = tx.range("978-0-14-".to_string().."978-0-14.".to_string
 
 Result: `["Middlemarch", "Silas Marner", "Bleak House"]`.
 
-**Q10. The first part of a tuple key.** All of member 1's reading lists:
+**Q11. The first field of a key of several.** Everyone booked on talk 1: the keys from
+(1, 0) up to, but not including, (2, 0).
 
 ```rust
-let anns_lists: Vec<ReadingList> = tx.range((1, String::new())..(2, String::new()))?;
+let from = |talk| (Id::<Talk>::new(talk), Id::<Member>::new(0));
+let first_booked: Vec<Booking> = tx.first_n(from(1)..from(2), 10)?;
 ```
 
-Result: `["someday", "summer"]`.
+Result: members 1 and 2, with 2 seats and 4. When you want them all, `belonging_to` (Q8) is
+shorter. A range of the key is for a page of them.
 
-**Q11. The newest rows.** `last_n` reads backwards, so with a serial key it gives the
+**Q12. The newest rows.** `last_n` reads backwards, so with a serial key it gives the
 newest first.
 
 ```rust
@@ -520,7 +682,7 @@ let newest: Vec<Member> = tx.last_n(.., 2)?; // serial keys: the newest first
 
 Result: `["Eve Green", "Dee Brown"]`. (`first_n(range, n)` is its forward twin.)
 
-**Q12. The first and last rows.**
+**Q13. The first and last rows.**
 
 ```rust
 let oldest_branch: Option<Branch> = tx.first()?; // smallest key
@@ -531,7 +693,7 @@ Result: `LDS-C` and loan 3.
 
 ### Lists by secondary index
 
-**Q13. Every row with a key.**
+**Q14. Every row with a key.**
 
 ```rust
 let in_leeds: Vec<Branch> = tx.all_by(BranchIndex::town, "Leeds")?;
@@ -539,7 +701,7 @@ let in_leeds: Vec<Branch> = tx.all_by(BranchIndex::town, "Leeds")?;
 
 Result: two branches.
 
-**Q14. A range of keys.**
+**Q15. A range of keys.**
 
 ```rust
 let twenties: Vec<Book> = tx.range_by(BookIndex::published, date("1920-01-01")..date("1930-01-01"))?;
@@ -547,7 +709,7 @@ let twenties: Vec<Book> = tx.range_by(BookIndex::published, date("1920-01-01")..
 
 Result: `["Mrs Dalloway", "To the Lighthouse", "Orlando"]`, in date order.
 
-**Q15. The first field of a multi-field index.** `starting` fixes the first field,
+**Q16. The first field of a multi-field index.** `starting` fixes the first field,
 leaving an index over the rest (here, `published`).
 
 ```rust
@@ -556,7 +718,7 @@ let woolf: Vec<Book> = tx.range_by(BookIndex::author_published.starting("Virgini
 
 Result: `["Mrs Dalloway", "To the Lighthouse", "Orlando"]`.
 
-**Q16. One field fixed, a range on the next.**
+**Q17. One field fixed, a range on the next.**
 
 ```rust
 let late_woolf: Vec<Book> = tx.range_by(BookIndex::author_published.starting("Virginia Woolf"), date("1926-01-01")..)?;
@@ -564,7 +726,7 @@ let late_woolf: Vec<Book> = tx.range_by(BookIndex::author_published.starting("Vi
 
 Result: `["To the Lighthouse", "Orlando"]`.
 
-**Q17. Rows with one key, newest first (`only`).** `only` narrows an index to one key.
+**Q18. Rows with one key, newest first (`only`).** `only` narrows an index to one key.
 The rows then come in primary-key order, and the range argument is over the primary key.
 
 ```rust
@@ -573,7 +735,7 @@ let anns_loans: Vec<Loan> = tx.last_n_by(LoanIndex::member.only(&Ref::of(&ann)),
 
 Result: loans `[3, 1]`. The next page would be `last_n_by(LoanIndex::member.only(&ann_ref), ..oldest_id, 10)`.
 
-**Q18. Pages, forwards (`after`).** To start the next page, give the last row's index
+**Q19. Pages, forwards (`after`).** To start the next page, give the last row's index
 key and its primary key. Rows that share a key stay in a stable order, and the row
 needn't still exist.
 
@@ -585,7 +747,7 @@ let next: Vec<Book> = tx.first_n_by(BookIndex::title.after(&lower(&last.title), 
 
 Result: `["Bleak House", "Middlemarch", "Mrs Dalloway"]`, then `["Orlando", "Silas Marner", "To the Lighthouse"]`.
 
-**Q19. Pages, backwards (`before`).**
+**Q20. Pages, backwards (`before`).**
 
 ```rust
 let best: Vec<Review> = tx.last_n_by(ReviewIndex::stars, .., 2)?; // most stars first
@@ -595,17 +757,19 @@ let then: Vec<Review> = tx.last_n_by(ReviewIndex::stars.before(&last.stars, &las
 
 Result: stars `[5, 4]`, then `[3]`. `after` and `before` also chain onto a `starting(..)`.
 
-**Q20. Minimum and maximum (`first_by`, `last_by`).** `long` is an optional computed
+**Q21. Minimum and maximum (`first_by`, `last_by`).** `long` is an optional computed
 index, so this is "the shortest book of 500 pages or more".
 
 ```rust
 let shortest_long: Option<Book> = tx.first_by(BookIndex::long, ..)?; // MIN(pages) of long books
 let newest_book: Option<Book> = tx.last_by(BookIndex::published, ..)?; // MAX(published)
+let oldest: Option<Date> = tx.min_by(BookIndex::published, ..)?; // the key alone: no row is read
 ```
 
-Result: Wolf Hall (653 pages) and Wolf Hall (2009).
+Result: Wolf Hall (653 pages), Wolf Hall (2009), and 1853-03-01. `min_by` and `max_by` give
+the key alone, without reading a row.
 
-**Q21. A range over a computed key.** `ReviewIndex::text` is over the word count, not
+**Q22. A range over a computed key.** `ReviewIndex::text` is over the word count, not
 the text.
 
 ```rust
@@ -614,7 +778,7 @@ let long_reviews: Vec<Review> = tx.range_by(ReviewIndex::text, 20..)?; // 20 wor
 
 Result: one review.
 
-**Q22. Rows past a time.** A `#[deadline]` field is indexed, so overdue loans are a
+**Q23. Rows past a time.** A `#[deadline]` field is indexed, so overdue loans are a
 range. Read `now` before the transaction (`let now = db.now();`) and pass it in, so the
 closure gives the same answer if it runs again, and tests can choose the time.
 
@@ -624,7 +788,7 @@ let overdue: Vec<Loan> = tx.range_by(LoanIndex::due_at, ..now)?;
 
 Result: `[2]` (Bob's).
 
-**Q23. The latest of each kind (`starting` plus `last_n_by`).** A member's newest loan,
+**Q24. The latest of each kind (`starting` plus `last_n_by`).** A member's newest loan,
 through the `(member, out_at)` index:
 
 ```rust
@@ -633,7 +797,7 @@ let anns_latest: Vec<Loan> = tx.last_n_by(LoanIndex::member_out_at.starting(&Ref
 
 Result: `[3]`.
 
-**Q24. Two fields at once.** A multi-field index answers "copies of this book at this
+**Q25. Two fields at once.** A multi-field index answers "copies of this book at this
 branch" directly.
 
 ```rust
@@ -643,7 +807,7 @@ let here: Vec<Item> = tx.all_by(ItemIndex::branch_book.starting(&central), &Ref:
 
 Result: `[1001]`.
 
-**Q25. Rows found through an `Id` index, and replies.**
+**Q26. Rows found through an `Id` index, and replies.**
 
 ```rust
 let first: Review = tx.first()?.expect("a review");
@@ -653,9 +817,9 @@ let by_ann: Vec<Review> = tx.all_by(ReviewIndex::reviewer, &Id::of(&ann))?;
 
 Result: one reply; Ann wrote one review.
 
-### Counting
+### Counts and totals
 
-**Q26. Counts.** `count`, `count_by` and `is_empty` use numbers the database keeps up to
+**Q27. Counts.** `count`, `count_by` and `is_empty` use numbers the database keeps up to
 date. No rows are read, however many there are. In a write they conflict only if the
 number changes, not when a row is updated.
 
@@ -667,7 +831,7 @@ let no_fines = tx.is_empty::<Fine>()?;
 
 Result: 7 books, 2 copies of Middlemarch, `false`.
 
-**Q27. Existence.**
+**Q28. Existence.**
 
 ```rust
 let taken = tx.count_by(MemberIndex::email, &lower("BOB@example.com"))? > 0;
@@ -675,24 +839,66 @@ let taken = tx.count_by(MemberIndex::email, &lower("BOB@example.com"))? > 0;
 
 Result: `true` (the address was stored as `Bob@Example.com`).
 
-**Q28. Group and count.** `count_by` once for each group, when the groups are known.
+**Q29. Group and count.** `groups_by` gives each key of an index with its kept count, in key
+order. Like a page of rows, it takes a limit.
 
 ```rust
-let mut by_stars = Vec::new();
-for stars in 1..=5u8 {
-    by_stars.push((stars, tx.count_by(ReviewIndex::stars, &stars)?));
-}
+let by_stars: Vec<(u8, usize)> = tx.groups_by(ReviewIndex::stars, .., 10)?; // at most 10 groups
+let one_star = tx.count_by(ReviewIndex::stars, &1)?; // a group nothing is in counts 0
 ```
 
-Result: `[(1, 0), (2, 0), (3, 1), (4, 1), (5, 1)]`.
+Result: `[(3, 1), (4, 1), (5, 1)]`, and 0.
+
+**Q30. A total (`sum`, `sum_by`).** The database adds these up as fines are written, so no
+fine is read, however many there are. `owed` is a sum over a function, `Fine::owed`, which
+gives 0 for a fine that has been paid.
+
+```rust
+let owed = tx.sum_by(FineSum::owed, &Ref::of(&cy))?; // what Cy owes
+let charged = tx.sum(FineSum::pence)?; // every fine there has been
+```
+
+Result: Cy owes 80p, and 230p has been charged in all. As a count does, a total conflicts in a
+write only if the number changes.
+
+**Q31. A total for each group (`sums_by`).**
+
+```rust
+let booked = tx.sums_by(BookingSum::seats_by_talk, .., 10)?;
+```
+
+Result: 6 seats at talk 1, and 1 at talk 2.
+
+### Reading views
+
+**Q32. A view, by key.** `get`, `range` and `first_n` read a view by its model's key.
+
+```rust
+let talk: TalkSeats = tx.get(&1)?.expect("talk 1");
+let every_talk: Vec<TalkSeats> = tx.range(..)?;
+```
+
+Result: "Middlemarch, read aloud" has 6 of 12 seats free, and the two talks have `[6, 7]`.
+
+**Q33. A view of rows read another way.** Read the rows through any index, then turn them into
+views with `views`, or one with `view`.
+
+```rust
+let soon: Vec<Talk> = tx.first_n_by(TalkIndex::starts_at, now.., 5)?; // the next five talks
+let soon: Vec<TalkSeats> = tx.views(soon)?;
+let account: Account = tx.view(cy.clone())?;
+```
+
+Result: `[("Middlemarch, read aloud", 6), ("Who was Orlando?", 7)]`; Cy Patel owes 80p.
 
 ### Done in your own code
 
-haplak-db has no joins, `OR`, sums or `DISTINCT`. You write them in Rust over the
-queries above. Each is correct, but its cost grows with the rows read (see
-[section 17](#17-what-cant-be-done-efficiently-yet-and-recommendations)).
+The `Tx` methods have no joins, `OR` or `DISTINCT`, and they filter only by an index. You
+write the rest in Rust over the queries above, or (joins, `IN` and filters) in SQL with
+`query!` (Q40), which writes the same loops. Each is correct, but its cost grows with the rows
+read (see [section 17](#17-what-cant-be-done-efficiently-yet-and-recommendations)).
 
-**Q29. A join.** A member's loans, with each book's title:
+**Q34. A join.** A member's loans, with each book's title:
 
 ```rust
 let mut out = Vec::new();
@@ -703,9 +909,9 @@ for loan in tx.all_by(LoanIndex::member, &Ref::of(&ann))? {
 }
 ```
 
-Result: `[(1, "Middlemarch", due 2027-01-01), (3, "Wolf Hall", due 2026-12-25)]`.
+Result: `[(1, "Middlemarch", due 2027-01-10), (3, "Wolf Hall", due 2027-01-03)]`.
 
-**Q30. `OR`: two ranges, merged.**
+**Q35. `OR`: two ranges, merged.**
 
 ```rust
 let mut victorian: Vec<Book> = tx.range_by(BookIndex::author_published.starting("Charles Dickens"), ..)?;
@@ -715,16 +921,17 @@ victorian.sort_by_key(|b| b.published);
 
 Result: `["Bleak House", "Silas Marner", "Middlemarch"]`.
 
-**Q31. A sum, with a filter on a field that isn't indexed.**
+**Q36. A filter on a field that isn't indexed.**
 
 ```rust
 let cy: Member = tx.get(&3)?.expect("Cy");
-let owed: i64 = tx.all_by(FineIndex::member, &Ref::of(&cy))?.iter().filter(|f| f.paid_at.is_none()).map(|f| f.pence).sum();
+let unpaid: Vec<Fine> = tx.all_by(FineIndex::member, &Ref::of(&cy))?.into_iter().filter(|f| f.paid_at.is_none()).collect();
 ```
 
-Result: 80p (Cy's 150p fine is paid).
+Result: fine 2. This reads all of Cy's fines and drops the paid ones. For what they add up to,
+use the kept total (Q30).
 
-**Q32. Distinct values.**
+**Q37. Distinct values.**
 
 ```rust
 let authors: BTreeSet<String> = tx.all::<Book>()?.into_iter().map(|b| b.author).collect();
@@ -734,12 +941,68 @@ Result: `{"Charles Dickens", "George Eliot", "Hilary Mantel", "Virginia Woolf"}`
 
 ### Queries that decide a write
 
-**Q33. Read your own write on another node.** The `Freshness::AtLeast(done.slot)` read
+**Q38. Read your own write on another node.** The `Freshness::AtLeast(done.slot)` read
 in [section 4](#freshness). It returned `Some("Ann Smith-Jones")`.
 
-**Q34. Check, then write.** A write's reads are checked as it commits. So "lend only
-if no fines are unpaid" is safe against a fine arriving at the same moment: that fine
-makes the write run again. See [Refused](#writes-refused) below.
+**Q39. Check, then write.** A write's reads are checked as it commits. So "lend only
+if nothing is owed" is safe against a fine arriving at the same moment: that fine changes the
+total, which makes the write run again. See [Refused](#writes-refused) below. A limit on a
+total needs no check of your own: see [Bounds](#writes-bounds).
+
+### In SQL: `query!`
+
+**Q40. Q35, Q34, Q36, Q30 and Q29 again, as queries.** `query!` is a SQL-like language,
+checked as the crate compiles (its documentation has the grammar). It chooses a key, an index
+or a range of one from the `WHERE`, filters with the rest, and reads what the methods above
+would, so it costs the same and, in a write, conflicts with the same writes:
+
+```rust
+let victorian_sql: Vec<Book> = tx.select(&query!(
+    FROM Book WHERE author IN ("Charles Dickens", "George Eliot") ORDER BY published
+))?;
+let anns: Vec<(u64, String)> = tx.select(&query!(
+    SELECT Loan.id, Book.title FROM Loan JOIN Item JOIN Book WHERE Loan.member = {Ref::of(&ann)}
+))?;
+let unpaid_sql: Vec<Fine> = tx.select(&query!(FROM Fine WHERE member = {Ref::of(&cy)} AND paid_at IS NULL))?;
+let charged_sql = tx.select_value(&query!(SELECT SUM(pence) FROM Fine))?;
+let by_stars_sql: Vec<(u8, usize)> = tx.select(&query!(SELECT stars, COUNT(*) FROM Review GROUP BY stars))?;
+```
+
+Results: Q35's `["Bleak House", "Silas Marner", "Middlemarch"]`, Q34's
+`[(1, "Middlemarch"), (3, "Wolf Hall")]`, Q36's fine 2, Q30's 230p, and Q29's
+`[(3, 1), (4, 1), (5, 1)]`.
+
+- The `IN` reads one range of `author_published` for each author, as Q35 does, and sorts
+  them by `published` in memory.
+- Each `JOIN` is a lookup per row, by the one reference that links the two models (an `ON`
+  names it when there's more than one): Q34's `follow`s.
+- `{..}` is a hole: a Rust value, compared as a key. It never becomes text, so there is
+  nothing to inject.
+- A query that would read every row of its model to filter or sort it compiles with a
+  warning naming the field to index; `#[allow(deprecated)]` allows it. `query.explain()`
+  says how a query reads.
+- `GROUP BY` reads the counts `stars`' index keeps (`tx.groups_by`), not the reviews: only
+  what the database keeps is added up, so grouping by a field with no index of its own, or
+  a `SUM` of a field with no `#[sum]`, is a compile error naming what to add. Without `GROUP
+  BY`, one `COUNT(*)`, `SUM`, `MIN` or `MAX` is read with `tx.select_value`.
+- `tx.select_one` gives one row or `None`, `tx.select_count` counts (a kept count when it
+  can), `query.after(&last)` gives the next page, and `db.watch_query` watches what a query
+  gives. A `Ref` field compares with an `Id`, and an `Id` field with a `Ref`.
+
+**Q41. Views, as queries.** A view is queried as a model is, by its row's fields and its own:
+
+```rust
+let to_book: Vec<(String, u32)> = tx.select(&query!(
+    SELECT title, free FROM TalkSeats WHERE starts_at > {now} AND free > 0 ORDER BY starts_at LIMIT 5
+))?;
+let owes: Option<i64> = tx.select_one(&query!(SELECT owed FROM Account WHERE id = 3))?;
+```
+
+Result: `[("Middlemarch, read aloud", 6), ("Who was Orlando?", 7)]`, and `Some(80)`.
+
+A view's own fields can only filter. Here the talks are read in order of `starts_at`, and
+each one's total is read to test `free > 0`, until five have passed. Terms on the model's
+fields are tested first, so no total is read for a row they leave out.
 
 ## 6. Writing
 
@@ -788,6 +1051,22 @@ let fine = db.write(|tx| {
 Serial ids have no gaps and are never reused. Two transactions numbering the same
 model at once conflict, and one runs again.
 
+A list and its entries go in together, in one write, so nobody sees a list half made. (`ann`
+and `bob` are `Ref<Member>`s, and the books `Ref<Book>`s.)
+
+```rust
+for (owner, name, books) in [
+    (ann, "summer", vec![(&orlando, "for the train"), (&wolf_hall, "")]),
+    (ann, "someday", vec![(&bleak, "all of it")]),
+    (bob, "winter", vec![(&middlemarch, "")]),
+] {
+    let list = tx.insert_serial(|id| ReadingList { id, owner, name: name.into() })?;
+    for (book, note) in books {
+        tx.insert(ReadingListEntry { list: Ref::of(&list), book: book.clone(), note: note.into() })?;
+    }
+}
+```
+
 An `Id` can name anything, including rows that never existed:
 
 ```rust
@@ -820,8 +1099,9 @@ wins:
 
 ```rust
 let old = db.write(|tx| {
-    let owner = Ref::of(&tx.get::<Member, _>(&2)?.ok_or(refused("no-such-member"))?);
-    tx.upsert(ReadingList { key: (2, "winter".into()), owner, entries: Vec::new() }) // returns the old row
+    let winter = Ref::of(&tx.get::<ReadingList, _>(&3)?.ok_or(refused("no-such-list"))?);
+    let book = Ref::of(&tx.get::<Book, _>("978-0-14-000001")?.ok_or(refused("no-such-book"))?);
+    tx.upsert(ReadingListEntry { list: winter, book, note: "by the fire".into() }) // returns the old row
 })?;
 db.write(|tx| tx.put(Branch { code: "YRK-M".into(), name: "York Minster".into(), opened_on: date("1927-03-12"), town: "York".into() }))?;
 ```
@@ -835,8 +1115,7 @@ row's old value matters.
 ```rust
 let borrowed = db.write(|tx| {
     let cy: Member = tx.get(&3)?.ok_or(refused("no-such-member"))?;
-    let owes: i64 = tx.all_by(FineIndex::member, &Ref::of(&cy))?.iter().filter(|f| f.paid_at.is_none()).map(|f| f.pence).sum();
-    if owes > 0 {
+    if tx.sum_by(FineSum::owed, &Ref::of(&cy))? > 0 {
         return Err(refused("library-fines-unpaid")); // nothing is submitted
     }
     let item = Ref::of(&tx.get::<Item, _>(&1006)?.ok_or(refused("no-such-item"))?);
@@ -850,8 +1129,55 @@ match borrowed {
 
 Output: `refused: refused: library-fines-unpaid; for the user: Some(Message { key: "library-fines-unpaid", args: [] })`.
 
-`Error::message()` gives a translatable message for errors a person may see: refusals,
-uniqueness, references, conflicts and unknown outcomes, among others.
+`Error::message()` gives a translatable message for the errors a person's action can cause:
+refusals, references and [bounds](#writes-bounds).
+
+<a id="writes-bounds"></a>
+### Bounds: a limit on a total
+
+A talk can't have more seats booked than it has. This books them, and has no check:
+
+```rust
+/// Books `seats` more seats at a talk for a member.
+fn book_seats(db: &Database, talk: u64, member: u64, seats: u32) -> R<Committed<()>> {
+    db.write(|tx| {
+        let talk: Talk = tx.get(&talk)?.ok_or(refused("no-such-talk"))?;
+        let member: Member = tx.get(&member)?.ok_or(refused("no-such-member"))?;
+        let had = tx.get::<Booking, _>(&(Id::of(&talk), Id::of(&member)))?.map_or(0, |b| b.seats);
+        tx.upsert(Booking { talk: Ref::of(&talk), member: Ref::of(&member), seats: had + seats })?;
+        Ok(())
+    })
+}
+```
+
+The check is on the model. `#[at_least(BookingSum::seats_by_talk)]` on `Talk::seats` says that
+a talk's seats may never be fewer than its bookings take. A write that would break that is
+refused, from whichever side it comes:
+
+```rust
+// Talk 1 has 6 of its 12 seats free, and Cy wants 7.
+match book_seats(db, 1, 3, 7) {
+    Err(e @ Error::BelowSum { .. }) => println!("refused: {e}; for the user: {:?}", e.message()),
+    other => println!("booked: {other:?}"),
+}
+// The other way, a room with 5 seats is too small for the 6 booked.
+let smaller = db.write(|tx| {
+    let talk: Talk = tx.get(&1)?.ok_or(refused("no-such-talk"))?;
+    tx.update(Talk { seats: 5, ..talk })
+});
+assert!(matches!(smaller, Err(Error::BelowSum { .. })), "{smaller:?}");
+```
+
+Output: `refused: Talk's seats would be 1 below Booking's seats_by_talk; for the user: Some(Message { key: "haplak-db-below-sum", args: [("short", Int(1))] })`.
+
+- **Two people can't both have the last seat.** Every node checks the bound as it applies the
+  write, in the log's order: the first has it, and the second is refused.
+- **They don't conflict on the total, either.** The check isn't one of the write's reads. If
+  the closure read the total itself (with `sum_by`, or the `TalkSeats` view), every booking of
+  the talk would make the others run again.
+- **Room made in the same write counts.** So one write can move a booking to another talk.
+- The bounded field is a whole number, not an `Option`. The haplak framework has a message for
+  the refusal in its catalogue; give your own if "there aren't enough" doesn't suit.
 
 ### Deleting, and what references do
 
@@ -864,7 +1190,7 @@ assert!(matches!(busy, Err(Error::Referenced { .. })), "{busy:?}");
 let gone = db.write(|tx| tx.delete::<Book, _>("978-0-14-000002"))?;
 println!("deleted {}", gone.value.title);
 
-// Set to None: Dee was referred by Eve; Eve's reading lists cascade.
+// Set to None: Dee was referred by Eve. (Eve's reading lists and bookings would cascade.)
 db.write(|tx| tx.delete::<Member, _>(&5))?;
 let dee: Member = db.read(Freshness::Local, |tx| tx.get(&4))?.expect("Dee");
 assert!(dee.referred_by.is_none());
@@ -957,7 +1283,7 @@ match every_loan.blocking_next() {
 let mine = anns.try_next(); // without waiting
 ```
 
-Output: `loan 4 made in slot 20`, and Ann's watch saw the same slot.
+Output: `loan 4 made in slot 24`, and Ann's watch saw the same slot.
 
 - `watch::<M>(range)` filters by primary key range. `watch_by(index, range)` filters by
   secondary key, and sees a row both entering and leaving the range.
@@ -966,10 +1292,44 @@ Output: `loan 4 made in slot 20`, and Ann's watch saw the same slot.
 - `Lagged` means the watch missed changes: it fell more than `WATCH_CAPACITY` events
   behind, or the node caught up from a snapshot, skipping slots. Read afresh and make a
   new watch.
+- `watch_query(&query)` watches the rows a `query!` of whole rows gives, testing its `WHERE`.
 - To take events: `next().await` (async), `blocking_next()`, `try_next()`, or
   `forward(f)`, which runs `f` on a task until it returns `false`.
 
-In async code ([section 11](#11-async-code)):
+### Watching a view, or what belongs to a row
+
+A page showing a talk needs to know when its free seats change, and that happens in another
+table. Watch the view, and read it again when it says so:
+
+```rust
+let mut seats = db.watch::<TalkSeats>(1..=1)?; // talk 1's row, and its total
+let mut bookings = db.watch_belonging_to::<Booking>(&Id::<Talk>::new(1))?; // its bookings' rows
+book_seats(db, 1, 3, 2)?;
+match seats.blocking_next() {
+    Some(Ok(ViewEvent::Changed { .. })) => {
+        let talk: TalkSeats = db.read(Freshness::Local, |tx| tx.get(&1))?.expect("talk 1");
+        println!("{} seats free", talk.free);
+    }
+    Some(Ok(ViewEvent::Lagged)) => println!("missed some: read afresh, and watch again"),
+    other => println!("{other:?}"),
+}
+if let Some(Ok(Event::Inserted { new, .. })) = bookings.blocking_next() {
+    println!("member {} booked {}", new.member.key(), new.seats);
+}
+```
+
+Output: `4 seats free`, then `member 3 booked 2`.
+
+- A view's events are `ViewEvent::Changed { slot }` and `ViewEvent::Lagged`. `Changed` says
+  that a row of the view, or a row it adds up, has changed. It carries no rows, and the total
+  may turn out to be the same.
+- The range is of the view's model's keys, so bookings for other talks aren't delivered.
+- `watch_belonging_to::<B>(..)` delivers the rows `belonging_to` would read (Q8), as ordinary
+  events. It needs only an `Id`, so it can be made before the row it names is read.
+
+### In async code
+
+(See [section 11](#11-async-code).)
 
 ```rust
 let mut bradford = db.watch::<Branch>("BFD".to_string()..="BFD".to_string())?;
@@ -1142,6 +1502,11 @@ Output: `migrated 3 branches and 7 books`.
 Until a new index has been built, queries on it return `Error::IndexBuilding`. Version
 numbers only go up, and a table id is never reused.
 
+A `#[sum]` is added in the same way: raise the version, and migrate. Until then, reading it
+returns `Error::SumBuilding`. A new version can't change what an existing sum adds up, or how
+it's grouped: give the changed one a new `name`. A bound added to a model doesn't hold for its
+older rows until they have been migrated. A view stores nothing, so it can change at any time.
+
 ## 13. Looking inside
 
 ### The data console
@@ -1153,7 +1518,7 @@ or a REPL. It hides `#[secret]` fields always, and `#[export(skip)]` fields unle
 ```rust
 let snapshot = db.snapshot()?;
 let console = Console::new(db.models(), &snapshot); // .show_hidden(true) for #[export(skip)]
-for line in ["tables", "describe Member", "get Member 1", "last 2 Loan", "follow Loan 1 item", "belonging_to Book 978-0-14-000001 Item", "count Review stars 3"] {
+for line in ["tables", "describe Member", "get Member 1", "last 2 Loan", "follow Loan 1 item", "belonging_to Book 978-0-14-000001 Item", "count Review stars 3", "describe TalkSeats", "get TalkSeats 1"] {
     let command = parse(line).map_err(Error::Invalid)?.expect("a command");
     println!("> {line}\n{}", console.answer(&command).map_err(Error::Invalid)?);
 }
@@ -1194,10 +1559,31 @@ referred_by    none
 phone          (hidden)
 password_hash  (secret)
 ...
+> describe TalkSeats
+TalkSeats (a view of Talk), 2 rows
+
+field      type
+---------  --------------  ----------------------------
+id         u64             primary key, serial
+branch     names a Branch
+title      String
+starts_at  ClusterTime
+seats      u32
+booked     u32             the total of Booking's seats
+free       u32             worked out
+...
 ```
 
 The commands are `tables`, `describe`, `count`, `get`, `all`, `first`, `last`, `follow` and
 `belonging_to`. (`tables` also lists `Sequence`, the internal table of serial counters.)
+Three more take a query in `query!`'s language, with values written out rather than holes:
+`select` shows the rows, `explain` says how they're read, and `rust` writes the `Tx` calls
+that read them, with a parameter for each `{hole}` (`.crate_path("haplak::db")` makes it
+name the crate as an app on haplak does).
+
+The console knows only the views that `Models::view` has named (in `models()`,
+[section 3](#3-the-demonstration-schema)). It lists, describes and queries them among the
+tables. Nothing else needs `Models::view`: your code can read and watch any view.
 
 ### State and housekeeping
 
@@ -1256,7 +1642,8 @@ let again = db.outcome("import-hull-1")?; // learnt again, by key
 
 haplak-consensus never applies one key twice, so submitting the same envelope again
 under the same key learns the first attempt's outcome. You must supply the index keys
-yourself; the typed API does that for you.
+yourself, and for a model with sums, each row's value for them (`raw.declare_sums(..)`). The
+typed API does both for you.
 
 ### When a write's outcome is unknown
 
@@ -1290,7 +1677,7 @@ let verified = haplak_db::verify(&[dir.join("db.redb"), copy]).map_err(Error::St
 println!("{}", verified.report());
 ```
 
-Output: `agree: all 2 databases are at slot 28 with identical contents`.
+Output: `agree: all 2 databases are at slot 33 with identical contents`.
 
 - `stop()` works through a shared handle, for a server whose handlers still hold the
   database. Stopping twice is harmless.
@@ -1308,19 +1695,21 @@ Output: `agree: all 2 databases are at slot 28 with identical contents`.
 | `UniqueViolation` | a unique index would hold two rows with one key |
 | `ForeignKeyViolation` | a `Ref` names a row that doesn't exist |
 | `Referenced` | a delete is refused by a restricting reference |
+| `BelowSum` | the write would leave a row below its bound (`#[at_least(..)]`) |
+| `SumOverflow` | a total would be more than its type can hold |
 | `Conflict` | the write still conflicted after `max_retries` runs |
 | `OutcomeUnknown { key }` | no outcome within `write_timeout_ms`; ask `outcome(key)` |
 | `TooLarge(bytes)` | a transaction over `MAX_COMMAND_BYTES` |
-| `IndexBuilding` | a query on an index still being built |
+| `IndexBuilding`, `SumBuilding` | a query on an index, or a sum, still being built |
 | `NoUpgrade`, `SchemaMismatch` | at `open`: rows this code can't read, or a model that changed without a new version |
 | `UnknownModel`, `TableIdClash`, `UndefinedReference`, `AmbiguousReference`, `Unresolved` | models defined wrongly, or a `belonging_to` that can't tell which field |
 | `ReadOnly` | a write inside a `read` |
 | `BlobMissing` | `open_blob` timed out |
 | `Encode`, `Decode`, `Invalid`, `Storage`, `Format`, `LogFormat`, `Node`, `Stopped` | lower-level failures |
 
-`Error::message()` returns `Some(Message)` for the errors a person may see (the first
-group above, and model errors). It returns `None` for those that only a developer should
-see.
+`Error::message()` returns `Some(Message)` for the errors a person's action can cause:
+`Refused`, `ForeignKeyViolation`, `Referenced` and `BelowSum`. It returns `None` for the
+others.
 
 ## 17. What can't be done efficiently yet, and recommendations
 
@@ -1331,30 +1720,36 @@ costly first, each with a suggested API.
 
 ### 17.1 Joins are N+1 lookups
 
-Q29 reads each loan, then follows its item, then the item's book: 1 + 2N point reads.
+Q34 reads each loan, then follows its item, then the item's book: 1 + 2N point reads.
 Each is a B-tree lookup, which is fast locally. But within a write, each one adds to the
 read set, and the code has no way to say "these together".
+
+`query!`'s `JOIN` (Q40) writes the same loop, one lookup per row, so it costs the same.
 
 *Recommendation:* a batch get, `tx.get_many::<M>(keys) -> Vec<Option<M>>`, and
 `tx.follow_all(&[Ref<M>]) -> Vec<M>`, sorted by key so the reads are sequential. Later,
 `tx.all_by_with(index, key, |row| &row.item)` could return `(row, followed)` pairs.
 
-### 17.2 No aggregates beyond counting
+### 17.2 Totals must be declared, and are only sums
 
-Q31 (a sum of unpaid fines) reads every fine of the member. That is fine for one
-member. "Total fines owed by everyone" reads the whole table, and inside a write it
-conflicts with every new fine.
+`sum_by`, `count_by` and `min_by` read one number (Q21, Q27, Q30), but only what a `#[sum]` or
+an index already keeps. A total you didn't foresee reads every row it adds up, until you add
+the sum in a new version. An average is a sum over a count.
 
-*Recommendation:* maintained aggregates, declared like an index:
-`index(name = "owed", sum = Fine::unpaid_pence, by = member)`. `tx.sum_by(FineIndex::owed, &member)`
-would then read one number, as `count_by` does now, and conflict only when that number
-changes. `min` and `max` already work through `first_by` and `last_by`.
+A view shows only sums, and only those grouped by a reference to its model. To show a count,
+keep a sum of a function that returns 1. A view's own fields aren't indexed, so "the talks
+with a free seat" (Q41) tests each talk in turn.
 
-### 17.3 No `OR`, `IN`, or index intersection
+*Recommendation:* `#[count(..)]` on a view's field, from the count that the reference's index
+already keeps.
 
-Q30 runs two ranges and merges them by hand, sorting in memory. Filtering on two
-separately indexed fields (overdue *and* at Leeds Central) needs a multi-field index made
-ahead of time, or a scan of one index with a filter in code.
+### 17.3 `OR` and `IN` sort in memory, and indexes don't intersect
+
+Q35 runs two ranges and merges them by hand, sorting in memory. `query!`'s `IN` (Q40) on an
+indexed field reads each key's range for you, but with an `ORDER BY` it still sorts them in
+memory, reading every row before giving the first. An `OR` is only a filter: it never chooses what's read.
+Filtering on two separately indexed fields (overdue *and* at Leeds Central) needs a
+multi-field index made ahead of time, or a scan of one index with a filter.
 
 *Recommendation:* `tx.range_by_any(index, [range1, range2])`, which merges results in
 index order, so paging still works. Longer term, an intersection of two `only(..)` sets
@@ -1362,7 +1757,7 @@ over their shared primary-key order: `tx.both(LoanIndex::member.only(&m), LoanIn
 
 ### 17.4 Filters on fields that aren't indexed read whole ranges
 
-`paid_at.is_none()` in Q31 is checked in Rust after reading every row. An optional index
+`paid_at.is_none()` in Q36 is checked in Rust after reading every row. An optional index
 leaves out `None`, so "fines not yet paid" can't be indexed directly, and there's no
 "rows where this is `None`" query.
 
@@ -1370,20 +1765,20 @@ leaves out `None`, so "fines not yet paid" can't be indexed directly, and there'
 so that `all_by(FineIndex::paid_at, &None)` works. Also document the computed-index idiom
 (`by = Fine::unpaid -> Option<()>`) as the standard way to make a "filtered index".
 
-### 17.5 No `DISTINCT` or group-by over index keys
+### 17.5 `DISTINCT` needs an index on the field alone
 
-Q32 reads every book to find four authors. Q28 groups only because the star ratings
-are known in advance (1 to 5). Grouping by author would read every row.
+Q37 reads every book to find four authors. `groups_by` (Q29) gives the distinct keys of an
+index with their counts, without reading a row, but `author` is indexed only together with
+`published`, so its groups are pairs.
 
-*Recommendation:* `tx.distinct_by(index, range) -> Vec<I::Key>`, which skips from each
-key to the next. This is a cheap seek in a B-tree. Add
-`tx.count_grouped_by(index, range) -> Vec<(I::Key, usize)>` using the kept counts.
+*Recommendation:* `tx.distinct_by(index, range) -> Vec<I::Key>`, which would also take the
+first field of a multi-field index, skipping from one author to the next.
 
 ### 17.6 Whole rows, always
 
 Every query decodes whole rows, including long text and the postcard-or-JSON decode
 cost, even when only a title is wanted. A list page of 50 reviews decodes 50 review
-texts.
+texts. A `query!` that selects fields decodes whole rows too, and picks the fields from them.
 
 *Recommendation:* covering indexes (`index(fields(author), include(title, published))`)
 with `tx.keys_by(index, range) -> Vec<(I::Key, M::Key)>` and
@@ -1394,22 +1789,22 @@ existence checks and `distinct` cheaper.
 
 `all`, `range` and `range_by` load the whole result into memory. A large export must
 page by hand with `after`. "Page 7 of 20" isn't possible without reading the first six
-pages, though `after`/`before` (Q18, Q19) is the better UI pattern anyway.
+pages, though `after`/`before` (Q19, Q20) is the better UI pattern anyway.
 
 *Recommendation:* `tx.iter_by(index, range) -> impl Iterator<Item = Result<M>>` for reads,
 with `take_while` stopping the read early. In writes it would record only the range
 actually consumed, which also narrows conflicts (17.8).
 
-### 17.8 Range reads in writes conflict broadly
+### 17.8 Long range reads in writes conflict broadly
 
-`first`, `last`, `first_n` and `last_n` record the *whole* range as read, not just the
-rows returned. So `tx.last::<Loan>()` inside a write conflicts with every new loan.
-Q34's check is correct, but any fine for any member in its range retries it.
+A page of at most 100 rows conflicts only if the rows it returned would change, and so do the
+rows with one key ([section 5](#5-queries)). Anything longer (`all`, `range`, `range_by`)
+conflicts with any write to its model, wherever the row is. So does a page of a model that the
+same write has already changed.
 
-*Recommendation:* record only the part of the range actually scanned (up to the last row
-returned, or the end bound when fewer came back). Add a `tx.peek(..)` family of reads
-that aren't recorded, for writes that accept a stale answer, clearly named as unsafe
-for invariants.
+*Recommendation:* let `range` and `range_by` record the rows they found when there are few, as
+`all_by` does. Add a `tx.peek(..)` family of reads that aren't recorded, for writes that
+accept a stale answer, clearly named as unsafe for invariants.
 
 ### 17.9 No bulk update or delete
 
@@ -1421,13 +1816,16 @@ by every node from the range alone (so the command stays small), with references
 handled as single deletes are. And a helper on `Database` that runs a closure over
 pages of a range, one write each: `db.write_in_batches(range, page, |tx, rows| ..)`.
 
-### 17.10 Nested references can't be queried directly
+### 17.10 References inside a list can't be queried directly
 
-`belonging_to` finds reading lists through `entries.book` (Q7), but no index constant is
-generated for nested paths. So "how many reading lists name this book" can't use
-`count_by`, and those lists can't be paged.
+If a row holds a `Vec` of `#[haplak_db::embedded]` structs, the `Ref`s in them are checked,
+and `belonging_to` finds the rows that hold them. But there is no index constant for a nested
+path, so those rows can't be counted with `count_by`, or paged. A sum can't add up a field
+inside a list, except through a function of the whole row. And each change to the list
+rewrites the row, so two writers changing different entries conflict.
 
-*Recommendation:* generate constants for embedded paths (`ReadingListIndex::entries_book`).
+A table for the list, as `ReadingListEntry` is, has none of these limits, which is why this
+guide [recommends it](#one-value-in-each-field).
 
 ### 17.11 Small ergonomic gaps
 
@@ -1436,10 +1834,8 @@ generated for nested paths. So "how many reading lists name this book" can't use
 - **Making a `Ref` from a key** needs a read (`Ref::of(&tx.get(..)?)`). That's right for
   safety, but a `tx.reference::<M>(key) -> Result<Ref<M>>` would read and check in one
   call, and the seed code would lose a dozen closures.
-- **String-prefix ranges** (Q9) need the successor trick. A `prefix("978-0-14-")` range
+- **String-prefix ranges** (Q10) need the successor trick. A `prefix("978-0-14-")` range
   helper for `String` keys would avoid it.
-- **Watches** filter only by key or index range. A filter closure, run on the node before
-  delivery, would save waking a page for changes it ignores.
 - **`AgreedTime` in a returned row** says "not agreed yet" (section 6). `insert` and
   `insert_serial` could return the row with the commit's time filled in.
 - **Changing an index** needs a new model version and a migration, even though no row's
@@ -1450,13 +1846,15 @@ generated for nested paths. So "how many reading lists name this book" can't use
 
 | need | today | suggested |
 |---|---|---|
-| join | N+1 `follow`s | `get_many`, `follow_all` |
-| sum, average | read every row | maintained `sum` indexes |
-| `OR` / `IN` | several ranges, merged by hand | `range_by_any` |
+| join | N+1 `follow`s, or a `query!` `JOIN` | `get_many`, `follow_all` |
+| sum, average | `#[sum]`, declared beforehand; an average is a sum over a count | done |
+| count in a view | a sum of a function that returns 1 | `#[count(..)]` |
+| `OR` / `IN` | several ranges, merged by hand; `query!`'s `IN` sorts them in memory | `range_by_any` |
 | filter on an unindexed field | read and filter | keep-`None` optional indexes; documented filtered indexes |
-| `DISTINCT` / `GROUP BY` | read every row | `distinct_by`, `count_grouped_by` |
+| `GROUP BY` | `tx.groups_by`, `tx.sums_by`, or `query!`'s `GROUP BY` | done |
+| `DISTINCT` | `tx.groups_by`, over an index on the field alone | `distinct_by` |
 | projections | decode whole rows | `keys_by`, covering indexes |
 | large results | `Vec`, page by hand | iterators |
-| narrow conflicts | whole range recorded | record only what was scanned |
+| narrow conflicts | pages, and rows with one key; longer ranges conflict with any write | record short ranges as rows |
 | bulk changes | loop in batches | `delete_range`, `write_in_batches` |
-| nested references | `belonging_to` only | index constants for embedded paths |
+| references in lists | a table for the list | done |

@@ -20,7 +20,12 @@
 //! that hasn't written that model, records instead the entries it saw (an
 //! [`Read::Edge`]), and a read of each row it returns: so it conflicts only if those change,
 //! not with every write to the model. (With the transaction's own writes, the rows before them
-//! would decide the answer too, so it records a scan, as before.)
+//! would decide the answer too, so it records a scan, as before.) The entries of one index key
+//! (the rows that refer to a row, say: a basket's lines) are recorded so too, if there are
+//! fewer than [`EDGE_LIMIT`], whatever the transaction has written: so reading one basket's
+//! lines doesn't conflict with a change to another's. So are the rows of a range of primary
+//! keys that share their first fields ([`RawTx::scan_few`]), which finds the same lines when
+//! the basket comes first in a line's key.
 //!
 //! This layer is byte-level: keys are [`Key`]s and values [`Value`]s. The typed API
 //! (step 3 of the plan) is built on it.
@@ -97,6 +102,11 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
         self.versions.insert(model, version);
     }
 
+    /// What it has read so far, as its envelope will record it.
+    pub fn reads(&self) -> &[Read] {
+        &self.reads
+    }
+
     /// The snapshot's `applied_index`: the position this transaction reads at.
     pub fn applied_index(&self) -> u64 {
         self.snap.applied_index()
@@ -111,6 +121,22 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
             self.reads.push(Read::Get { model, key: key.clone(), version: row.as_ref().map(|r| r.version) });
         }
         row.map(|r| RowView { value: r.value, indexes: r.indexes, model_version: r.model_version })
+    }
+
+    /// A row's value for sum `sum`, as this transaction leaves it (`None`: no row, or a row
+    /// that gives none). **Not recorded as a read:** for checks every node makes again as it
+    /// applies the transaction (a bound), which mustn't make it conflict.
+    pub fn peek_sum_value(&self, model: TableId, key: &Key, sum: &str) -> Option<Amount> {
+        match self.writes.get(&(model, key.clone())) {
+            Some(None) => None,
+            Some(Some(_)) => self.sums.get(&(model, key.clone())).and_then(|s| s.get(sum)).copied(),
+            None => self.snap.get(model, key).and_then(|r| r.sums.get(sum).copied()),
+        }
+    }
+
+    /// The rows this transaction writes (`None`: removes), each with its secondary keys.
+    pub fn writes(&self) -> impl Iterator<Item = (TableId, &Key, Option<&RowView>)> {
+        self.writes.iter().map(|((m, k), w)| (*m, k, w.as_ref()))
     }
 
     /// How many rows `model` has (or, with `of`, how many have that key of that index), as
@@ -146,8 +172,21 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// transaction commits; as for `count`, what the transaction's own writes add to it depends
     /// on what each row was before them, so those rows are read too.
     pub fn sum(&mut self, model: TableId, sum: &str, of: Option<&IndexKey>) -> Amount {
+        self.sum_total(model, sum, of, true)
+    }
+
+    /// [`Txn::sum`], **not recorded as a read** (nor are the rows it looks at): for checks
+    /// every node makes again as it applies the transaction (a bound). Recorded, a total
+    /// every transaction of its group changes would make them all conflict, taking turns.
+    pub fn peek_sum(&mut self, model: TableId, sum: &str, of: Option<&IndexKey>) -> Amount {
+        self.sum_total(model, sum, of, false)
+    }
+
+    fn sum_total(&mut self, model: TableId, sum: &str, of: Option<&IndexKey>, record: bool) -> Amount {
         let seen = self.snap.sum_total(model, sum, of.map_or(&Key::default(), |ik| &ik.key));
-        self.reads.push(Read::Sum { model, sum: sum.to_string(), of: of.map(|ik| ik.key.clone()), seen: seen.to_string() });
+        if record {
+            self.reads.push(Read::Sum { model, sum: sum.to_string(), of: of.map(|ik| ik.key.clone()), seen: seen.to_string() });
+        }
         // What a row adds: its value, once for the whole table, or once for each entry it has
         // with the group's key.
         let adds = |indexes: &[IndexKey], value: Option<Amount>| -> Amount {
@@ -169,7 +208,7 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
         let mut total = seen;
         for (key, added) in written {
             let before = self.snap.get(model, &key);
-            if self.read_keys.insert((model, key.clone())) {
+            if record && self.read_keys.insert((model, key.clone())) {
                 self.reads.push(Read::Get { model, key: key.clone(), version: before.as_ref().map(|r| r.version) });
             }
             total += added - before.map_or(Amount::ZERO, |b| adds(&b.indexes, b.sums.get(sum).copied()));
@@ -345,11 +384,18 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
 
     /// The first `limit` of an index's entries in `range`, in [`RawTx::index_scan`]'s order,
     /// reading only those rows from the snapshot. Recorded as a read of every key in `range`,
-    /// as `index_scan` is.
+    /// as `index_scan` is; but every entry of one key is recorded as those entries, if they
+    /// are few.
     pub fn index_scan_first(&mut self, model: TableId, index: &str, range: &EntryRange, limit: usize) -> Vec<(Key, Key, RowView)> {
         if self.edges(model, limit) {
             let entries = self.index_edge(model, index, range, End::First, limit);
             return self.rows_of(model, entries);
+        }
+        if limit == usize::MAX
+            && range.whole_key().is_some()
+            && let Some(rows) = self.key_edge(model, index, range)
+        {
+            return rows;
         }
         self.reads.push(Read::Scan { model, index: Some(index.to_string()), range: range.keys().clone(), since: self.snap.applied_index() });
         let mine = |m: &TableId, k: &Key| *m == model && self.writes.contains_key(&(model, k.clone()));
@@ -433,6 +479,55 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
             keys: entries.iter().map(|(sk, _)| sk.clone()).collect(),
         });
         entries
+    }
+
+    /// Every row with one key of an index (`range` is that key's), recorded as an edge with
+    /// room for one more, so a row that comes to have the key conflicts as one that stops
+    /// does. `None`, with nothing recorded, if there are too many to name.
+    ///
+    /// The edge says what the snapshot has, and the transaction's own writes are laid over
+    /// that, so unlike a limited scan it needn't mind them: no row past a limit could take
+    /// the place of one they remove.
+    fn key_edge(&mut self, model: TableId, index: &str, range: &EntryRange) -> Option<Vec<(Key, Key, RowView)>> {
+        let found = self.snap.index_scan_first(model, index, range, EDGE_LIMIT).len();
+        if found >= EDGE_LIMIT {
+            return None;
+        }
+        let mut entries = self.index_edge(model, index, range, End::First, found + 1);
+        entries.retain(|(_, pk)| !self.writes.contains_key(&(model, pk.clone())));
+        let mut rows = self.rows_of(model, entries);
+        for ((m, pk), w) in &self.writes {
+            if let (true, Some(v)) = (*m == model, w) {
+                for ik in v.indexes.iter().filter(|ik| ik.index == index && range.contains(&ik.key, pk)) {
+                    rows.push((ik.key.clone(), pk.clone(), v.clone()));
+                }
+            }
+        }
+        // As a scan gives them: in key order, each row once however often it has the key.
+        rows.sort_by(|(a, b, _), (c, d, _)| (a, b).cmp(&(c, d)));
+        rows.dedup_by(|(a, b, _), (c, d, _)| (a, b) == (c, d));
+        Some(rows)
+    }
+
+    /// Every row in a range of primary keys, recorded as an edge with room for one more, as
+    /// the rows of one index key are. `None`, with nothing recorded, if there are too many to
+    /// name: then it is a scan. The edge says what the snapshot has, and this transaction's
+    /// own writes are laid over that.
+    pub fn scan_few(&mut self, model: TableId, range: &KeyRange) -> Option<Vec<(Key, RowView)>> {
+        let found = self.snap.scan_first(model, range, EDGE_LIMIT).len();
+        if found >= EDGE_LIMIT {
+            return None;
+        }
+        let mut rows: BTreeMap<Key, RowView> = self.rows_edge(model, range, End::First, found + 1).into_iter().collect();
+        for ((m, k), w) in &self.writes {
+            if *m == model && range.contains(k) {
+                match w {
+                    Some(v) => rows.insert(k.clone(), v.clone()),
+                    None => rows.remove(k),
+                };
+            }
+        }
+        Some(rows.into_iter().collect())
     }
 
     /// The rows of an edge's entries, each read recorded.
@@ -609,6 +704,97 @@ mod tests {
         let e = t.finish().unwrap();
         assert_eq!(e.reads.iter().filter(|r| matches!(r, Read::Scan { .. })).count(), 2);
         assert!(!e.reads.iter().any(|r| matches!(r, Read::Edge { .. })));
+    }
+
+    #[test]
+    fn the_rows_of_one_key_conflict_only_if_they_change() {
+        let mut s = store_with(&[(1, "a", "x"), (2, "b", "x"), (3, "c", "y")]);
+        let write = |f: &dyn Fn(&mut RawTx<MemStore>)| {
+            let empty = MemStore::default();
+            let mut t = RawTx::new(&empty);
+            f(&mut t);
+            t.finish().unwrap()
+        };
+        // Every row tagged "x", in a transaction that has written rows of the model: its own
+        // are laid over the snapshot's (row 2 is no longer one, and row 7 is).
+        let mut t = RawTx::new(&s);
+        t.put(ITEM, 2u32.to_key(), v("b2"), tag("y"));
+        t.put(ITEM, 7u32.to_key(), v("g"), tag("x"));
+        let rows: Vec<Key> = t.index_scan(ITEM, "tag", &KeyRange::only(&"x".to_key())).into_iter().map(|(_, pk, _)| pk).collect();
+        assert_eq!(rows, vec![1u32.to_key(), 7u32.to_key()]);
+        let x = t.finish().unwrap();
+        assert!(!x.reads.iter().any(|r| matches!(r, Read::Scan { .. })), "{:?}", x.reads);
+        // No row at all has "z": recorded too, so one that comes to conflicts.
+        let mut t = RawTx::new(&s);
+        assert!(t.index_scan(ITEM, "tag", &KeyRange::only(&"z".to_key())).is_empty());
+        t.put(ITEM2, 1u32.to_key(), v("none"), vec![]);
+        let none = t.finish().unwrap();
+
+        // Writes to rows with other keys, new and old, conflict with neither.
+        assert_eq!(apply(&mut s, 1, 0, &write(&|t| t.put(ITEM, 3u32.to_key(), v("c2"), tag("y")))), Outcome::Committed);
+        assert_eq!(apply(&mut s, 2, 0, &write(&|t| t.put(ITEM, 8u32.to_key(), v("h"), tag("w")))), Outcome::Committed);
+        for e in [&x, &none] {
+            assert_eq!(apply(&mut s.clone(), 3, 0, e), Outcome::Committed);
+        }
+        // A row that changes, one that comes to have the key, and one that no longer does.
+        let changes: [(u32, &str); 3] = [(1, "x"), (9, "x"), (1, "y")];
+        for (k, tg) in changes {
+            let mut s = s.clone();
+            assert_eq!(apply(&mut s, 3, 0, &write(&|t| t.put(ITEM, k.to_key(), v("new"), tag(tg)))), Outcome::Committed);
+            assert!(matches!(apply(&mut s, 4, 0, &x), Outcome::Conflict { .. }), "row {k} tagged {tg}");
+        }
+        assert_eq!(apply(&mut s, 3, 0, &write(&|t| t.put(ITEM, 9u32.to_key(), v("i"), tag("z")))), Outcome::Committed);
+        assert!(matches!(apply(&mut s, 4, 0, &none), Outcome::Conflict { .. }));
+    }
+
+    #[test]
+    fn a_few_rows_of_a_range_conflict_only_if_they_change() {
+        let mut s = store_with(&[(1, "a", "x"), (2, "b", "x"), (9, "c", "y")]);
+        let few = KeyRange { from: Some(1u32.to_key()), to: Some(5u32.to_key()) };
+        // Its own writes are laid over the snapshot's rows: row 2 is gone, and row 3 is there.
+        let mut t = RawTx::new(&s);
+        t.remove(ITEM, 2u32.to_key()).unwrap();
+        t.put(ITEM, 3u32.to_key(), v("d"), tag("x"));
+        let rows: Vec<Key> = t.scan_few(ITEM, &few).unwrap().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(rows, vec![1u32.to_key(), 3u32.to_key()]);
+        let mine = t.finish().unwrap();
+        assert!(!mine.reads.iter().any(|r| matches!(r, Read::Scan { .. })), "{:?}", mine.reads);
+        let write = |k: u32| {
+            let empty = MemStore::default();
+            let mut t = RawTx::new(&empty);
+            t.put(ITEM, k.to_key(), v("e"), tag("y"));
+            t.finish().unwrap()
+        };
+        // Another row of the model may change; one of these, or one more in the range, may not.
+        for (k, conflicts) in [(9, false), (7, false), (1, true), (2, true), (4, true)] {
+            let mut other = s.clone();
+            assert_eq!(apply(&mut other, 3, 0, &write(k)), Outcome::Committed);
+            assert_eq!(matches!(apply(&mut other, 4, 0, &mine), Outcome::Conflict { .. }), conflicts, "row {k}");
+        }
+        assert_eq!(apply(&mut s, 3, 0, &mine), Outcome::Committed);
+    }
+
+    #[test]
+    fn a_range_of_too_many_rows_to_name_is_a_scan() {
+        let items: Vec<(u32, &str, &str)> = (0..EDGE_LIMIT as u32).map(|k| (k, "a", "x")).collect();
+        let s = store_with(&items);
+        let mut t = RawTx::new(&s);
+        assert!(t.scan_few(ITEM, &KeyRange::all()).is_none());
+        assert!(t.reads().is_empty(), "nothing is recorded: the caller scans");
+    }
+
+    #[test]
+    fn the_rows_of_one_key_are_a_scan_when_there_are_too_many_to_name() {
+        for (rows, scans) in [(EDGE_LIMIT as u32 - 1, 0), (EDGE_LIMIT as u32, 1)] {
+            let items: Vec<(u32, &str, &str)> = (0..rows).map(|k| (k, "a", "x")).collect();
+            let mut s = store_with(&items);
+            let mut t = RawTx::new(&s);
+            assert_eq!(t.index_scan(ITEM, "tag", &KeyRange::only(&"x".to_key())).len(), rows as usize);
+            t.put(ITEM2, 1u32.to_key(), v("n"), vec![]);
+            let e = t.finish().unwrap();
+            assert_eq!(e.reads.iter().filter(|r| matches!(r, Read::Scan { .. })).count(), scans, "{rows} rows");
+            assert_eq!(apply(&mut s, 1, 0, &e), Outcome::Committed, "every node accepts it");
+        }
     }
 
     #[test]

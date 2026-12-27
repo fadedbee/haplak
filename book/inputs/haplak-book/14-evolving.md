@@ -1,6 +1,6 @@
 # Evolving Your Models
 
-Three times now, a chapter has changed a model and told you to start the shop again with
+Four times now, a chapter has changed a model and told you to start the shop again with
 `--fresh`, throwing its data away. A real shop can't do that: its products, customers and
 orders must survive every release. In this chapter you'll change the shape of `Product` while
 the shop keeps running: a new field, two new indexes, and every existing product rewritten
@@ -22,7 +22,8 @@ $ cp -r ../ch13/.haplak .
 The shop wants two things it can't do well with `Product` as it is:
 
 - **The stock page** (Chapter 8) reads every product and sorts them by stock. An index on
-  `stock` would give them in order, and the low ones alone (`..=LOW`) without reading the rest.
+  `stock` would give them in order, and the low ones alone (`..=LOW`) without reading the
+  rest.
 - **The feed of new products** (Chapter 15) needs to know when each product was added.
 
 Both are changes to the model. And every change to a model's fields is a new *version* of
@@ -72,9 +73,9 @@ falls back to what it did before:
 ```{.rust include="ch14/src/pages/stock.rs" anchor="listed"}
 ```
 
-1. The index is ready: the products, the fewest in stock first, read in order.
+1. The index is ready: the products, the fewest in stock first, read in order, and each made
+   a `Stock` with its totals.
 2. Still building: every product, sorted here, as in Chapter 8.
-3. Either way, each with how many have been sold (Chapter 11).
 
 The daily report reads only the products running low, with `..=LOW`, and needs no fallback. If
 the index isn't built yet, its transaction fails, and its deadline is tried again until it is
@@ -89,9 +90,9 @@ version too. Rows written before may already name rows that have gone, since not
 checked them:
 
 - If the reference's index already covers the table, the new version is recorded only if
-  every row's reference resolves. If one doesn't, it's refused, and the node won't open, saying
-  which row: clean those up with the code you have (whose version doesn't check them), then
-  upgrade.
+  every row's reference resolves. If one doesn't, it's refused, and the node won't open,
+  saying which row: clean those up with the code you have (whose version doesn't check
+  them), then upgrade.
 - If the index is new, the check starts with the migration. Meanwhile the new code checks its
   own writes, and as `migrate` rewrites each row, an `Option<Ref>` naming a row already gone
   becomes `None`, which is what removing that row would have done. A `Ref` naming a row
@@ -120,8 +121,8 @@ The app says which migrations to run:
 
 When a node starts, haplak runs each migration in the background. It reads older rows on its
 node's snapshot, a hundred at a time, and rewrites them in ordinary transactions, each reading
-its rows by key, so it conflicts only with writes to the same products (a customer's basket
-taking a teapot), and those it retries. When a pass finds no older rows left, a last
+its rows by key, so it conflicts only with writes to the same products (a stock take, or the
+sale of a teapot), and those it retries. When a pass finds no older rows left, a last
 transaction *finishes* the migration: every node checks that no older row remains, and the
 new indexes become ready. If some node wrote an older row meanwhile, the finish is refused,
 and another pass follows.
@@ -205,12 +206,13 @@ version. The waiting message says why; Chapter 20 covers replacing a node.
 ## Summary
 
 Every change to a model's fields is a new version, recorded by the database, and code must
-say so. Older rows stay readable through a new field's default, and the previous version's type
-is kept to read them as they were. Code that doesn't say how to read them is refused. A new index builds while rows are rewritten, and code
-using it falls back meanwhile. A migration is a pure function from old to new, run in
-batches of ordinary transactions, and finished by a transaction every node checks. During a
-rolling upgrade, haplak waits until every node runs code that knows the new version before
-finishing it, because afterwards older code can't write that model.
+say so. Older rows stay readable through a new field's default, and the previous version's
+type is kept to read them as they were. Code that doesn't say how to read them is refused. A
+new index builds while rows are rewritten, and code using it falls back meanwhile. A
+migration is a pure function from old to new, run in batches of ordinary transactions, and
+finished by a transaction every node checks. During a rolling upgrade, haplak waits until
+every node runs code that knows the new version before finishing it, because afterwards
+older code can't write that model.
 
 In the next chapter, the shop talks to other programs: a JSON API, exports to PostgreSQL and
 MariaDB, a sitemap and a feed.

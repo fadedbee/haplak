@@ -47,15 +47,20 @@ makes you handle both cases, which is why so much of the shop's code is about th
   leave the function);
 - `.unwrap_or(default)`, `.map(..)` and their kin transform them without a `match`.
 
-Here they all are in the shop's basket (Chapter 6):
+Here are several of them in the shop's basket (Chapter 6):
 
 ```{.rust include="ch22/src/baskets.rs" anchor="add"}
 ```
 
-1. A refusal: the transaction returns an error, and nothing is written.
-2. Fields of a borrowed `&mut` value changed in place.
-3. `?` passes on any error from the database.
+1. Made before the closure, which captures `basket` (below).
+2. `&product` and `&basket` lend, to `Id::of` and `Ref::of`; `basket.clone()` gives a copy
+   away, and `?` passes on any error from the database.
+3. `found` is an `Option`: the line already there, or `None`. `one_more` takes either, and
+   gives the line to write.
 4. `.await` waits for the write, without blocking the thread (below).
+
+The `return Err(..)` in the middle is a refusal: the transaction returns an error, and
+nothing is written.
 
 ## Traits and Generics
 
@@ -82,7 +87,7 @@ closure implements say how often it may be called:
 
 `db.read` takes an `FnOnce`: a read runs once. `db.write` takes an `FnMut`, because a
 transaction that conflicts with another is run again on fresh data (Chapter 6). That's why
-the basket's closure above writes `id: basket.clone()`: it may run twice, so it mustn't give
+the basket's closure above writes `basket.clone()`: it may run twice, so it mustn't give
 away the `basket` it captured. And it's why a transaction's closure must have no side effects
 (Chapter 3): sending an email from inside it might send two.
 
@@ -94,19 +99,21 @@ does nothing until it's awaited; `.await` waits for it, letting the thread run o
 meanwhile. *Tokio*, the runtime haplak uses, runs the futures on a few threads.
 
 The rule that matters: never block inside `async` code. Haplak's database calls come in two
-kinds for that reason. `db.read` and `db.write` block their thread until the cluster answers,
-which is right in a test, or as the router fills the catalogue (Chapter 3). In a page or a handler, use
-`db.read_async` and `db.write_async`, which run the blocking work elsewhere and give back a
-future. A live view's callbacks are `async fn`s, behind the `#[haplak::async_trait]` macro,
-because Rust's traits couldn't always have async methods.
+kinds for that reason. `db.read` and `db.write` block their thread until the cluster
+answers, which is right in a test, or as the router fills the catalogue (Chapter 3). In a
+page or a handler, use `db.read_async` and `db.write_async`, which run the blocking work
+elsewhere and give back a future. A live view's callbacks are `async fn`s, behind the
+`#[haplak::async_trait]` macro, because Rust's traits couldn't always have async methods.
 
 ## Macros: Code That Writes Code
 
 A *macro* runs at compile time and writes Rust for you. Haplak's do the repetitive and the
 checkable:
 
-- `#[haplak::model(table_id = 1, version = 1)]` (an *attribute macro*) writes a struct's `Model`
-  implementation: its table, keys and indexes (Chapter 3).
+- `#[haplak::model(table_id = 1, version = 1)]` (an *attribute macro*) writes a struct's
+  `Model` implementation: its table, keys and indexes (Chapter 3).
+  `#[haplak::db_view(of = Product)]` writes how to read a product with its totals beside it
+  (Chapter 6).
 - `#[derive(haplak::Template)]` (a *derive macro*) compiles a `.heex` template into Rust
   that renders it, checking each expression's type and each field's name (Chapter 2).
 - `haplak::msg!("app-sold-out")` and `t("..")` in templates check that the message exists

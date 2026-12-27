@@ -38,7 +38,7 @@ pub fn app() -> haplak::Result<haplak::App> {
 /// What every page can reach: the database, and which node this is.
 pub struct App {
     pub db: Arc<Database>,
-    pub node: u16,
+    pub node: String,
 }
 // ANCHOR_END: state
 
@@ -47,13 +47,13 @@ pub struct App {
 #[derive(haplak::Template)]
 #[template("layout.heex")]
 struct Layout {
-    node: u16,
+    node: String,
     inner: Rendered,
 }
 
 fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     Layout {
-        node: ctx.state().node,
+        node: ctx.state().node.clone(),
         inner,
     }
     .render(ctx.lang())
@@ -95,7 +95,7 @@ pub fn router(
 ) -> Result<haplak::axum::Router, String> {
     let app = Arc::new(App {
         db: ctx.db.clone(),
-        node: ctx.node,
+        node: ctx.node_name.clone(),
     });
     let pages = LiveSession::new("main").layout(layout);
     let pages = pages::routes(pages);

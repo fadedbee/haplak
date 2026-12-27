@@ -1,7 +1,9 @@
 #!/bin/sh
 # Pretends to be each program that deploy.sh and host.sh run, for hosts that
 # are directories: $WORLD/<address>/ has its usr/, etc/ and var/, and home/.
-# Linked to by each program's name. A package is the app itself (app.sh).
+# Linked to by each program's name. A package is the app itself (app.sh). While
+# mux-on is there, haplak-mux has the host's public ports, and only a mux-form app
+# can serve; without it, only a direct-form one.
 
 set -e
 name=$(basename "$0")
@@ -27,6 +29,12 @@ put_in_place() {
     mv "$HOST/usr/bin/shop.new" "$HOST/usr/bin/shop"
     chmod +x "$HOST/usr/bin/shop"
     echo "unit of $(sed -n 's/^RELEASE=//p' "$1")" >"$HOST/usr/lib/systemd/system/shop.service"
+}
+# As the package's postinst does.
+write_route() {
+    form=direct
+    if grep -q '"proxy_protocol": true' "$HOST/etc/haplak/shop/config.json"; then form=mux; fi
+    echo "  \"form\": \"$form\"," >"$HOST/etc/haplak/shop/route.json"
 }
 
 case $name in
@@ -72,18 +80,41 @@ dpkg-deb) # -x app.deb new
     chmod +x "$3/usr/bin/shop"
     ;;
 apt-get)
-    case "$*" in *mux.deb) exit ;; esac
+    case "$*" in *mux.deb)
+        # (Installed already, it isn't configured again, so isn't started.)
+        [ ! -e "$HOST/mux-installed" ] || exit 0
+        # Its postinst refuses, and then its sockets can't have the ports.
+        if grep -q direct "$HOST/etc/haplak/shop/route.json" 2>/dev/null || [ -e "$HOST/running" ]; then
+            echo "haplak-mux: a direct-form app is here" >&2
+            exit 100
+        fi
+        touch "$HOST/mux-installed" "$HOST/mux-on"
+        exit
+        ;;
+    esac
     [ ! -e "$HOST/apt-fails" ] || exit 100
     put_in_place ./app.deb
+    write_route
     systemctl restart shop
     ;;
 dpkg)
     case $1 in
     --unpack) put_in_place "$2" ;;
-    --configure) systemctl restart shop ;;
+    --configure)
+        write_route
+        systemctl restart shop
+        ;;
     esac
     ;;
+haplak-mux) # firewall --apply
+    [ "$*" = "firewall --apply" ]
+    cp "$HOST/etc/haplak/shop/route.json" "$HOST/firewall"
+    ;;
 systemctl)
+    case "$1 $*" in
+    enable*haplak-mux.socket*) touch "$HOST/mux-on" ;;
+    disable*haplak-mux.socket*) rm -f "$HOST/mux-on" ;;
+    esac
     case $1 in
     stop) rm -f "$HOST/running" ;;
     start | restart)

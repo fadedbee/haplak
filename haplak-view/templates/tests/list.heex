@@ -4,5 +4,5 @@
 </ul>
 <p :if={@items.is_empty()}>Nothing yet.</p>
 <input name="q" value={@query} disabled={@busy}>
-<.navigate to={&format!("/items/{}", @title)}>More & more</.navigate>
+<.navigate to={&format!("/items/{}", @title)} class="more" title={@title}>More & more</.navigate>
 <style>p { color: red }</style>

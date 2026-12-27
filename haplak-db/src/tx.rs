@@ -38,11 +38,13 @@
 //! so every node keeps them; a blob no row names any more is deleted by the background sweep.
 
 use crate::core::amount::Amount;
-use crate::core::envelope::{End, EntryRange, KeyRange, TableId};
+use crate::core::envelope::{End, EntryRange, KeyRange, Read, TableId};
+use crate::query::Source;
 use crate::core::key::{Key, ToKey};
 use crate::core::schema::Schema;
 use crate::core::txn::{RowView, RawTx, RawTxError};
-use crate::reference::{counting, Follow};
+use crate::reference::{counting, Follow, Owner};
+use crate::view::{Readable, View};
 use crate::core::envelope::IndexKey;
 use crate::core::key::Key as RowKey;
 use crate::core::schema::OnDelete;
@@ -73,12 +75,12 @@ pub struct Tx<'s> {
 /// A total as the sum's type has it: every node refuses a write that would take a total past
 /// its type, so this fails only for a sum whose type changed under the same name, which a new
 /// version can't do.
-fn total<M: Model, G: ?Sized, T: TryFrom<Amount>>(sum: &Sum<M, G, T>, total: Amount) -> Result<T, Error> {
+pub(crate) fn total<M: Model, G: ?Sized, T: TryFrom<Amount>>(sum: &Sum<M, G, T>, total: Amount) -> Result<T, Error> {
     T::try_from(total).map_err(|_| Error::Invalid(format!("{}'s sum {} has a total of {total}, which its type can't hold", M::NAME, sum.name())))
 }
 
 /// A key of `M`'s index `index`, decoded as a `K`.
-fn key_of<M: Model, K: DeserializeOwned>(index: &str, key: &Key) -> Result<K, Error> {
+pub(crate) fn key_of<M: Model, K: DeserializeOwned>(index: &str, key: &Key) -> Result<K, Error> {
     let info = M::index_infos().into_iter().find(|i| i.name == index);
     let info = info.ok_or_else(|| Error::Invalid(format!("{} doesn't describe its index {index}", M::NAME)))?;
     let json = crate::core::key::decode_key(key, &info.key).map_err(Error::Invalid)?;
@@ -133,8 +135,28 @@ impl<'s> Tx<'s> {
         self.began
     }
 
+    /// A model's name: from this code's models, else from those the log has recorded (a model
+    /// only newer code defines), else its table id.
     fn name(&self, model: TableId) -> String {
-        self.schema.models.get(&model).map_or_else(|| model.to_string(), |d| d.name.clone())
+        let def = self.schema.models.get(&model).or_else(|| self.recorded.models.get(&model));
+        def.map_or_else(|| model.to_string(), |d| d.name.clone())
+    }
+
+    /// Whether this code defines a model, and so can read and write its rows.
+    fn defines(&self, model: TableId) -> bool {
+        self.schema.models.contains_key(&model)
+    }
+
+    /// Refuses deleting a row of `model` that `count` rows of `by` refer to, through `index`,
+    /// whose `on_delete` would have this code `does` something to rows of a model it doesn't
+    /// define (a newer release does): only code that knows them may change them.
+    fn undefined(&self, model: TableId, by: TableId, index: &str, count: usize, does: &str) -> Error {
+        let (model, by) = (self.name(model), self.name(by));
+        let rows = if count == 1 { "row" } else { "rows" };
+        Error::Invalid(format!(
+            "{model} can't be deleted: deleting it would {does} {count} {by} {rows} (through {by}'s {index}), \
+             but this code doesn't define {by}. Deploy code that defines {by} to every node first"
+        ))
     }
 
     /// Whether this code checks a reference: the log has recorded the check. (While its index
@@ -167,6 +189,63 @@ impl<'s> Tx<'s> {
         Ok(())
     }
 
+    /// Refuses the transaction if it would leave a row below a bound (`#[at_least(..)]`): a
+    /// row's value for a bounded sum less than the other model's total for the group that is
+    /// the row. Each row it writes of a bounded model is checked, and each row the bound's
+    /// groups name whose total it changes. `write` calls it once the closure has returned.
+    ///
+    /// **Not recorded as reads:** every node checks again as it applies the transaction, in
+    /// the log's order, so a total that others change meanwhile needn't make this one
+    /// conflict (a hundred customers taking teapots would otherwise take turns). A check on a
+    /// stale snapshot that passes is decided by the applier (`BelowSum` if it no longer
+    /// holds); one that refuses is looked at again on a fresh snapshot, as every refusal is.
+    pub(crate) fn check_bounds(&mut self) -> Result<(), Error> {
+        // Each bound in force: (bounded model, its sum, the other model's sum, that sum's index).
+        let mut bounds: Vec<(TableId, String, crate::core::schema::SumRef, String)> = Vec::new();
+        for (model, def) in &self.schema.models {
+            for (name, sum) in &def.sums {
+                let Some(r) = &sum.at_least else { continue };
+                let recorded = self.recorded.models.get(model).and_then(|d| d.sums.get(name)).is_some_and(|s| s.at_least.as_ref() == Some(r) && !s.building);
+                let by = self.schema.models.get(&r.model).and_then(|d| d.sums.get(&r.sum)).and_then(|s| s.by.clone());
+                if let (true, Some(by)) = (recorded, by) {
+                    bounds.push((*model, name.clone(), r.clone(), by));
+                }
+            }
+        }
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        let mut checks: std::collections::BTreeSet<(usize, Key)> = std::collections::BTreeSet::new();
+        for (model, key, row) in self.txn.writes() {
+            for (i, (bounded, _, r, by)) in bounds.iter().enumerate() {
+                if model == *bounded && row.is_some() {
+                    checks.insert((i, key.clone()));
+                }
+                // A row of the other model adds under its keys in the sum's index (removing one
+                // only lowers a total, which breaks no bound).
+                if model == r.model && let Some(row) = row {
+                    for ik in row.indexes.iter().filter(|ik| ik.index == *by) {
+                        checks.insert((i, ik.key.clone()));
+                    }
+                }
+            }
+        }
+        for (i, key) in checks {
+            let (bounded, name, r, by) = &bounds[i];
+            let Some(value) = self.txn.peek_sum_value(*bounded, &key, name) else { continue };
+            let total = self.txn.peek_sum(r.model, &r.sum, Some(&IndexKey { index: by.clone(), key: key.clone() }));
+            if value < total {
+                return Err(self.below(*bounded, name, r, total - value));
+            }
+        }
+        Ok(())
+    }
+
+    /// The error for a row of `model` left `short` below its bound on sum `sum`.
+    pub(crate) fn below(&self, model: TableId, sum: &str, r: &crate::core::schema::SumRef, short: Amount) -> Error {
+        Error::BelowSum { model: self.name(model), field: sum.to_string(), by: self.name(r.model), sum: r.sum.clone(), short_by: short.to_string() }
+    }
+
     /// The rows of `M` whose index `index` has key `key` (a primary key of the model it
     /// refers to), read as `all_by` reads them.
     pub(crate) fn referring_at<M: Model>(&mut self, index: &str, key: &Key) -> Result<Vec<M>, Error> {
@@ -174,18 +253,24 @@ impl<'s> Tx<'s> {
         Self::rows(found.into_iter().map(|(_, _, r)| r))
     }
 
-    /// The checked references to rows of `model` with this `on_delete`: `(model, index)`.
+    /// The checked references to rows of `model` with this `on_delete`: `(model, index)`. From
+    /// this code's models, and from the recorded models this code doesn't define (a newer
+    /// release's), so their rows are found too.
     fn referring(&self, model: TableId, on_delete: OnDelete) -> Vec<(TableId, String)> {
-        let refs = self.schema.references_to(model, true).into_iter();
+        let unknown = self.recorded.references_to(model, true).into_iter().filter(|(m, _, _)| !self.defines(*m));
+        let refs = self.schema.references_to(model, true).into_iter().chain(unknown);
         refs.filter(|(m, i, d)| *d == on_delete && self.in_force(*m, i)).map(|(m, i, _)| (m, i.to_string())).collect()
     }
 
     /// Deletes row `key` of `model` (which exists), and the rows that cascade from it: refused
     /// if a `"restrict"` reference from a row that stays names any of them. Every `"set_null"`
-    /// reference to any of them is set to none.
+    /// reference to any of them is set to none. Refused, too, if rows of a model this code
+    /// doesn't define would be deleted or changed (by a newer release's `"cascade"` or
+    /// `"set_null"`).
     ///
     /// Each probe is recorded as a read, so a reference added meanwhile on another node makes
-    /// this transaction conflict, and run again.
+    /// this transaction conflict, and run again. (Of the rows that refer to it alone, if they
+    /// are few: deleting a basket doesn't conflict with changes to other baskets' lines.)
     fn delete_with_references(&mut self, model: TableId, key: &Key) -> Result<RowView, Error> {
         // Every row to delete, each once (rows may refer to each other, or to themselves).
         let mut doomed = vec![(model, key.clone())];
@@ -194,7 +279,11 @@ impl<'s> Tx<'s> {
         while let Some((m, k)) = doomed.get(next).cloned() {
             next += 1;
             for (by, index) in self.referring(m, OnDelete::Cascade) {
-                for (_, pk, _) in self.txn.index_scan(by, &index, &KeyRange::only(&k)) {
+                let found = self.txn.index_scan(by, &index, &KeyRange::only(&k));
+                if !found.is_empty() && !self.defines(by) {
+                    return Err(self.undefined(m, by, &index, found.len(), "delete"));
+                }
+                for (_, pk, _) in found {
                     if seen.insert((by, pk.clone())) {
                         doomed.push((by, pk));
                     }
@@ -218,7 +307,12 @@ impl<'s> Tx<'s> {
         for (m, k) in &doomed {
             for (by, index) in self.referring(*m, OnDelete::SetNull) {
                 let Some(codec) = self.models.codec(by) else {
-                    return Err(Error::Invalid(format!("{}'s {index} must be cleared, but this code doesn't define {}", self.name(*m), self.name(by))));
+                    let found = self.txn.index_scan(by, &index, &KeyRange::only(k));
+                    let count = found.iter().filter(|(_, pk, _)| !seen.contains(&(by, pk.clone()))).count();
+                    if count > 0 {
+                        return Err(self.undefined(*m, by, &index, count, "clear the reference of"));
+                    }
+                    continue;
                 };
                 codec.clear(self, &index, k)?;
             }
@@ -262,10 +356,14 @@ impl<'s> Tx<'s> {
     }
 
     fn known<M: Model>(&self) -> Result<(), Error> {
-        if self.schema.models.contains_key(&M::TABLE_ID) {
+        self.known_table(M::TABLE_ID, M::NAME)
+    }
+
+    fn known_table(&self, model: TableId, name: &str) -> Result<(), Error> {
+        if self.schema.models.contains_key(&model) {
             Ok(())
         } else {
-            Err(Error::UnknownModel { model: M::NAME.to_string() })
+            Err(Error::UnknownModel { model: name.to_string() })
         }
     }
 
@@ -295,13 +393,73 @@ impl<'s> Tx<'s> {
         rows.into_iter().map(|r| decode::<M>(&r.value)).collect()
     }
 
-    /// The row with primary key `key`.
-    pub fn get<M: Model, Q: ToKey + ?Sized>(&mut self, key: &Q) -> Result<Option<M>, Error>
-    where
-        M::Key: Borrow<Q>,
-    {
+    /// One page of what a query reads from `source`, each row with the entry it was found
+    /// under (its index key, or its primary key, and its primary key), so the next page can
+    /// start after it. It reads, and records, exactly as the method the source stands for:
+    /// `get`, `first_n` or `last_n`, `first_n_by` or `last_n_by` (and `all_by`, which is
+    /// `first_n_by` with no limit); or, for the rows whose keys share their first fields, as
+    /// `belonging_to` records them.
+    pub(crate) fn page<M: Model>(&mut self, source: &Source, desc: bool, limit: usize) -> Result<Vec<(Key, Key, M)>, Error> {
         self.known::<M>()?;
-        self.txn.get(M::TABLE_ID, &key.to_key()).map(|r| decode(&r.value)).transpose()
+        match source {
+            Source::Get(key) => {
+                let row = self.txn.get(M::TABLE_ID, key).map(|r| decode::<M>(&r.value)).transpose()?;
+                Ok(row.map(|m| (key.clone(), key.clone(), m)).into_iter().collect())
+            }
+            Source::Keys { range, leading } => {
+                let few = if *leading && limit == usize::MAX { self.txn.scan_few(M::TABLE_ID, range) } else { None };
+                let found = match few {
+                    Some(mut rows) => {
+                        if desc {
+                            rows.reverse();
+                        }
+                        rows
+                    }
+                    None if desc => self.txn.scan_last(M::TABLE_ID, range, limit),
+                    None => self.txn.scan_first(M::TABLE_ID, range, limit),
+                };
+                found.into_iter().map(|(k, r)| Ok((k.clone(), k, decode::<M>(&r.value)?))).collect()
+            }
+            Source::Index { name, entries } => {
+                self.index_ready::<M>(name)?;
+                let found = if desc { self.txn.index_scan_last(M::TABLE_ID, name, entries, limit) } else { self.txn.index_scan_first(M::TABLE_ID, name, entries, limit) };
+                found.into_iter().map(|(sk, pk, r)| Ok((sk, pk, decode::<M>(&r.value)?))).collect()
+            }
+        }
+    }
+
+    /// What this transaction has read so far, as its envelope records it: for tests that
+    /// check a query reads what the calls it replaces read.
+    #[doc(hidden)]
+    pub fn __recorded_reads(&self) -> Vec<Read> {
+        self.txn.reads().to_vec()
+    }
+
+    /// The row with primary key `key`: of a model, or of a view (`#[haplak_db::db_view]`), by its
+    /// model's key.
+    pub fn get<R: Readable, Q: ToKey + ?Sized>(&mut self, key: &Q) -> Result<Option<R>, Error>
+    where
+        R::Key: Borrow<Q>,
+    {
+        R::get_in(self, &key.to_key())
+    }
+
+    /// The row of `M` with encoded key `key`.
+    pub(crate) fn get_row<M: Model>(&mut self, key: &Key) -> Result<Option<M>, Error> {
+        self.known::<M>()?;
+        self.txn.get(M::TABLE_ID, key).map(|r| decode(&r.value)).transpose()
+    }
+
+    /// The view of `row` (`#[haplak_db::db_view(of = ..)]`): the row, with its totals. For rows
+    /// read any other way than by key (an index's, a query's).
+    pub fn view<V: View>(&mut self, row: V::Of) -> Result<V, Error> {
+        V::of(self, row)
+    }
+
+    /// The views of `rows`, in their order: for the rows of an index's range, read first
+    /// (`let rows = tx.range_by(ProductIndex::price_pence, ..)?;`), `tx.views::<Stocked>(rows)`.
+    pub fn views<V: View>(&mut self, rows: impl IntoIterator<Item = V::Of>) -> Result<Vec<V>, Error> {
+        rows.into_iter().map(|row| V::of(self, row)).collect()
     }
 
     /// The row a reference names: the table comes from its type. A [`crate::Ref`] gives the
@@ -313,22 +471,20 @@ impl<'s> Tx<'s> {
         R::found(row, &key)
     }
 
-    /// Every row of `B` with a [`crate::Ref`] to `row`, found through the one field of `B`
-    /// that refers to `row`'s model (at any depth: a basket's `lines.product`). Fails with
-    /// [`Error::AmbiguousReference`] if `B` refers to it through no field, or through several (then
-    /// `all_by` names the one you mean).
-    pub fn belonging_to<B: Model>(&mut self, row: &impl Model) -> Result<Vec<B>, Error> {
-        fn target<M: Model>(_: &M) -> (TableId, &'static str) {
-            (M::TABLE_ID, M::NAME)
+    /// Every row of `B` with a [`crate::Ref`] to `to` (a row, a `Ref` or an `Id`), found
+    /// through the one field of `B` that refers to its model (at any depth: a basket's
+    /// `lines.product`, or a basket line's `basket`, part of its key). Fails with
+    /// [`Error::AmbiguousReference`] if `B` refers to it through no field, or through several
+    /// (then `all_by` names the one you mean). In a `write`, it conflicts as [`Tx::all_by`]
+    /// does: with a change to these rows, not to others of `B`.
+    pub fn belonging_to<B: Model>(&mut self, to: &impl Owner) -> Result<Vec<B>, Error> {
+        fn model_of<O: Owner>(_: &O) -> std::marker::PhantomData<O::Model> {
+            std::marker::PhantomData
         }
-        let (to, to_name) = target(row);
         self.known::<B>()?;
-        let fields: Vec<String> = B::references().into_iter().filter(|r| r.model == to).map(|r| r.index).collect();
-        let [index] = fields.as_slice() else {
-            return Err(Error::AmbiguousReference { model: B::NAME.to_string(), to: to_name.to_string(), fields });
-        };
-        self.index_ready::<B>(index)?;
-        self.referring_at::<B>(index, &row.primary_key().to_key())
+        let index = referring_index_like::<B, _>(model_of(to))?;
+        self.index_ready::<B>(&index)?;
+        self.referring_at::<B>(&index, &to.owner_key())
     }
 
     /// The first row (by primary key) whose index `index` has key `key`: the row, for a
@@ -343,7 +499,9 @@ impl<'s> Tx<'s> {
     }
 
     /// Every row whose index `index` has key `key`, by primary key. (Rails's `find_by` returns
-    /// one record: this returns them all.)
+    /// one record: this returns them all.) In a `write`, it conflicts only if one of them
+    /// changes, or another row comes to have the key, unless there are
+    /// [`crate::core::envelope::EDGE_LIMIT`] or more: then with any write to the model.
     pub fn all_by<I: IndexOn, Q: ToKey + ?Sized>(&mut self, index: I, key: &Q) -> Result<Vec<I::Model>, Error>
     where
         I::Key: Borrow<Q>,
@@ -353,8 +511,8 @@ impl<'s> Tx<'s> {
         Self::rows(found.into_iter().map(|(_, _, r)| r))
     }
 
-    /// The rows whose primary key lies in `range`, in key order.
-    pub fn range<M: Model>(&mut self, range: impl RangeBounds<M::Key>) -> Result<Vec<M>, Error> {
+    /// The rows whose primary key lies in `range`, in key order: of a model, or of a view.
+    pub fn range<R: Readable>(&mut self, range: impl RangeBounds<R::Key>) -> Result<Vec<R>, Error> {
         self.first_n(range, usize::MAX)
     }
 
@@ -368,9 +526,14 @@ impl<'s> Tx<'s> {
     /// [`crate::core::envelope::EDGE_LIMIT`] rows conflicts only if what it returned would
     /// change (a row before or among them added, removed or changed); a longer one, or one
     /// beside the transaction's own writes to the model, conflicts with any write to the model.
-    pub fn first_n<M: Model>(&mut self, range: impl RangeBounds<M::Key>, limit: usize) -> Result<Vec<M>, Error> {
+    pub fn first_n<R: Readable>(&mut self, range: impl RangeBounds<R::Key>, limit: usize) -> Result<Vec<R>, Error> {
+        R::first_n_in(self, &key_range(&range), limit)
+    }
+
+    /// The first `limit` rows of `M` whose encoded key lies in `range`.
+    pub(crate) fn first_n_rows<M: Model>(&mut self, range: &KeyRange, limit: usize) -> Result<Vec<M>, Error> {
         self.known::<M>()?;
-        let found = self.txn.scan_first(M::TABLE_ID, &key_range(&range), limit);
+        let found = self.txn.scan_first(M::TABLE_ID, range, limit);
         Self::rows(found.into_iter().map(|(_, r)| r))
     }
 
@@ -528,13 +691,53 @@ impl<'s> Tx<'s> {
         total(&sum, self.txn.sum(M::TABLE_ID, sum.name(), Some(&of)))
     }
 
+    /// A view's total for the row with key `key`: read as [`Tx::sum_by`] reads it.
+    pub(crate) fn view_total(&mut self, sum: &crate::view::ViewSum, key: &Key) -> Result<Amount, Error> {
+        self.sum_covers(sum.model, sum.model_name, sum.sum)?;
+        Ok(self.txn.sum(sum.model, sum.sum, Some(&IndexKey { index: sum.by.to_string(), key: key.clone() })))
+    }
+
     /// Whether a sum can be read: its model is one of these, and it covers the table.
     fn sum_ready<M: Model, G: ?Sized, T>(&self, sum: &Sum<M, G, T>) -> Result<(), Error> {
-        self.known::<M>()?;
-        if self.recorded.models.get(&M::TABLE_ID).and_then(|d| d.sums.get(sum.name())).is_some_and(|s| s.building) {
-            return Err(Error::SumBuilding { model: M::NAME.to_string(), sum: sum.name().to_string() });
+        self.sum_named_ready::<M>(sum.name())
+    }
+
+    fn sum_named_ready<M: Model>(&self, sum: &str) -> Result<(), Error> {
+        self.sum_covers(M::TABLE_ID, M::NAME, sum)
+    }
+
+    fn sum_covers(&self, model: TableId, name: &str, sum: &str) -> Result<(), Error> {
+        self.known_table(model, name)?;
+        if self.recorded.models.get(&model).and_then(|d| d.sums.get(sum)).is_some_and(|s| s.building) {
+            return Err(Error::SumBuilding { model: name.to_string(), sum: sum.to_string() });
         }
         Ok(())
+    }
+
+    /// The groups of index `index` in `range` (of its keys' bytes), as [`Tx::groups_by`] reads
+    /// them: for a grouped query.
+    pub(crate) fn group_counts<M: Model>(&mut self, index: &str, range: &KeyRange, limit: usize) -> Result<Vec<(Key, usize)>, Error> {
+        self.known::<M>()?;
+        self.index_ready::<M>(index)?;
+        Ok(self.txn.groups(M::TABLE_ID, index, range, limit).into_iter().map(|(k, n)| (k, n as usize)).collect())
+    }
+
+    /// The totals of sum `sum` (grouped by index `by`) in `range`, as [`Tx::sums_by`] reads
+    /// them: for a grouped query.
+    pub(crate) fn group_totals<M: Model>(&mut self, sum: &str, by: &str, range: &KeyRange, limit: usize) -> Result<Vec<(Key, Amount)>, Error> {
+        self.sum_named_ready::<M>(sum)?;
+        Ok(self.txn.sum_groups(M::TABLE_ID, sum, by, range, limit))
+    }
+
+    /// The first (or last) key of index `index` in `range`, as [`Tx::min_by`] (or
+    /// [`Tx::max_by`]) reads it: for a query's `MIN` (or `MAX`).
+    pub(crate) fn index_end<M: Model, K: DeserializeOwned>(&mut self, index: Index<M, K>, range: KeyRange, max: bool) -> Result<Option<K>, Error> {
+        self.known::<M>()?;
+        self.index_ready::<M>(index.name())?;
+        let end = if max { End::Last } else { End::First };
+        let found = self.txn.index_ends(M::TABLE_ID, index.name(), &range.into(), end, 1);
+        let Some((key, _)) = found.into_iter().next() else { return Ok(None) };
+        key_of::<M, K>(index.name(), &key).map(Some)
     }
 
     /// Whether there are no rows.
@@ -687,5 +890,19 @@ impl<'s> Tx<'s> {
         }
         let old = self.delete_with_references(M::TABLE_ID, &key)?;
         decode(&old.value)
+    }
+}
+
+/// The index of `B`'s one reference to `To`: what `belonging_to` reads and
+/// `watch_belonging_to` watches.
+pub(crate) fn referring_index_like<B: Model, To: Model>(_: std::marker::PhantomData<To>) -> Result<String, Error> {
+    referring_index::<B, To>()
+}
+
+pub(crate) fn referring_index<B: Model, To: Model>() -> Result<String, Error> {
+    let fields: Vec<String> = B::references().into_iter().filter(|r| r.model == To::TABLE_ID).map(|r| r.index).collect();
+    match <[String; 1]>::try_from(fields) {
+        Ok([index]) => Ok(index),
+        Err(fields) => Err(Error::AmbiguousReference { model: B::NAME.to_string(), to: To::NAME.to_string(), fields }),
     }
 }

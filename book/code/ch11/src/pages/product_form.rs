@@ -5,7 +5,6 @@ use super::unavailable;
 use crate::App;
 use crate::core::paths;
 use crate::core::product_form::ProductFields;
-use crate::core::stock;
 use crate::models::{Product, ProductIndex};
 use haplak::db::Error;
 use haplak::prelude::*;
@@ -87,14 +86,20 @@ impl ProductForm {
             .write_async(move |tx| {
                 let product = product.clone();
                 if let Some(id) = editing {
-                    let mut product = Product { id, ..product }; // <1>
-                    // The form doesn't say whether it's discontinued.
-                    if let Some(current) = tx.get::<Product, _>(&id)? {
-                        stock::keep_discontinued(&mut product, &current)
-                            .map_err(Error::Refused)?;
-                    }
-                    let old = tx.update(product.clone())?;
-                    crate::search::reindex(tx, &old, &product)?;
+                    let found = tx.get::<Product, _>(&id)?;
+                    let Some(now) = found else {
+                        let missing = msg!("app-no-such-product");
+                        return Err(Error::Refused(missing));
+                    };
+                    // The form can't change these: keep them as they are now.
+                    let product = Product {
+                        id, // <1>
+                        stock: now.stock,
+                        discontinued: now.discontinued,
+                        ..product
+                    };
+                    tx.update(product.clone())?;
+                    crate::search::index(tx, &product)?;
                     return Ok(id);
                 }
                 let new = |id| Product { id, ..product };

@@ -12,7 +12,7 @@ use crate::core::models::{Recovery, User};
 use crate::core::paths;
 use crate::core::tokens::{address_tag, recovery_token};
 use crate::email::ConfirmMail;
-use haplak_db::{Committed, Error, Freshness, Ref};
+use haplak_db::{Committed, Error, Freshness, Id, Ref};
 use haplak_mail::Mail;
 use haplak_view::{Lang, TextTemplate, msg};
 use std::net::IpAddr;
@@ -20,7 +20,7 @@ use std::net::IpAddr;
 impl Auth {
     /// User `id`'s recovery address, confirmed or not, as the cluster has it now.
     pub async fn recovery(&self, id: u64) -> Result<Option<Recovery>, Error> {
-        self.db.read_async(Freshness::Latest, move |tx| tx.get::<Recovery, _>(&id)).await
+        self.db.read_async(Freshness::Latest, move |tx| tx.get::<Recovery, _>(&Id::<User>::new(id))).await
     }
 
     /// `me` sets their recovery address, giving their password (`current`) again:
@@ -52,11 +52,11 @@ impl Auth {
                 {
                     return Err(haplak_db::refused("auth-recovery-elsewhere"));
                 }
-                let before = tx.get::<Recovery, _>(&id)?;
+                let before = tx.get::<Recovery, _>(&Id::<User>::new(id))?;
                 if let (Some(n), Some(_)) = (&changed, before.filter(|r| r.address != address)) {
                     n.queue(tx, &user)?; // to the one being replaced
                 }
-                tx.put(Recovery { user: id, account: Ref::of(&user), address: address.clone(), confirmed: false })?;
+                tx.put(Recovery { account: Ref::of(&user), address: address.clone(), confirmed: false })?;
                 mail.clone().queue(tx)
             })
             .await;
@@ -72,11 +72,11 @@ impl Auth {
             .db
             .write_async(move |tx| {
                 let user = tx.get::<User, _>(&id)?.ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
-                if tx.get::<Recovery, _>(&id)?.is_some() {
+                if tx.get::<Recovery, _>(&Id::<User>::new(id))?.is_some() {
                     if let Some(n) = &changed {
                         n.queue(tx, &user)?;
                     }
-                    tx.delete::<Recovery, _>(&id)?;
+                    tx.delete::<Recovery, _>(&Id::<User>::new(id))?;
                 }
                 Ok(())
             })
@@ -90,7 +90,7 @@ impl Auth {
             .db
             .write_async(move |tx| {
                 let user = tx.get::<User, _>(&id)?.ok_or_else(|| haplak_db::refused("auth-link-invalid"))?;
-                let Some(mut r) = tx.get::<Recovery, _>(&id)?.filter(|r| address_tag(&r.address) == tag) else {
+                let Some(mut r) = tx.get::<Recovery, _>(&Id::<User>::new(id))?.filter(|r| address_tag(&r.address) == tag) else {
                     return Err(haplak_db::refused("auth-email-changed"));
                 };
                 r.confirmed = true;

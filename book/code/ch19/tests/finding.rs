@@ -39,7 +39,7 @@ async fn page(
 #[tokio::test(flavor = "multi_thread")]
 async fn every_product_is_on_exactly_one_page() {
     let cluster =
-        haplak::testing::cluster("ch11-pages", 1, app, shop::router).await;
+        haplak::testing::cluster("ch19-pages", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     // Three more at £19.50, the glass teapot's price: four products at
     // one price, across a page's end.
@@ -91,7 +91,7 @@ async fn every_product_is_on_exactly_one_page() {
 #[tokio::test(flavor = "multi_thread")]
 async fn search_finds_words_and_follows_changes() {
     let cluster =
-        haplak::testing::cluster("ch11-search", 1, app, shop::router).await;
+        haplak::testing::cluster("ch19-search", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let found = |path: &'static str| async move {
         http(addr, "GET", path, None, &[]).await.unwrap().body

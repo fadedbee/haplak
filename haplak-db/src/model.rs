@@ -3,7 +3,7 @@
 
 use crate::core::amount::Amount;
 use crate::core::envelope::{EntryRange, IndexKey, KeyRange, Stamps, TableId, Value};
-use crate::core::fields::{FieldsDef, IndexInfo, Shape};
+use crate::core::fields::{FieldDef, FieldsDef, IndexInfo, Shape};
 use crate::core::key::ToKey;
 use crate::core::key::Key;
 use crate::core::stamp::{places, Width};
@@ -12,6 +12,7 @@ use crate::core::upgrade::{Code, Reads};
 use crate::core::schema::{Encoding, IndexDef, ModelDef, Reference, Schema, SumDef};
 use crate::reference::RefDef;
 use crate::tx::Tx;
+use crate::view::{View, ViewFrom, ViewSum};
 use crate::Error;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -400,6 +401,14 @@ impl<M: Model> IndexOn for Only<M> {
     }
 }
 
+/// The sum a bound (`#[at_least(..)]` on a field of `P`) names: one grouped by a reference
+/// to `P`, so each of its groups is a row of `P`. A sum grouped otherwise is a type error
+/// here, where the bound is declared.
+#[doc(hidden)]
+pub fn bound_of<P: Model, M: Model, T>(sum: Sum<M, crate::Ref<P>, T>) -> crate::core::schema::SumRef {
+    crate::core::schema::SumRef { model: M::TABLE_ID, sum: sum.name().to_string() }
+}
+
 /// Serialises a value with its model's encoding. A pending [`crate::AgreedTime`] is written as
 /// a placeholder: to fill it in, write the row in a transaction.
 pub fn encode<M: Model>(m: &M) -> Result<Value, Error> {
@@ -580,6 +589,85 @@ impl ModelCodec {
     }
 }
 
+/// What the data console needs to show a view's rows: made by [`Models::view`].
+#[derive(Clone)]
+pub struct ViewCodec {
+    /// As its model's, but with the view's name, and its own fields after the model's.
+    pub(crate) codec: ModelCodec,
+    /// The model it is of.
+    pub(crate) of: &'static str,
+    /// The field holding its model's row.
+    pub(crate) row: &'static str,
+    /// Its own fields: the name of each, and what it is, as the console says it.
+    pub(crate) own: Vec<(String, String)>,
+    pub(crate) sums: Vec<ViewSum>,
+    own_json: fn(serde_json::Value, &[Amount]) -> Result<Vec<serde_json::Value>, Error>,
+}
+
+impl ViewCodec {
+    fn of<V: View>() -> Result<ViewCodec, Error> {
+        let mut codec = ModelCodec::of::<V::Of>();
+        codec.name = V::NAME;
+        let sums = V::summed();
+        let mut totals = sums.iter();
+        let mut own = Vec::new();
+        for (mut field, from) in V::own_fields() {
+            if codec.fields.fields.iter().any(|f| f.query_name() == field.name || f.name == field.name) {
+                return Err(Error::Invalid(format!("{}'s {} has the name of a field of {}", V::NAME, field.name, V::Of::NAME)));
+            }
+            // What is made from a field that isn't to be shown isn't either.
+            let made_from: Vec<FieldDef> = match from {
+                ViewFrom::Sum => {
+                    let sum = totals.next().expect("one for each total");
+                    let (fields, def) = (sum.described)();
+                    let adds = def.sums.get(sum.sum).and_then(|d| summed_field(sum.sum, d)).unwrap_or_default().to_string();
+                    own.push((field.name.clone(), if adds.is_empty() { format!("a total of {}", sum.model_name) } else { format!("the total of {}'s {adds}", sum.model_name) }));
+                    fields.fields.into_iter().filter(|f| f.name == adds).collect()
+                }
+                ViewFrom::Value(names) => {
+                    own.push((field.name.clone(), "worked out".to_string()));
+                    codec.fields.fields.iter().filter(|f| names.contains(&f.query_name())).cloned().collect()
+                }
+            };
+            field.secret |= made_from.iter().any(|f| f.secret);
+            field.export_skip |= made_from.iter().any(|f| f.export_skip);
+            codec.fields.fields.push(field);
+        }
+        Ok(ViewCodec {
+            codec,
+            of: V::Of::NAME,
+            row: V::ROW,
+            own,
+            sums,
+            own_json: |row, totals| {
+                let (row, _) = reading(|| serde_json::from_value::<V::Of>(row));
+                let row = row.map_err(|e| Error::Decode(format!("{}: {e}", V::Of::NAME)))?;
+                V::from_totals(row, totals)?.own_json()
+            },
+        })
+    }
+
+    /// Its model's row, as JSON, with the view's own fields added, given its totals.
+    pub(crate) fn json(&self, row: serde_json::Value, totals: &[Amount]) -> Result<serde_json::Value, Error> {
+        let own = (self.own_json)(row.clone(), totals)?;
+        let mut row = row;
+        if let serde_json::Value::Object(fields) = &mut row {
+            fields.extend(self.own.iter().map(|(name, _)| name.clone()).zip(own));
+        }
+        Ok(row)
+    }
+}
+
+/// What a sum's name says it adds up, when it is a field: its recorded `over`, or the field
+/// it is named after.
+pub(crate) fn summed_field<'n>(name: &'n str, def: &'n SumDef) -> Option<&'n str> {
+    match &def.over {
+        Some(over) if over.starts_with("by(") => None,
+        Some(over) => Some(over),
+        None => Some(def.by.as_deref().and_then(|by| name.strip_suffix(by)?.strip_suffix("_by_")).unwrap_or(name)),
+    }
+}
+
 /// An upgrade from one version's stored value to the next's: `(new version, new value)`.
 type Upgrade = Arc<dyn Fn(&Value) -> Result<(u32, Value), Error> + Send + Sync>;
 
@@ -588,6 +676,8 @@ type Upgrade = Arc<dyn Fn(&Value) -> Result<(u32, Value), Error> + Send + Sync>;
 pub struct Models {
     schema: Schema,
     codecs: BTreeMap<TableId, ModelCodec>,
+    /// The views the data console knows, by name.
+    views: BTreeMap<&'static str, ViewCodec>,
     /// Upgrade functions by (model, the version they read).
     upgrades: BTreeMap<(TableId, u32), Upgrade>,
     /// The typed models, and which older versions of each this code can read.
@@ -628,6 +718,17 @@ impl Models {
                 Ok(self)
             }
         }
+    }
+
+    /// Names view `V` (`#[haplak_db::db_view]`), so the data console and its pages show it
+    /// among the tables, and answer queries of it. Nothing else needs this: an app reads and
+    /// watches a view it hasn't named here.
+    pub fn view<V: View>(mut self) -> Result<Models, Error> {
+        if self.codecs.values().any(|c| c.name == V::NAME) || self.views.contains_key(V::NAME) {
+            return Err(Error::Invalid(format!("two models or views are called {}", V::NAME)));
+        }
+        self.views.insert(V::NAME, ViewCodec::of::<V>()?);
+        Ok(self)
     }
 
     /// Says how to turn a row stored as `Old` (an older version of model `New`) into a `New`.
@@ -678,11 +779,28 @@ impl Models {
                 return Err(Error::UndefinedReference { model: codec.name.to_string(), references: missing });
             }
         }
+        for (name, view) in &self.views {
+            let summed = view.sums.iter().map(|s| (s.model, s.model_name));
+            if let Some((_, missing)) = std::iter::once((view.codec.id, view.of)).chain(summed).find(|(id, _)| !self.schema.models.contains_key(id)) {
+                return Err(Error::UndefinedReference { model: name.to_string(), references: missing.to_string() });
+            }
+        }
         // A checked reference names its model by id: that model must be defined too.
         for (id, def) in &self.schema.models {
             for r in def.indexes.values().filter_map(|i| i.references) {
                 if !self.schema.models.contains_key(&r.model) {
                     return Err(Error::UndefinedReference { model: def.name.clone(), references: format!("table {}", r.model) });
+                }
+            }
+            // A bound names another model's sum, which must be there to compare with.
+            for (name, sum) in &def.sums {
+                let Some(r) = &sum.at_least else { continue };
+                match self.schema.models.get(&r.model) {
+                    None => return Err(Error::UndefinedReference { model: def.name.clone(), references: format!("table {} (the bound on its {name})", r.model) }),
+                    Some(other) if !other.sums.contains_key(&r.sum) => {
+                        return Err(Error::Invalid(format!("{}'s {name} is at least {}'s sum {}, which it doesn't have", def.name, other.name, r.sum)));
+                    }
+                    Some(_) => {}
                 }
             }
             let _ = id;
@@ -697,6 +815,15 @@ impl Models {
 
     pub fn codecs(&self) -> impl Iterator<Item = &ModelCodec> {
         self.codecs.values()
+    }
+
+    /// The views named with [`view`](Self::view).
+    pub(crate) fn view_codecs(&self) -> impl Iterator<Item = &ViewCodec> {
+        self.views.values()
+    }
+
+    pub(crate) fn view_codec(&self, name: &str) -> Option<&ViewCodec> {
+        self.views.get(name)
     }
 
     /// A stored value written as `version`, as the current version's JSON: upgraded through

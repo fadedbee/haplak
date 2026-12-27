@@ -86,3 +86,58 @@ fn a_backup_imports_in_an_order_the_checks_accept() {
     fresh.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_reference_to_a_key_of_several_fields_is_a_foreign_key_over_its_columns() {
+    use common::baskets::{self, Basket};
+    let dir = temp_dir("fk-lines");
+    let db = open(&dir, free_port(), baskets::models());
+    db.write(baskets::fill).unwrap();
+
+    let pg = export(&db, &ExportOptions::new(Format::Postgres));
+    assert!(pg.contains("  PRIMARY KEY (\"basket\", \"item\")"), "{pg}");
+    let fks: Vec<&str> = pg.lines().filter(|l| l.contains("FOREIGN KEY")).collect();
+    assert_eq!(
+        fks,
+        [
+            r#"ALTER TABLE "line" ADD CONSTRAINT "line__basket__fk" FOREIGN KEY ("basket") REFERENCES "basket" ("id") DEFERRABLE INITIALLY DEFERRED;"#,
+            r#"ALTER TABLE "line" ADD CONSTRAINT "line__item__fk" FOREIGN KEY ("item") REFERENCES "item" ("code") DEFERRABLE INITIALLY DEFERRED;"#,
+            r#"ALTER TABLE "note" ADD CONSTRAINT "note__on__fk" FOREIGN KEY ("on_basket", "on_item") REFERENCES "line" ("basket", "item") DEFERRABLE INITIALLY DEFERRED;"#,
+            r#"ALTER TABLE "note" ADD CONSTRAINT "note__gift_from__fk" FOREIGN KEY ("gift_from_basket", "gift_from_item") REFERENCES "line" ("basket", "item") DEFERRABLE INITIALLY DEFERRED;"#,
+        ]
+    );
+    assert!(!pg.contains("[\"ann\""), "no key is a JSON list in a column: {pg}");
+
+    // MariaDB: every key fits InnoDB's 3 072 bytes, two texts sharing it.
+    let mut maria = Vec::new();
+    let next = haplak_export::snapshot(&db, &ExportOptions::new(Format::Mariadb), &mut maria).unwrap().next;
+    let maria = String::from_utf8(maria).unwrap();
+    for column in ["`basket` VARCHAR(384) NOT NULL", "`item` VARCHAR(384) NOT NULL", "`on_basket` VARCHAR(384) NOT NULL", "`gift_from_item` VARCHAR(384),"] {
+        assert!(maria.contains(column), "{column}: {maria}");
+    }
+    assert!(maria.contains("FOREIGN KEY (`gift_from_basket`, `gift_from_item`) REFERENCES `line` (`basket`, `item`) ON DELETE SET NULL;"));
+
+    // Deleting Bob's basket deletes his line by both its columns.
+    db.write(|tx| tx.delete::<Basket, _>("bob")).unwrap();
+    let mut changes = Vec::new();
+    haplak_export::changes(&db, next, &ExportOptions::new(Format::Mariadb), &mut changes).unwrap();
+    let changes = String::from_utf8(changes).unwrap();
+    assert!(changes.contains("DELETE FROM `line` WHERE (`basket`, `item`) IN (('bob', 'teapot'));"), "{changes}");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// PostgreSQL keeps a serial key as BIGINT, and refuses a foreign key between columns of
+/// different types, so every column that holds one is BIGINT, however many references away.
+#[test]
+fn every_reference_that_leads_to_a_serial_key_has_its_type() {
+    let dir = temp_dir("fk-serial");
+    let db = open(&dir, free_port(), common::tickets::models());
+    db.write(common::tickets::fill).unwrap();
+    let pg = export(&db, &ExportOptions::new(Format::Postgres));
+    for column in ["\"ticket\" BIGINT NOT NULL", "\"reply\" BIGINT NOT NULL", "\"draft\" BIGINT NOT NULL"] {
+        assert!(pg.contains(column), "{column}: {pg}");
+    }
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

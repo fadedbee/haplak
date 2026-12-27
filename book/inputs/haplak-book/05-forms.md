@@ -61,7 +61,8 @@ Its template is a real HTML form:
 ```
 
 `<.input>` is haplak-view's: a label, the input with the form's current value, and the
-field's problem beneath it, if it has one. `<.form_problem>` shows a problem with the form
+field's problem beneath it, if it has one. The stock is asked for only when the product is
+new: after that, it's changed by stock taking (Chapter 4). `<.form_problem>` shows a problem with the form
 as a whole. `phx-change="check"` sends an event each time a field changes, and
 `phx-submit="save"` when the form is sent.
 
@@ -107,9 +108,11 @@ live page:
 ```{.rust include="ch05/src/pages/product_form.rs" anchor="save"}
 ```
 
-1. A changed product: the id of the one the form was opened with, and every other field from
-   the form. Its code may be one of the changes, since the id is what identifies it
-   (Chapter 3). `update` fails if the product has gone meanwhile.
+1. A changed product keeps its id, and the stock it has *now*, read in this transaction. The
+   form can't be trusted with the stock: it holds what was true when the page opened, and
+   some may have been sold since. Every other field comes from the form. The code may be one
+   of the changes, since the id is what identifies a product (Chapter 3). If the product has
+   gone meanwhile, the form says so.
 2. A new product gets the next id as it's inserted. Either way, the closure returns the id.
    It's `FnMut`, so it clones the product for each time it runs.
 3. Saved: the page moves to the product's page, whose address has the id the transaction
@@ -156,7 +159,7 @@ was made.
 
 ## Testing the Form
 
-Three tests cover the form. The first types into the live form, through the test client, and
+Four tests cover the form. The first types into the live form, through the test client, and
 saves it:
 
 ```{.rust include="ch05/tests/forms.rs" anchor="live"}
@@ -178,6 +181,15 @@ correction the product is where it always was, at `/products/8`:
 
 ```{.rust include="ch05/tests/forms.rs" anchor="corrected"}
 ```
+
+The last opens the form, and changes the stock elsewhere before saving it:
+
+```{.rust include="ch05/tests/forms.rs" anchor="kept"}
+```
+
+1. One of the twenty towels goes while the form is open.
+2. A field the page doesn't show, sent anyway, with the old number. The name changes, and the
+   stock stays at 19.
 
 ## Summary
 

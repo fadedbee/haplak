@@ -175,6 +175,17 @@ n2 | serving http://127.0.0.1:8082
 and it catches up with the changes it missed, from the others, before it serves again.
 Whatever you changed while it was down is on its pages when it comes back.
 
+Now stop the node a page is on. Open node 0's page (`open 0`), and type `stop 0`. The page
+carries on, and its footer changes from "Served by node0" to node1 or node2, whichever node 0
+found quicker to reach. As it stops, node 0 tells its live pages to leave, and where to go:
+the other nodes' addresses, which `run.sh` wrote into each node's config (`rehome`, Appendix
+E). A node that crashes can't say goodbye, but its pages notice their connection has gone,
+and try the other addresses themselves.
+
+Reload the page, though, and it fails: the browser asks for `127.0.0.1:8080`, node 0's own
+address, and nothing answers there. In production the shop has one name, which the cluster's
+own DNS answers with the nodes that are up (Chapter 20). Type `start 0` before going on.
+
 ## When the Majority Is Gone
 
 Now stop nodes 1 and 2. Node 0 still serves its pages: it has everything it had, and reads

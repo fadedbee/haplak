@@ -1,7 +1,7 @@
 # The app's messages, in French. Every key starts "app-".
 
 app-name = Kettle & Crumb
-app-served-by = Servi par le nœud { $node }
+app-served-by = Servi par { $node }
 app-nav-home = Accueil
 app-nav-products = Boutique
 app-nav-basket = Panier
@@ -78,6 +78,11 @@ app-stock-heading = Stock
 app-stock-help =
     Tous les produits, les moins nombreux d’abord. Ceux qui manquent sont
     signalés : il est temps d’en commander.
+app-stock-total = { $total } dans la boutique, { $held ->
+    [0] dont aucun dans un panier
+    [one] dont un dans un panier
+   *[other] dont { $held } dans des paniers
+}.
 app-stock-less = Un de moins
 app-stock-more = Un de plus
 app-stock-sold = { $count ->
@@ -91,15 +96,14 @@ app-stock-bring-back = Remettre en vente
 app-takings-heading = Recettes
 app-takings-none = Aucune commande cette semaine.
 app-discontinue-has-stock = { $count ->
-    [one] Il en reste un en stock : seul un produit épuisé peut être retiré de la vente.
-   *[other] Il en reste { $count } en stock : seul un produit épuisé peut être retiré de la vente.
-}
-app-discontinue-in-baskets = { $count ->
-    [one] Un panier en contient encore un : il pourra être retiré de la vente une fois acheté ou reposé.
-   *[other] { $count } paniers en contiennent encore : il pourra être retiré de la vente une fois qu'ils seront achetés ou reposés.
+    [one] Il en reste un, en rayon ou dans un panier : seul un produit épuisé peut être retiré de la vente.
+   *[other] Il en reste { $count }, en rayon ou dans des paniers : seul un produit épuisé peut être retiré de la vente.
 }
 app-stock-bring-back-first = Il est retiré de la vente : remettez-le en vente avant d'ajouter du stock.
 app-stock-below-none = Il n’en reste aucun à retirer.
+app-stock-held =
+    Les autres sont dans des paniers : ils ne peuvent pas être retirés tant
+    qu’ils n’ont pas été achetés ou reposés.
 app-not-changed =
     Impossible de faire ce changement pour le moment : la boutique ne joint
     pas assez de ses serveurs. Réessayez dans un instant.
@@ -130,6 +134,9 @@ app-form-stock-bad = Donnez un nombre entier, 0 ou plus.
 
 app-basket-add = En mettre un dans le panier
 app-sold-out = Désolés : quelqu’un vient de prendre le dernier.
+app-form-expired =
+    Cette page était ouverte depuis trop longtemps, et rien n’a été
+    changé. Réessayez.
 app-basket-title = Votre panier
 app-basket-heading = Votre panier
 app-basket-empty = Votre panier est vide.

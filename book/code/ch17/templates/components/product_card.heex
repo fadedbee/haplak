@@ -2,4 +2,4 @@
      src={@product.picture_path().unwrap_or_default()}>
 <.navigate to={&paths::product(@product.id)}>{&@product.name}</.navigate>
 <span class="price">{@product.price()}</span>
-<span class="muted">{t("app-in-stock", count = @product.stock)}</span>
+<span class="muted">{t("app-in-stock", count = @product.available)}</span>

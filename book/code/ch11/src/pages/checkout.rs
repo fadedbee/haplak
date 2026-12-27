@@ -5,9 +5,8 @@ use super::unavailable;
 use crate::App;
 use crate::core::basket::SESSION_KEY;
 use crate::core::card;
-use crate::core::checkout::{CheckoutFields, total};
+use crate::core::checkout::{CheckoutFields, Item, total};
 use crate::core::paths;
-use crate::models::OrderLine;
 use crate::orders::{self, OrderMail, Placing};
 use haplak::db::Error;
 use haplak::mail::Mail;
@@ -18,8 +17,8 @@ use haplak::view::{Form, Message, Money};
 #[derive(haplak::Template)]
 #[template("checkout.heex")]
 pub struct Checkout {
-    /// The basket's lines, and their total, as this page shows them.
-    lines: Vec<OrderLine>,
+    /// What the basket holds, and its total, as this page shows them.
+    items: Vec<Item>,
     total_pence: u64,
     form: Form,
 }
@@ -34,18 +33,18 @@ impl LiveView<App> for Checkout {
         ctx.set_title(ctx.t(&msg!("app-checkout-title")));
         let basket = ctx.session().get(SESSION_KEY).cloned();
         let db = ctx.state().db.clone();
-        let lines = match basket {
-            Some(basket) => orders::lines_of(&db, basket).await,
+        let items = match basket {
+            Some(basket) => orders::items_of(&db, basket).await,
             None => Ok(Vec::new()),
         };
-        let lines = lines.map_err(unavailable)?;
+        let items = items.map_err(unavailable)?;
         // The account's address, if they've given one, to start with.
         let user = ctx.state().auth.user(ctx.session()).await;
         let email = user.and_then(|u| u.email);
         let form = Form::with(&[("email", email.as_deref().unwrap_or(""))]);
         Ok(Checkout {
-            total_pence: total(&lines),
-            lines,
+            total_pence: total(&items),
+            items,
             form,
         })
     }
@@ -97,11 +96,11 @@ impl Checkout {
         // What the page showed, and what the basket holds now.
         let basket = ctx.session().get(SESSION_KEY).cloned();
         let basket = basket.unwrap_or_default();
-        let read = orders::lines_of(&app.db, basket.clone()).await;
-        let lines = read.map_err(|_| not_placed.clone())?;
-        if lines.is_empty() || total(&lines) != self.total_pence {
-            self.total_pence = total(&lines);
-            self.lines = lines; // <1>
+        let read = orders::items_of(&app.db, basket.clone()).await;
+        let items = read.map_err(|_| not_placed.clone())?;
+        if items.is_empty() || total(&items) != self.total_pence {
+            self.total_pence = total(&items);
+            self.items = items; // <1>
             return Err(msg!("app-checkout-changed"));
         }
 
@@ -117,14 +116,14 @@ impl Checkout {
         // the same email; its text names the order's number, so it's
         // rendered in the transaction, from these.
         let lang = ctx.lang();
-        let listed: Vec<String> = lines
+        let listed: Vec<String> = items
             .iter()
-            .map(|l| {
-                let price = Money::gbp(l.price_pence);
+            .map(|item| {
+                let price = Money::gbp(item.price_pence);
                 let line = msg!(
                     "app-basket-line",
-                    quantity = l.quantity,
-                    name = l.name.as_str(),
+                    quantity = item.quantity,
+                    name = item.name.as_str(),
                     price = price
                 );
                 lang.t(&line)
@@ -144,7 +143,7 @@ impl Checkout {
         let placing = Placing {
             basket,
             customer: Ref::of(&customer),
-            lines,
+            items,
             total_pence: shown,
             placed_on: today,
             payment: approved.reference,

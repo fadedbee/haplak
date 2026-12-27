@@ -8,6 +8,8 @@
 -- * Fenced divs ::: tip, ::: note and ::: warning become boxes, and
 --   ::: {.sidebar .rustaceans} and ::: {.sidebar .webdevs} the two kinds of sidebar, each
 --   titled, with an optional title="..." after the kind's own.
+-- * In the PDFs, a long code word may break after its punctuation, as LaTeX otherwise runs
+--   it into the margin, or out of a table's narrow column.
 
 local kinds = {
   tip = { title = "Tip", colour = "green!45!black" },
@@ -70,6 +72,39 @@ function Blocks(blocks)
   end
   return out
 end
+
+-- Inline code as pieces that LaTeX may break between, if a line has nowhere better to (the
+-- penalty): after punctuation within a word, but not between two marks (`::`, `="`).
+local LONG_WORD = 14 -- characters; a shorter word fits anywhere
+local function breakable(code)
+  local long = false
+  for word in code.text:gmatch("%S+") do
+    long = long or #word >= LONG_WORD
+  end
+  if not long then
+    return nil
+  end
+  local out = pandoc.Inlines({})
+  local rest = code.text
+  while true do
+    local at = rest:find("%w[%p]*[/.,:_(%[{=][%w#&\"]")
+    local stop = at and select(2, rest:find("^%w%p*[/.,:_(%[{=]", at))
+    if not stop or stop >= #rest then break end
+    out:insert(pandoc.Code(rest:sub(1, stop), code.attr))
+    out:insert(pandoc.RawInline("latex", "\\penalty5000{}"))
+    rest = rest:sub(stop + 1)
+  end
+  out:insert(pandoc.Code(rest, code.attr))
+  return out
+end
+
+-- In text and in tables' cells, but not in headings, which the PDF's outline repeats.
+function Para(para)
+  if FORMAT:match("latex") then
+    return para:walk({ Code = breakable })
+  end
+end
+Plain = Para
 
 local function latex_escape(s)
   return (s:gsub("[\\{}$&#^_%%~]", function(c) return "\\" .. c end))

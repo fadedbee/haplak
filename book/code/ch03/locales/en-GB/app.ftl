@@ -3,7 +3,7 @@
 # ANCHOR: name
 app-name = Kettle & Crumb
 # ANCHOR_END: name
-app-served-by = Served by node { $node }
+app-served-by = Served by { $node }
 app-nav-home = Home
 app-nav-products = Shop
 app-nav-about = About us

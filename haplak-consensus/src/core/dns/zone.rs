@@ -4,7 +4,8 @@
 //!
 //! | Name | Answer |
 //! |---|---|
-//! | `cluster.example.com`, `www.cluster.example.com` | A/AAAA of every *functioning* node |
+//! | `cluster.example.com`, `www.cluster.example.com` | A/AAAA of every *functioning* node, nearest first (below) |
+//! | `t1734459.live.cluster.example.com`: any one label under `live` but `_acme-challenge` | as the zone: a page moving to another node uses a name never asked for, which no cache can hold |
 //! | `nodeN.cluster.example.com` | A/AAAA of node N, functioning or not |
 //! | `leader.cluster.example.com` | CNAME to the leader's `nodeN` name, with its A/AAAA; SERVFAIL if the leader is not functioning |
 //! | `cluster.example.com` NS | every node's `nodeN` name, with glue |
@@ -12,10 +13,21 @@
 //! | any name the application gives MX, TXT or SRV records (see [`super::records`]) | those records |
 //! | any name with short-lived TXT records (see [`crate::core::txt`]) | those records, e.g. `_acme-challenge.www` |
 //!
+//! `live` itself exists, with no records, so that no resolver concludes from it that nothing
+//! lies below; it is reserved, like the leader's name.
+//!
 //! Any other name in the zone is NXDOMAIN, unless such a record lies below
 //! it (it is then an empty non-terminal, which exists).  A known name asked
 //! for a type it does not have gets an empty answer (both with the SOA, for
 //! negative caching), and a name outside the zone is REFUSED.
+//!
+//! The zone, its aliases and `*.live` list the answering node first, as it should be
+//! the nearest to the visitor whose resolver asked it, then the others by the
+//! round trip it measures to each (those not yet measured last, by id).  A
+//! node that can't serve, or is stopping, lists itself last.  One without a
+//! majority lists every node, those it can't hear first: those it can hear
+//! are cut off with it.  It never answers with an error, so a cluster that is
+//! wholly down still resolves, and pages can return to it.
 //!
 //! Pure: the caller supplies a [`View`] of which nodes are functioning,
 //! which leads and which records are live, taken afresh for each query.
@@ -40,6 +52,12 @@ pub struct View {
     /// By node id: heard from recently.  The answering node counts as
     /// functioning whatever this says.
     pub functioning: Vec<bool>,
+    /// By node id: the round trip to each, in µs (`None`: not measured, or
+    /// the answering node itself).
+    pub rtt_us: Vec<Option<u64>>,
+    /// Whether the answering node can serve: false while it can't (its
+    /// application says so) or is stopping.
+    pub serves: bool,
     /// The leader of the answering node's first undecided slot.
     pub leader: NodeId,
     /// Live TXT records: owner and value (those outside the zone are never
@@ -102,6 +120,10 @@ pub struct Zone {
 enum Target {
     Apex,
     Alias,
+    /// A name under [`LIVE`]: answered as the zone.
+    Live,
+    /// [`LIVE`] itself: it exists, with nothing of its own.
+    LiveParent,
     Leader,
     Node(NodeId),
     Missing,
@@ -121,6 +143,10 @@ fn relative(what: &str, text: &str) -> Result<Vec<Vec<u8>>, String> {
 }
 
 const MAX_TTL: u32 = i32::MAX as u32;
+
+/// The label under which every name is answered as the zone (`t1734459.live.<zone>`), for
+/// pages moving to another node (`haplak-view`'s `app.js`): reserved.
+pub const LIVE: &str = "live";
 
 impl Zone {
     pub fn new(p: ZoneParams) -> Result<Zone, String> {
@@ -220,6 +246,11 @@ impl Zone {
         if rel == self.leader {
             return Target::Leader;
         }
+        match rel.as_slice() {
+            [l] if l == LIVE.as_bytes() => return Target::LiveParent,
+            [first, l] if l == LIVE.as_bytes() && !first.starts_with(b"_") => return Target::Live,
+            _ => {}
+        }
         if self.aliases.contains(&rel) {
             return Target::Alias;
         }
@@ -317,8 +348,7 @@ impl Zone {
         let target = self.classify(rel);
         match target {
             Target::Apex => {
-                let live: Vec<NodeId> = (0..self.nodes() as NodeId).filter(|&id| functioning(id)).collect();
-                r.answers.extend(self.addresses(owner, &live, qtype, self.ttl));
+                r.answers.extend(self.addresses(owner, &self.order(view), qtype, self.ttl));
                 if matches!(qtype, TYPE_NS | TYPE_ANY) {
                     let all: Vec<NodeId> = (0..self.nodes() as NodeId).collect();
                     for &id in &all {
@@ -334,7 +364,8 @@ impl Zone {
                     r.answers.push(self.soa());
                 }
             }
-            Target::Alias => r.answers.extend(self.addresses(owner, &(0..self.nodes() as NodeId).filter(|&id| functioning(id)).collect::<Vec<_>>(), qtype, self.ttl)),
+            Target::Alias | Target::Live => r.answers.extend(self.addresses(owner, &self.order(view), qtype, self.ttl)),
+            Target::LiveParent => {}
             Target::Node(id) => r.answers.extend(self.addresses(owner, &[id], qtype, self.node_ttl)),
             Target::Leader => {
                 if !functioning(view.leader) || view.leader as usize >= self.nodes() {
@@ -367,6 +398,25 @@ impl Zone {
             r.authority.push(self.soa());
         }
         r
+    }
+
+    /// The nodes the zone, its aliases and `*.live` name, in order: this node, then the
+    /// other functioning nodes by round trip; this node last if it can't
+    /// serve; and, without a majority, every node, those it can't hear first.
+    pub fn order(&self, view: &View) -> Vec<NodeId> {
+        let me = self.me;
+        let heard = |id: NodeId| id == me || view.functioning.get(id as usize).copied().unwrap_or(false);
+        let near = |ids: &mut Vec<NodeId>| ids.sort_by_key(|&id| (view.rtt_us.get(id as usize).copied().flatten().is_none(), view.rtt_us.get(id as usize).copied().flatten(), id));
+        let others = |hear: bool| {
+            let mut ids: Vec<NodeId> = (0..self.nodes() as NodeId).filter(|&id| id != me && heard(id) == hear).collect();
+            near(&mut ids);
+            ids
+        };
+        let majority = (0..self.nodes() as NodeId).filter(|&id| heard(id)).count() * 2 > self.nodes();
+        if !majority {
+            return [others(false), others(true), vec![me]].concat();
+        }
+        if view.serves { [vec![me], others(true)].concat() } else { [others(true), vec![me]].concat() }
     }
 
     fn soa(&self) -> Record {
@@ -412,7 +462,7 @@ mod tests {
 
     /// Node 1 is down; node 2 leads.
     fn view() -> View {
-        View { functioning: vec![true, false, true], leader: 2, txt: Vec::new(), records: Arc::default() }
+        View { functioning: vec![true, false, true], rtt_us: vec![None; 3], serves: true, leader: 2, txt: Vec::new(), records: Arc::default() }
     }
 
     fn ask(z: &Zone, v: &View, name: &str, qtype: u16) -> Message {
@@ -443,9 +493,67 @@ mod tests {
         assert_eq!(data(&r.answers), ["cluster.example.com A 192.0.2.10", "cluster.example.com A 192.0.2.12"]);
         let r = ask(&z, &view(), "WWW.Cluster.Example.Com", TYPE_AAAA);
         assert_eq!(data(&r.answers), ["WWW.Cluster.Example.Com AAAA 2001:db8::10", "WWW.Cluster.Example.Com AAAA 2001:db8::12"]);
-        // The answering node is always listed, even by a view that has not heard of anyone.
-        let lonely = View { functioning: vec![false; 3], leader: 0, txt: Vec::new(), records: Arc::default() };
-        assert_eq!(data(&ask(&zone(1), &lonely, "cluster.example.com", TYPE_A).answers), ["cluster.example.com A 192.0.2.11"]);
+        // A node that has heard of no one has no majority: it names every node, itself last.
+        let lonely = View { functioning: vec![false; 3], leader: 0, ..view() };
+        assert_eq!(data(&ask(&zone(1), &lonely, "cluster.example.com", TYPE_A).answers), ["cluster.example.com A 192.0.2.10", "cluster.example.com A 192.0.2.12", "cluster.example.com A 192.0.2.11"]);
+    }
+
+    #[test]
+    fn any_name_under_live_answers_as_the_zone() {
+        let z = zone(0);
+        let r = ask(&z, &view(), "t1734459.live.cluster.example.com", TYPE_A);
+        assert_eq!((r.rcode(), r.header.aa), (NOERROR, true));
+        assert_eq!(data(&r.answers), ["t1734459.live.cluster.example.com A 192.0.2.10", "t1734459.live.cluster.example.com A 192.0.2.12"]);
+        assert_eq!(data(&ask(&z, &view(), "T9.LIVE.cluster.example.com", TYPE_AAAA).answers).len(), 2);
+        // `live` exists (so no resolver concludes that nothing lies below it), with no records.
+        let r = ask(&z, &view(), "live.cluster.example.com", TYPE_A);
+        assert_eq!((r.rcode(), r.answers.len(), r.authority.len()), (NOERROR, 0, 1));
+        // One label only, as a certificate's wildcard covers.
+        assert_eq!(ask(&z, &view(), "a.b.live.cluster.example.com", TYPE_A).rcode(), NXDOMAIN);
+        // The wildcard certificate's challenge is a TXT record, not an address.
+        let rec = |n: &str, v: &str| (Name::parse(n).unwrap(), v.to_string());
+        let v = View { txt: vec![rec("_acme-challenge.live.cluster.example.com", "token")], ..view() };
+        assert_eq!(data(&ask(&z, &v, "_acme-challenge.live.cluster.example.com", TYPE_TXT).answers), ["_acme-challenge.live.cluster.example.com TXT token"]);
+        assert!(ask(&z, &v, "_acme-challenge.live.cluster.example.com", TYPE_A).answers.is_empty());
+        // `live` is reserved.
+        let with = |aliases: &[String], names: Vec<Option<String>>| {
+            let addrs = (0..3).map(|i| vec![format!("192.0.2.{i}").parse().unwrap()]).collect();
+            Zone::new(ZoneParams { zone: "c.example", aliases, node_name: "node{id}", leader_name: "leader", hostmaster: "h", addrs, names, me: 0, ttl: 5, node_ttl: 5 })
+        };
+        for alias in ["live", "shop.live"] {
+            assert!(with(&[alias.to_string()], Vec::new()).unwrap_err().contains("clashes"), "{alias}");
+        }
+        assert!(with(&[], vec![Some("live".into())]).unwrap_err().contains("clashes"));
+    }
+
+    #[test]
+    fn the_answering_node_comes_first_then_the_nearest() {
+        let five = |me: NodeId| {
+            let addrs = (0..5).map(|i| vec![format!("192.0.2.{i}").parse().unwrap()]).collect();
+            Zone::new(ZoneParams { zone: "c.example", aliases: &["www".to_string()], node_name: "node{id}", leader_name: "leader", hostmaster: "h", addrs, names: Vec::new(), me, ttl: 5, node_ttl: 5 }).unwrap()
+        };
+        let all = View { functioning: vec![true; 5], rtt_us: vec![Some(900), Some(40_000), None, Some(300), None], ..view() };
+        // Me, then by round trip, then those not measured by id.
+        assert_eq!(five(2).order(&all), [2, 3, 0, 1, 4]);
+        assert_eq!(five(0).order(&all), [0, 3, 1, 2, 4]);
+        // The zone and its aliases answer in that order.
+        let r = ask(&five(2), &all, "www.c.example", TYPE_A);
+        assert_eq!(data(&r.answers), ["www.c.example A 192.0.2.2", "www.c.example A 192.0.2.3", "www.c.example A 192.0.2.0", "www.c.example A 192.0.2.1", "www.c.example A 192.0.2.4"]);
+        // Only functioning nodes, while there's a majority.
+        let some_down = View { functioning: vec![true, false, true, true, false], ..all.clone() };
+        assert_eq!(five(2).order(&some_down), [2, 3, 0]);
+        // A node that can't serve (or is stopping) lists itself last.
+        assert_eq!(five(2).order(&View { serves: false, ..some_down.clone() }), [3, 0, 2]);
+        // Without a majority: those it can't hear first (they may be the working majority),
+        // then those cut off with it, then itself; serving or not.
+        let cut_off = View { functioning: vec![false, false, true, true, false], ..all.clone() };
+        assert_eq!(five(2).order(&cut_off), [0, 1, 4, 3, 2], "the unheard by round trip, then 3, cut off with it");
+        let cut_off = View { functioning: vec![true, false, false, false, false], ..all.clone() };
+        assert_eq!(five(2).order(&cut_off), [3, 1, 4, 0, 2]);
+        assert_eq!(five(2).order(&View { serves: false, ..cut_off }), [3, 1, 4, 0, 2]);
+        // A cluster of one is always a majority.
+        let one = Zone::new(ZoneParams { zone: "c.example", aliases: &[], node_name: "node{id}", leader_name: "leader", hostmaster: "h", addrs: vec![vec!["192.0.2.1".parse().unwrap()]], names: Vec::new(), me: 0, ttl: 5, node_ttl: 5 }).unwrap();
+        assert_eq!(one.order(&View { functioning: vec![false], rtt_us: vec![None], serves: false, ..view() }), [0]);
     }
 
     #[test]
@@ -576,7 +684,7 @@ mod tests {
         // The leader's target has no MX: the CNAME, then an empty answer for the target.
         let r = ask(&z, &view(), "leader.cluster.example.com", 15);
         assert_eq!((r.rcode(), r.answers.len(), r.authority.len()), (NOERROR, 1, 1));
-        let dead = View { functioning: vec![true, false, true], leader: 1, txt: Vec::new(), records: Arc::default() };
+        let dead = View { leader: 1, ..view() };
         let r = ask(&z, &dead, "leader.cluster.example.com", TYPE_A);
         assert_eq!((r.rcode(), r.answers.len()), (SERVFAIL, 0));
     }
@@ -626,7 +734,7 @@ mod tests {
         // Many addresses overflow 512 bytes: truncated over UDP, whole over TCP or with EDNS.
         let addrs: Vec<Vec<IpAddr>> = (0..3).map(|i| (0..10).map(|k| format!("2001:db8::{i}:{k}").parse().unwrap()).collect()).collect();
         let big = Zone::new(ZoneParams { zone: "c.example", aliases: &[], node_name: "n{id}", leader_name: "l", hostmaster: "h", addrs, names: Vec::new(), me: 0, ttl: 5, node_ttl: 300 }).unwrap();
-        let all = View { functioning: vec![true; 3], leader: 0, txt: Vec::new(), records: Arc::default() };
+        let all = View { functioning: vec![true; 3], leader: 0, ..view() };
         let q = Message::query(1, Name::parse("c.example").unwrap(), TYPE_AAAA);
         let udp = Message::parse(&big.respond(&q.encode(), &all, Transport::Udp).unwrap()).unwrap();
         assert!(udp.header.tc && udp.answers.is_empty());

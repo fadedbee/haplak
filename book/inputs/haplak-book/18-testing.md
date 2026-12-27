@@ -1,17 +1,17 @@
 # Testing the Whole Shop
 
-Every chapter so far has added tests beside its code; by now the shop has about sixty. This
-chapter steps back and looks at them as a whole: what each kind of test is for, what it costs,
-and what it can't see. Then it adds the two the shop still lacks: a table of every page and who
-may see it, and a script that drives a real three-node cluster through a customer's whole
-visit, outage included, the way the shop's users would.
+Every chapter so far has added tests beside its code; by now the shop has more than sixty.
+This chapter steps back and looks at them as a whole: what each kind of test is for, what it
+costs, and what it can't see. Then it adds the two the shop still lacks: a table of every
+page and who may see it, and a script that drives a real three-node cluster through a
+customer's whole visit, outage included, the way the shop's users would.
 
 The tests come in four kinds, from cheapest to dearest:
 
 | Kind | Where | How many | Each takes |
 |---|---|---|---|
-| Pure code | `src/core/`, `#[cfg(test)]` | 18 | microseconds |
-| One node, in the test's process | `tests/*.rs` | most of 48 | a fraction of a second |
+| Pure code | `src/core/`, `#[cfg(test)]` | 16 | microseconds |
+| One node, in the test's process | `tests/*.rs` | most of 50 | a fraction of a second |
 | Three nodes, in the test's process | `tests/*.rs` | a dozen | about a second (more if they wait for a majority on purpose) |
 | A real cluster, from outside | `check.sh` | 19 checks | half a minute, building included |
 
@@ -20,8 +20,8 @@ the pieces work together.
 
 ## Pure Code, Pure Tests
 
-Since Chapter 3 the shop has kept its rules in `src/core/`: code that reads no files, clocks or
-network, and whose results depend only on its arguments. Its tests need nothing started:
+Since Chapter 3 the shop has kept its rules in `src/core/`: code that reads no files, clocks
+or network, and whose results depend only on its arguments. Its tests need nothing started:
 
 ```{.rust include="ch18/src/core/daily.rs" anchor="tests"}
 ```
@@ -49,10 +49,12 @@ The newest test is a table: every page, and what anyone, a customer and an admin
 ```{.rust include="ch18/tests/every_page.rs" anchor="table"}
 ```
 
-The test registers a customer and an admin, asks for every page as each, and lists every answer
-that differs from the table. A new page goes in the table, and the rule that should guard it is
-then checked, for every kind of visitor, from then on. It's the test that would have caught an
-admin page left open by mistake.
+The test registers a customer and an admin, asks for every page as each, and lists every
+answer that differs from the table. A new page goes in the table, and the rule that should
+guard it is then checked, for every kind of visitor, from then on. It's the test that would
+have caught an admin page left open by mistake. Chapter 7's test that every table is in
+first normal form is of the same sort: neither knows what the next chapter will add, and
+both check it anyway.
 
 ## A Three-Node Cluster in One Test
 
@@ -64,9 +66,9 @@ a rolling upgrade does (Chapter 14).
 
 Two habits keep these tests honest:
 
-- **Read up to date before asserting.** A write on node 0 reaches node 2 a moment later. A test
-  that reads node 2 with `Freshness::Local` straight away would pass or fail by luck; reading
-  `Latest` (or waiting for a page to change, with `wait_until`) makes it certain.
+- **Read up to date before asserting.** A write on node 0 reaches node 2 a moment later. A
+  test that reads node 2 with `Freshness::Local` straight away would pass or fail by luck;
+  reading `Latest` (or waiting for a page to change, with `wait_until`) makes it certain.
 - **Make races, then accept either outcome.** Chapter 6's race test doesn't care *which*
   basket wins, only that exactly one does. A test that expected a particular winner would fail
   one run in two.
@@ -106,7 +108,10 @@ session cookie from `curl`'s cookie jar:
 A plain `cargo test` leaves it out (`#[ignore]`), since it needs `check.sh`'s cluster
 running. It uses the same `check_out` helper as the in-process checkout tests.
 
-It stops a node, does business without it, starts it again, and checks it caught up:
+It stops a node, does business without it, starts it again, and checks it caught up. The
+eighteen it looks for come from two tables: Ann's order
+left nineteen towels in the shop, and Bob's basket holds one of them, so node 1 must have
+caught up with both:
 
 ```{.bash include="ch18/check.sh" anchor="outage"}
 ```

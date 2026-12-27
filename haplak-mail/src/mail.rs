@@ -21,8 +21,8 @@
 //! })?;
 //! ```
 
-use crate::core::outbox::{Content, Email, EmailIndex};
-use haplak_db::{Error, Tx};
+use crate::core::outbox::{Email, EmailContent, EmailIndex};
+use haplak_db::{Error, Id, Ref, Tx};
 
 /// 128 random bits, as 32 hex digits.
 fn random_id() -> Result<String, Error> {
@@ -35,31 +35,28 @@ fn random_id() -> Result<String, Error> {
 #[derive(Clone, Debug)]
 pub struct Mail {
     id: String,
-    content: Content,
+    to: String,
+    subject: String,
+    text: String,
+    html: Option<String>,
     about: Option<String>,
 }
 
 impl Mail {
     /// A text email.
     pub fn new(to: &str, subject: &str, text: &str) -> Result<Mail, Error> {
-        Mail::with(Content { to: to.into(), subject: subject.into(), text: text.into(), html: None })
+        Ok(Mail { id: random_id()?, to: to.into(), subject: subject.into(), text: text.into(), html: None, about: None })
     }
 
     /// An email with text and HTML parts (the HTML is shown where it can be).
     pub fn with_html(to: &str, subject: &str, text: &str, html: &str) -> Result<Mail, Error> {
-        Mail::with(Content { to: to.into(), subject: subject.into(), text: text.into(), html: Some(html.into()) })
-    }
-
-    fn with(content: Content) -> Result<Mail, Error> {
-        Ok(Mail { id: random_id()?, content, about: None })
+        Ok(Mail { html: Some(html.into()), ..Mail::new(to, subject, text)? })
     }
 
     /// The same email (its id, recipient and subject), with this text: for words known
     /// only inside the transaction that queues it. Pure.
     pub fn text(&self, text: &str) -> Mail {
-        let mut mail = self.clone();
-        mail.content.text = text.to_string();
-        mail
+        Mail { text: text.to_string(), ..self.clone() }
     }
 
     /// Whom it is about, so [`forget`] clears it: a tag naming no one (haplak-auth's is the
@@ -75,11 +72,23 @@ impl Mail {
 
     /// Adds it to the outbox, in `tx`, to go once that commits.
     pub fn queue(&self, tx: &mut Tx) -> Result<(), Error> {
-        tx.put(Email::queued(self.id.clone(), self.content.clone(), self.about.clone(), tx.began()))
+        let email = Email::queued(self.id.clone(), self.about.clone(), tx.began());
+        let content = EmailContent { email: Ref::of(&email), to: self.to.clone(), subject: self.subject.clone(), text: self.text.clone(), html: self.html.clone() };
+        tx.put(email)?;
+        tx.put(content)
     }
 }
 
-/// Forgets every email about `who`, in `tx`: their content is cleared, and those not yet
+/// Deletes what email `id` says, in `tx`, if it is still there.
+pub(crate) fn clear(tx: &mut Tx, id: &str) -> Result<(), Error> {
+    let email = Id::<Email>::new(id.to_string());
+    if tx.get::<EmailContent, _>(&email)?.is_some() {
+        tx.delete::<EmailContent, _>(&email)?;
+    }
+    Ok(())
+}
+
+/// Forgets every email about `who`, in `tx`: their content is deleted, and those not yet
 /// sent never will be. It finds the emails the transaction's snapshot holds, and a
 /// write that finds none writes nothing (so nothing checks that none were missed): for a
 /// request to be forgotten, bring the node up to date first
@@ -87,6 +96,7 @@ impl Mail {
 pub fn forget(tx: &mut Tx, who: &str) -> Result<usize, Error> {
     let emails = tx.all_by(EmailIndex::about, who)?;
     for mut e in emails.iter().cloned() {
+        clear(tx, &e.id)?;
         e.forgotten();
         tx.put(e)?;
     }
@@ -102,9 +112,8 @@ mod tests {
         let mail = Mail::new("ann@example.com", "Your order", "").unwrap().about("ann");
         let filled = mail.text("Order #42");
         assert_eq!(filled.id(), mail.id(), "the same email, so a retry queues it once");
-        let content = &filled.content;
-        assert_eq!((content.to.as_str(), content.subject.as_str(), content.text.as_str()), ("ann@example.com", "Your order", "Order #42"));
+        assert_eq!((filled.to.as_str(), filled.subject.as_str(), filled.text.as_str()), ("ann@example.com", "Your order", "Order #42"));
         assert_eq!(filled.about.as_deref(), Some("ann"));
-        assert_eq!(mail.text("Order #42").content, filled.content, "pure");
+        assert_eq!(mail.text("Order #42").text, filled.text, "pure");
     }
 }

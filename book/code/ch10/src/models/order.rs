@@ -1,4 +1,5 @@
-//! An order: what a customer bought, at what price.
+//! An order, and its lines: what a customer bought, at what price. A table
+//! each.
 
 use super::Product;
 use haplak::auth::User;
@@ -6,8 +7,9 @@ use haplak::db::{AgreedTime, Ref};
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: order
-/// What a customer bought, at the prices they saw.
-#[haplak::model(table_id = 3, version = 1)]
+/// An order a customer placed. What they bought is rows of its own, in the
+/// order lines table.
+#[haplak::model(table_id = 4, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Order {
     /// Its number, 1, 2, 3: given by the database as the order is placed
@@ -16,7 +18,7 @@ pub struct Order {
     pub id: u64,
     /// Who bought it: a checked reference, like a basket line's.
     pub customer: Ref<User>,
-    pub lines: Vec<OrderLine>,
+    /// What the lines came to: what the card was checked for.
     pub total_pence: u64,
     /// When the cluster agreed to it: filled in by the database.
     pub placed_at: AgreedTime,
@@ -26,11 +28,17 @@ pub struct Order {
     pub payment: String,
 }
 
-/// So many of one product, at its price when ordered: the product, for who
-/// it is (a checked reference), and its name and price then, for history.
-#[haplak::embedded]
+/// So many of one product, in one order: the product, for which it is, and
+/// its name and price then, for history.
+#[haplak::model(table_id = 5, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct OrderLine {
+    /// The order it's in.
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub order: Ref<Order>,
+    /// The product bought.
+    #[primary_key]
     pub product: Ref<Product>,
     pub name: String,
     pub quantity: u32,

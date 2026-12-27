@@ -449,7 +449,7 @@ impl Store for RedbStore<'_> {
         let r = (|| -> Result<Vec<String>, redb::Error> {
             let t = self.txn.open_table(ROW_ITEMS)?;
             let Some(v) = t.get(row_items_key(model, key).as_slice())? else { return Ok(Vec::new()) };
-            Ok(v.value().chunks_exact(32).map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect())
+            Ok(v.value().as_chunks::<32>().0.iter().map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect())
         })();
         self.error.keep(r)
     }
@@ -592,7 +592,7 @@ impl RedbSnapshot {
             Err(e) => return Err(e.to_string()),
         };
         let Some(v) = t.get(slot).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
-        Ok(v.value().chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(v.value().as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect())
     }
 
     /// Every model definition recorded since this table existed, by (model, version).

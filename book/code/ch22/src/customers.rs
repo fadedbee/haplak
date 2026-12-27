@@ -1,7 +1,7 @@
 //! Forgetting a customer, when they ask: one transaction that deletes
 //! their personal data on every node at once.
 
-use crate::models::{Order, OrderIndex};
+use crate::models::{Delivery, OrderIndex};
 use haplak::auth::User;
 use haplak::db::{Database, Error, Id};
 use haplak::msg;
@@ -22,12 +22,15 @@ pub async fn forget(db: &Arc<Database>, id: u64) -> Result<usize, Error> {
                 let admins = msg!("app-forget-admin");
                 return Err(Error::Refused(admins)); // <1>
             }
+            // ANCHOR: query
             let mine = Id::of(&user);
             let orders = tx.all_by(OrderIndex::customer, &mine)?;
+            // ANCHOR_END: query
             let count = orders.len();
-            for mut order in orders {
-                order.delivery = None; // <2>
-                tx.update::<Order>(order)?;
+            for order in orders {
+                for address in tx.belonging_to::<Delivery>(&order)? {
+                    tx.delete::<Delivery, _>(address.order.id())?; // <2>
+                }
             }
             haplak::auth::remove_user(tx, id)?; // <3>
             Ok(count)

@@ -4,7 +4,11 @@
 //! stamped `F` or later.  It makes a promise only for slots where it holds
 //! no register (`L` lies beyond every register and below no decided slot's
 //! successor), only once the promise is durable, and its floors and bounds
-//! only increase.  Its *floor* at slot `s` is that of its latest promise
+//! only increase.  `L` also lies at or beyond every peer's latest bound
+//! heard, as a peer may hold a register anywhere below it (see
+//! [`Floors::peers_bound`]): the rules allow any later bound, and this
+//! keeps the cluster live when a value held by one node would otherwise be
+//! refused by another, with the rest down.  Its *floor* at slot `s` is that of its latest promise
 //! whose bound is at or below `s`.  A node holding promises from a quorum,
 //! each with a floor of at least `F` and a bound of at most `L`, holds the
 //! *quorum promise* `(F, L)`, which is what agreed time uses while idle.
@@ -179,6 +183,17 @@ impl Floors {
         }
     }
 
+    /// The highest bound of any peer's latest promise heard (0: none).  A
+    /// node promises only beyond its registers, so a peer may hold one at
+    /// any slot below its bound: this node promises from there too.
+    /// Otherwise it could refuse, by a floor above its stamp, a value a peer
+    /// holds; with the remaining nodes down, that value could then neither
+    /// reach a quorum nor become stale, and the slot would wait for them.
+    pub fn peers_bound(&self) -> Slot {
+        let peers = self.heard.iter().enumerate().filter(|(j, _)| *j != self.me as usize);
+        peers.filter_map(|(_, ps)| ps.last().map(|p| p.1)).max().unwrap_or(0)
+    }
+
     /// This node's promises still in force, oldest first.
     pub fn own(&self) -> &[Promise] {
         &self.own
@@ -188,6 +203,16 @@ impl Floors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promises_start_at_or_beyond_every_peers_latest_bound() {
+        let mut f = Floors::new(1, 3, vec![(1_000, 4)]);
+        assert_eq!(f.peers_bound(), 0, "its own bound doesn't count, and no peer is heard yet");
+        f.heard(0, (2_000, 5));
+        f.heard(0, (2_500, 7));
+        f.heard(2, (1_500, 6));
+        assert_eq!(f.peers_bound(), 7, "node 0 may hold a register at slot 6");
+    }
 
     #[test]
     fn a_floor_comes_from_the_latest_promise_covering_the_slot() {

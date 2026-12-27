@@ -44,9 +44,18 @@ a botched deployment on one node, or a data centre's power cut, run by one perso
 
 ## Getting started
 
-Haplak needs a recent stable Rust (it's developed on 1.97, with edition 2024). Version 0.1.0
-is on crates.io, but this repository is ahead of it until the next release, so create an app
-from a checkout:
+Haplak needs a recent stable Rust (it's developed on 1.97, with edition 2024). Install its
+command-line tool from crates.io, and create an app:
+
+```console
+$ cargo install haplak-cli
+$ haplak new shop
+$ cd shop
+$ ./run.sh
+```
+
+A release reaches this repository a little before crates.io. To create an app from a checkout
+instead:
 
 ```console
 $ git clone https://github.com/fadedbee/haplak
@@ -66,6 +75,7 @@ the others carry on serving.
 | `haplak` | What an app depends on: the framework's parts together, its command line, and `haplak::testing` |
 | `haplak-view`, `haplak-view-macros` | Live pages for the LiveView client, HEEx-like templates checked at build time, forms, Fluent messages and ICU4X formatting |
 | `haplak-db`, `haplak-db-macros` | The replicated database: `#[haplak::model]`, transactions, keys, references, blobs, migrations |
+| `haplak-db-query` | The query language of `query!` and the data console: its lexer, parser and planner |
 | `haplak-consensus` | QuePaxa consensus (SOSP 2023), replicating the log every node applies, and the cluster's own DNS |
 | `haplak-auth` | Users: registering, logging in, account and admin pages, invitations, resets, two-factor login |
 | `haplak-mail` | An outbox: each email queued in the transaction that causes it, and sent once, by one node |
@@ -75,6 +85,7 @@ the others carry on serving.
 | `haplak-config` | Every node's config file, for a cluster on one machine or on many |
 | `haplak-cli` | The creator: `haplak new`, `haplak deploy init` and `haplak package` |
 | `haplak-mux` | Many apps on one host: forwards ports 443, 80 and 53 to each by name, decrypting nothing |
+| `haplak-smtp`, `haplak-imap`, `haplak-pop3`, `haplak-jmap` | Mail protocols, for apps that are mail servers, with storage left to the app |
 | `haplak-demo` | The smallest app on Haplak, and a check of a real local cluster |
 
 The workspace builds with a patched `clap_builder` (its `exclusive` errors name the other

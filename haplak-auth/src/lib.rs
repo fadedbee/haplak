@@ -43,18 +43,18 @@ pub mod web;
 pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, REGISTERED_KEY, Refused, Registration, USER_KEY, remove_user, require_user, who};
 pub use crate::admin::{Updated, UserAction};
 pub use crate::core::budget::Budget;
-pub use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, TwoFactor, User, UserIndex, mail_tag};
+pub use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, RecoveryCode, TwoFactor, User, UserIndex, mail_tag};
 pub use crate::core::paths;
 use haplak_view::{Catalogue, LiveSession};
 
 /// haplak-auth's messages (keys `auth-*`), for the app's `I18n`.
 pub const CATALOGUE: Catalogue = haplak_view::catalogue!();
 
-/// haplak-auth's models (`User`, `AuthSettings`, `InviteUsed`, `TwoFactor`, `Recovery`,
-/// `PasswordLink`, and haplak-mail's outbox), added to the app's.
+/// haplak-auth's models (`User`, `AuthSettings`, `InviteUsed`, `TwoFactor`, `RecoveryCode`,
+/// `Recovery`, `PasswordLink`, and haplak-mail's outbox), added to the app's.
 pub fn models(models: haplak_db::Models) -> Result<haplak_db::Models, haplak_db::Error> {
     // (`Auth::start` migrates the invitations.)
-    let models = haplak_mail::models(models)?.define::<User>()?.define::<AuthSettings>()?.define::<InviteUsed>()?.define::<TwoFactor>()?.define::<Recovery>()?.define::<PasswordLink>()?;
+    let models = haplak_mail::models(models)?.define::<User>()?.define::<AuthSettings>()?.define::<InviteUsed>()?.define::<TwoFactor>()?.define::<RecoveryCode>()?.define::<Recovery>()?.define::<PasswordLink>()?;
     Ok(models.reads_older::<InviteUsed>())
 }
 

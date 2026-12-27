@@ -8,7 +8,7 @@ use std::process::Command;
 /// succeeded, for a config file holding `config`.
 fn show(name: &str, config: &str, flags: &[&str]) -> (bool, String) {
     let dir = std::env::temp_dir()
-        .join(format!("ch19-settings-{name}-{}", std::process::id()));
+        .join(format!("ch22-settings-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("n0.json");
     std::fs::write(&file, config).unwrap();

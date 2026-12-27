@@ -17,7 +17,8 @@ const PASSWORD: &str = "correct horse battery";
 /// The code an authenticator app shows for the next 30 seconds: the
 /// current one was spent setting it up.
 fn next_code(secret: &str) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let step = totp::step(now.unwrap().as_secs()) + 1;
     totp::code(&totp::from_base32(secret).unwrap(), step)
 }
@@ -26,7 +27,7 @@ fn next_code(secret: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn admins_log_in_with_a_code() {
     let cluster =
-        haplak::testing::cluster("ch21-codes", 3, app, shop::router).await;
+        haplak::testing::cluster("ch22-codes", 3, app, shop::router).await;
     let addr = cluster.addr(0);
     let carol = common::customer(&cluster, 0, "carol").await;
     let db = &cluster.nodes[0].context.db;

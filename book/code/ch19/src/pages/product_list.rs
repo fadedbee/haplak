@@ -1,5 +1,6 @@
 //! Everything the shop sells, cheapest first: the first few, and more each
-//! time the visitor asks, kept up to date as products change on any node.
+//! time the visitor asks, with how many are left to buy, kept up to date as
+//! products and baskets change on any node.
 
 use super::unavailable;
 use crate::App;
@@ -7,7 +8,7 @@ use crate::admin::is_admin;
 use crate::components::ProductCard;
 use crate::core::pages::PAGE;
 use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::models::{ProductIndex, Stock};
 use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;
@@ -19,7 +20,7 @@ const MOST: usize = 200;
 #[derive(haplak::Template)]
 #[template("product_list.heex")]
 pub struct ProductList {
-    products: Vec<Product>,
+    products: Vec<Stock>,
     /// How many the visitor has asked to see, and whether there are more.
     shown: usize,
     more: bool,
@@ -39,7 +40,7 @@ impl LiveView<App> for ProductList {
         ctx.set_title(ctx.t(&msg!("app-products-title")));
         let db = ctx.state().db.clone();
         if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = db.watch::<Product>(..)
+            && let Ok(watch) = db.watch::<Stock>(..)
         {
             watch.forward(move |_| mailbox.send(Changed).is_ok());
         }
@@ -86,7 +87,8 @@ impl ProductList {
     async fn reload(&mut self, db: &Arc<Database>) {
         let want = self.shown + 1;
         let read = db.read_async(Freshness::Local, move |tx| {
-            tx.first_n_by(ProductIndex::on_sale, .., want)
+            let rows = tx.first_n_by(ProductIndex::on_sale, .., want)?;
+            tx.views::<Stock>(rows)
         });
         if let Ok(mut rows) = read.await.map_err(unavailable) {
             self.more = rows.len() > self.shown;

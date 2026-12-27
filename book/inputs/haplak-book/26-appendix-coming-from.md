@@ -7,28 +7,30 @@ deep.
 ## The Familiar Parts
 
 | You know | Rails | Django | Phoenix | Haplak |
-|---|---|---|---|---|
+|------------------|------------------|--------------------|-------------------|-------------------------|
 | A new project | `rails new` | `django-admin startproject` | `mix phx.new` | `haplak new` (Chapter 2) |
 | The dev server | `bin/rails server` | `manage.py runserver` | `mix phx.server` | `./run.sh`, three nodes (Chapters 2, 4) |
 | Routes | `config/routes.rb` | `urls.py` | `router.ex` | `haplak::routes!` and the router (Chapter 2) |
 | Pages | controllers and views | views and templates | LiveViews | `LiveView` structs (Chapter 2) |
 | Templates | ERB | Django templates | HEEx | `.heex`, checked when the crate builds (Chapter 2) |
-| Components | partials, ViewComponent | `{% include %}`, inclusion tags | function components | `<.name>` components, as structs (Chapter 16) |
+| Components | partials, View&shy;Component | `{% include %}`, inclusion tags | function components | `<.name>` components, as structs (Chapter 16) |
 | Forms and validation | form helpers, model validations | `forms.Form` | changesets | `FormData` and the form's checks, live (Chapter 5) |
 | Models | Active Record | the ORM | Ecto schemas | `#[haplak::model]` structs (Chapter 3) |
 | Queries | `where`, scopes | querysets | `Ecto.Query` | `get`, `range` and `range_by` on keys and indexes (Chapters 3, 11) |
 | The newest, `LIMIT`, counts | `order(..).limit(20)`, `count` | `order_by(..)[:20]`, `count()` | `limit`, `Repo.aggregate` | `last_n_by`, `first_n_by`, `count`, `count_by` (Chapter 11) |
-| Totals and averages (`SUM`, `GROUP BY`) | `sum`, `group(..).sum` | `aggregate(Sum(..))`, `annotate` | `Repo.aggregate`, `group_by` | `#[sum]` and `#[sum(by = index)]` on a field, read with `sum`, `sum_by` and `sums_by`; an average is a sum over `count_by` (Chapter 11) |
-| The smallest and largest (`MIN`, `MAX`) | `minimum`, `maximum` | `aggregate(Min(..))` | `Repo.aggregate(.., :min)` | `min_by`, `max_by` on an index, or `first_by`, `last_by` for the row (Chapter 11) |
-| The next page, by key | a gem (`pagy`) | `CursorPagination` in REST framework | a library (`paginator`) | `after` and `before` on an index (Chapter 11) |
+| Totals and averages (`SUM`, `GROUP BY`) | `sum`, `group(..).sum` | `aggregate(Sum(..))`, `annotate` | `Repo.aggregate`, `group_by` | `#[sum]` and `#[sum(by = index)]` on a field, read with `sum`, `sum_by` and `sums_by`; an average is a sum over `count_by` (Chapter 11), and `GROUP BY` in `query!` reads the same totals (Appendix G) |
+| The smallest and largest (`MIN`, `MAX`) | `minimum`, `maximum` | `aggregate(Min(..))` | `Repo.aggregate(.., :min)` | `min_by`, `max_by` on an index, or `first_by`, `last_by` for the row (Chapter 11); `MIN` and `MAX` in `query!` (Appendix G) |
+| The next page, by key | a gem (`pagy`) | REST framework's cursor pagination | a library (`paginator`) | `after` and `before` on an index (Chapter 11) |
 | Indexes over several columns, partial ones | `add_index` | `Meta.indexes` | `create index` | `index(fields(a, b))`, `index(name = "..", by = function)` on the model (Chapter 11) |
-| Deleting what belongs to a row | `dependent: :destroy` | `on_delete=CASCADE` | `on_delete: :delete_all` | `#[reference(on_delete = "cascade")]` (Chapter 13) |
+| Deleting what belongs to a row | `dependent: :destroy` | `on_delete=CASCADE` | `on_delete: :delete_all` | `#[reference(on_delete = "cascade")]` (Chapters 6, 13) |
+| A row with worked-out columns (a view) | a SQL view, a gem (`scenic`) | `annotate` | `select_merge` | a `db_view` struct, read by key, by index or in a query, and watched (Chapter 6) |
+| A rule about the data (`CHECK`) | a check constraint | `Meta` constraints | a check constraint | `#[at_least(..)]`, which can compare a field with a total of another table's rows (Chapter 6) |
 | Looking at the data | `rails console`, `dbconsole` | `manage.py shell`, the admin | `iex -S mix` | `shop console`, and the data pages for admins (Chapters 3, 22) |
 | Associations | `belongs_to`, `has_many` | `ForeignKey` | `belongs_to`, `has_many` | a `Ref<M>` field, checked by the database, followed with `tx.follow`; `tx.belonging_to::<B>(&row)` for the other direction (Chapters 6, 8, 9, 13) |
 | Ids | `id` column | `AutoField` | `id` column (`:id`) | an `id` field you write, `#[primary_key(serial)]`, and `tx.insert_serial` (Chapter 3) |
-| Transactions | `transaction do` | `atomic()` | `Repo.transaction` | `db.write(\|tx\| ..)` (Chapter 3) |
+| Transactions | `transaction do` | `atomic()` | `Repo.transaction` | `db.write(..)` (Chapter 3) |
 | Migrations | `db/migrate` | `migrations/` | `priv/repo/migrations` | a new model version and `migrate_from` (Chapter 14) |
-| Seeds | `db/seeds.rb` | fixtures | `seeds.exs` | the router fills an empty catalogue (Chapter 3) |
+| Seeds | `db/seeds.rb` | fixtures | `seeds.exs` | `App::on_start` work that fills an empty catalogue (Chapter 3) |
 | Users and logging in | Devise, `has_secure_password` | `django.contrib.auth` | `phx.gen.auth` | haplak-auth (Chapters 7, 8, 13) |
 | Two-factor login | `devise-two-factor`, `rotp` | `django-otp`, `django-two-factor-auth` | `nimble_totp` | haplak's `auth-totp` feature, and `admins_need_2fa` (Chapter 21) |
 | Background jobs | Active Job, Sidekiq | Celery | Oban | a row with a `#[deadline]`, handed to a function when its time passes (Chapter 10) |
@@ -50,11 +52,13 @@ a new app, and you write the rest.
 ### There's no database server
 
 The database is inside the app, and every node holds a full copy (Chapter 3). There's no
-connection pool, no SQL, and no N+1 queries, since reading a row is a lookup in memory or on
-local disk. But there's also no ad hoc query language: you read by primary key, by a secondary
-key you declared (an index), or by scanning a range of either, and anything else you compute
-in Rust (Chapter 11). For reports and analysis, export to PostgreSQL (Chapter 15, Appendix D)
-and use SQL there.
+connection pool, and no N+1 queries to fear, since reading a row is a lookup in memory or on
+local disk. But there are no ad hoc queries: you read by primary key, by a secondary key you
+declared (an index), or by scanning a range of either, and anything else you compute in Rust
+(Chapter 11). If you think in SQL, type the query into the console's `rust` command, and it
+writes those reads for you (Chapter 11); or keep the SQL in your code, with `query!`, which
+compiles it to the same reads (Appendix G). For reports and analysis, export to PostgreSQL
+(Chapter 15, Appendix D) and use SQL there.
 
 Models have surrogate keys here too, but no `id` appears by itself: you write the field. A
 table's `id` column (MariaDB's `AUTO_INCREMENT`, PostgreSQL's `SERIAL` or identity column) is
@@ -79,10 +83,10 @@ Design pages that write once per action, not once per keystroke.
 
 ### A job is a row with a deadline
 
-There's no separate job queue or worker. A row says when something should be done to it, in a
-field marked `#[deadline]`, and once that time passes the database hands the row to a function
-of yours, in a transaction, on one node. If that node dies, another does it. A scheduled task is
-a row whose function moves its deadline to the next time (Chapter 10).
+There's no separate job queue or worker. A row says when something should be done to it, in
+a field marked `#[deadline]`, and once that time passes the database hands the row to a
+function of yours, in a transaction, on one node. If that node dies, another does it. A
+scheduled task is a row whose function moves its deadline to the next time (Chapter 10).
 
 ### No uniqueness by luck
 
@@ -99,19 +103,30 @@ A field that names another table's row is a `Ref<Product>` or a `Ref<User>`, not
 (Chapter 6). It's stored as the key, but the compiler knows which table it names, so
 following it can't reach the wrong table: something no `belongs_to` or `ForeignKey` stops
 before the code runs. And it's checked by default: every node refuses a transaction that
-would leave it naming a row that's gone, wherever it is in the row, even in a list of
-structs. So `tx.follow(&line.product)` gives the product, not an `Option`. In Rails, Django
+would leave it naming a row that's gone. So `tx.follow(&line.product)` gives the product, not
+an `Option`. In Rails, Django
 and Ecto the model's association and the database's constraint are two things, and the
 constraint is a migration you have to remember to write.
 
-There's no `has_many` to declare either: `tx.belonging_to::<Basket>(&product)` finds the rows
-naming a row, through the one field that links them, found from the types (or `all_by`, on
-the field you mean, when there are two).
+There's no `has_many` to declare either: `tx.belonging_to::<OrderLine>(&order)` finds the
+rows naming a row, through the one field that links them, found from the types (or `all_by`,
+on the field you mean, when there are two).
 
-Removing a row a `Ref` names is refused (`RESTRICT`), and an `Option<Ref>` at the top of a
-row is set to `None` instead (`SET NULL`). There's no `CASCADE`: code that removes a row
-removes the rows that depend on it, in the same transaction. A reference that should
-outlive its row is an `Id<M>`, which nothing checks: following it gives an `Option`.
+Removing a row a `Ref` names is refused (`RESTRICT`), and an `Option<Ref>` is set to `None`
+instead (`SET NULL`). A `Ref` marked `on_delete = "cascade"` takes its row with it
+(`CASCADE`), as deleting a basket deletes its lines: Rails' `dependent: :destroy` does that
+by loading the rows and running their callbacks, but here it's the database's, so no code
+can forget it, and there are no callbacks. A reference that should outlive its row is an
+`Id<M>`, which nothing checks: following it gives an `Option`.
+
+### A list is a table
+
+Nothing stops a model having a `Vec` of structs for a field, as a `jsonb` column would hold,
+and coming from `accepts_nested_attributes_for` or embedded schemas you may reach for one.
+The shop never does: a basket's lines are rows, keyed by the basket and the product. That's
+what lets the database add them up, check their products and delete them with their basket,
+and it costs less than it does elsewhere, since reading a basket's lines is one range of
+local rows, not a query to a server. Appendix H says when a list in a row would do.
 
 ### Coming from Phoenix in particular
 

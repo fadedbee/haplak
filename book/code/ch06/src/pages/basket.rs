@@ -6,8 +6,8 @@ use crate::App;
 use crate::baskets;
 use crate::core::basket::{SESSION_KEY, total};
 use crate::core::paths;
-use crate::models::Basket;
-use haplak::db::Database;
+use crate::models::{Basket, BasketLine};
+use haplak::db::{Database, Id};
 use haplak::prelude::*;
 use haplak::view::Money;
 use std::any::Any;
@@ -44,10 +44,12 @@ impl LiveView<App> for BasketPage {
         ctx.set_title(ctx.t(&msg!("app-basket-title")));
         let id = ctx.session().get(SESSION_KEY).cloned(); // <1>
         let db = ctx.state().db.clone();
-        if let (Some(id), Some(mailbox)) = (&id, ctx.mailbox())
-            && let Ok(watch) = db.watch::<Basket>(id.clone()..=id.clone())
-        {
-            watch.forward(move |_| mailbox.send(Changed).is_ok());
+        if let (Some(id), Some(mailbox)) = (&id, ctx.mailbox()) {
+            let basket = Id::<Basket>::new(id.clone()); // <2>
+            let lines = db.watch_belonging_to::<BasketLine>(&basket); // <3>
+            if let Ok(watch) = lines {
+                watch.forward(move |_| mailbox.send(Changed).is_ok());
+            }
         }
         let (lines, total) = shown(&db, id.clone()).await?;
         Ok(BasketPage { id, lines, total })
@@ -98,11 +100,9 @@ async fn shown(
 ) -> Result<(Vec<Shown>, Money), Refusal> {
     let read = db.read_async(Freshness::Local, move |tx| {
         let Some(id) = id else { return Ok(Vec::new()) };
-        let Some(basket) = tx.get::<Basket, _>(&id)? else {
-            return Ok(Vec::new());
-        };
+        let basket = Id::<Basket>::new(id);
         let mut lines = Vec::new();
-        for line in basket.lines {
+        for line in tx.belonging_to::<BasketLine>(&basket)? {
             let product = tx.follow(&line.product)?;
             lines.push((product, line.quantity));
         }

@@ -1,14 +1,14 @@
 //! The admins' stock page: every product, the fewest in stock first, with
 //! how many have been sold, stock taking, and discontinuing a product (or
-//! bringing it back); kept up to date as stock changes, and orders are
-//! placed, on any node.
+//! bringing it back); and the last week's takings. Kept up to date as stock
+//! changes, and orders are placed, on any node.
 
 use super::unavailable;
 use crate::App;
 use crate::core::paths;
 use crate::core::stock::{self, LOW, fewest_first};
-use crate::models::{Basket, Order, OrderSum, Product, ProductIndex};
-use haplak::db::{Database, Date, Error, Tx};
+use crate::models::{Order, OrderSum, Product, ProductIndex, Stock};
+use haplak::db::{Database, Date, Error};
 use haplak::prelude::*;
 use haplak::view::Money;
 use std::any::Any;
@@ -17,19 +17,19 @@ use std::time::Duration;
 
 #[derive(haplak::Template)]
 #[template("stock.heex")]
-pub struct Stock {
-    /// Every product, with how many of it have been sold.
-    products: Vec<(Product, u32)>,
+pub struct StockPage {
+    products: Vec<Stock>,
     /// Each day's takings, in pence, over the last week: only days with
     /// orders.
     takings: Vec<(Date, u128)>,
 }
 
-/// A letter to the page: some product, or order, has changed.
+/// A letter to the page: some product has changed, or how many of one
+/// baskets hold, or an order has been placed.
 struct Changed;
 
 #[haplak::async_trait]
-impl LiveView<App> for Stock {
+impl LiveView<App> for StockPage {
     // ANCHOR: mount
     async fn mount(
         ctx: &mut LiveContext<App>,
@@ -38,7 +38,7 @@ impl LiveView<App> for Stock {
         ctx.set_title(ctx.t(&msg!("app-stock-title")));
         let db = ctx.state().db.clone();
         if let Some(mailbox) = ctx.mailbox()
-            && let Ok(products) = db.watch::<Product>(..)
+            && let Ok(products) = db.watch::<Stock>(..)
             && let Ok(orders) = db.watch::<Order>(..)
         {
             let to_orders = mailbox.clone();
@@ -47,7 +47,7 @@ impl LiveView<App> for Stock {
         }
         let products = listed(&db).await.map_err(unavailable)?;
         let takings = last_week(&db).await.map_err(unavailable)?;
-        Ok(Stock { products, takings })
+        Ok(StockPage { products, takings })
     }
     // ANCHOR_END: mount
 
@@ -86,6 +86,10 @@ impl LiveView<App> for Stock {
         match changed {
             Ok(_) => {} // the watch redraws the page
             Err(Error::Refused(why)) => ctx.put_flash("error", why),
+            Err(Error::BelowSum { .. }) => {
+                let held = msg!("app-stock-held"); // <1>
+                ctx.put_flash("error", held);
+            }
             Err(_) => {
                 let not_changed = msg!("app-not-changed");
                 ctx.put_flash("error", not_changed);
@@ -99,8 +103,8 @@ impl LiveView<App> for Stock {
     }
 }
 
-/// Changes a product's stock by `by`: never below none, and never above
-/// none while it's discontinued.
+/// Changes a product's stock by `by`: never below what baskets hold (the
+/// database sees to that), and never above none while it's discontinued.
 async fn adjust(db: &Arc<Database>, id: u64, by: i32) -> Result<(), Error> {
     db.write_async(move |tx| {
         let found = tx.get::<Product, _>(&id)?;
@@ -126,7 +130,7 @@ async fn adjust(db: &Arc<Database>, id: u64, by: i32) -> Result<(), Error> {
 }
 
 // ANCHOR: discontinue
-/// Discontinues a product, if none is left anywhere; or brings it back.
+/// Discontinues a product, if the shop has none left; or brings it back.
 async fn discontinue(
     db: &Arc<Database>,
     id: u64,
@@ -139,64 +143,41 @@ async fn discontinue(
             return Err(Error::Refused(missing));
         };
         if discontinued {
-            let held = tx.belonging_to::<Basket>(&product)?; // <1>
-            stock::can_discontinue(product.stock, held.len()) // <2>
+            stock::can_discontinue(product.stock) // <1>
                 .map_err(Error::Refused)?;
         }
-        let old = product.clone();
         product.discontinued = discontinued;
-        tx.update(product.clone())?; // <3>
-        crate::search::reindex(tx, &old, &product)
+        tx.update(product.clone())?; // <2>
+        crate::search::index(tx, &product)
     })
     .await?;
     Ok(())
 }
 // ANCHOR_END: discontinue
 
-/// Every product, the fewest in stock first, with how many have been sold,
-/// as this node has them.
 // ANCHOR: listed
-async fn listed(db: &Arc<Database>) -> Result<Vec<(Product, u32)>, Error> {
+/// Every product, the fewest in stock first, as this node has them.
+async fn listed(db: &Arc<Database>) -> Result<Vec<Stock>, Error> {
     let read = db.read_async(Freshness::Local, |tx| {
-        let products = match tx.range_by(ProductIndex::stock, ..) {
+        match tx.range_by(ProductIndex::stock, ..) {
             // While a migration builds the index, read them all.
             Err(Error::IndexBuilding { .. }) => {
-                let mut products = tx.all::<Product>()?; // <2>
+                let mut products = tx.range::<Stock>(..)?; // <2>
                 fewest_first(&mut products);
-                products
+                Ok(products)
             }
-            found => found?, // <1>
-        };
-        with_sold(tx, products) // <3>
+            found => tx.views::<Stock>(found?), // <1>
+        }
     });
     read.await
 }
 // ANCHOR_END: listed
 
-// ANCHOR: sold
-/// Each product, with how many of it the orders hold: found through the
-/// orders' index of their lines' products, not by reading every order.
-fn with_sold(
-    tx: &mut Tx<'_>,
-    products: Vec<Product>,
-) -> Result<Vec<(Product, u32)>, Error> {
-    let mut listed = Vec::with_capacity(products.len());
-    for product in products {
-        let orders = tx.belonging_to::<Order>(&product)?; // <1>
-        let sold = stock::sold(product.id, &orders); // <2>
-        listed.push((product, sold));
-    }
-    Ok(listed)
-}
-// ANCHOR_END: sold
-
 // ANCHOR: takings
 /// Each day's takings over the last week, the earliest first, as this node
 /// has them: totals the database keeps as orders are written, so no order
 /// is read.
-async fn last_week(
-    db: &Arc<Database>,
-) -> Result<Vec<(Date, u128)>, Error> {
+async fn last_week(db: &Arc<Database>) -> Result<Vec<(Date, u128)>, Error> {
     let six_days = Duration::from_secs(6 * 24 * 60 * 60);
     let from = (db.now() - six_days).date();
     db.read_async(Freshness::Local, move |tx| {

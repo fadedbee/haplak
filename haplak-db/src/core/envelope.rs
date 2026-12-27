@@ -7,15 +7,16 @@
 //! It is JSON, so haplak-consensus's log (`log/*.jsonl`) stays readable:
 //!
 //! ```json
-//! {"format":6,
+//! {"format":7,
 //!  "reads":[{"get":{"model":1,"key":"0000002a","version":17}}],
-//!  "writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"},
+//!  "writes":[{"put":{"model":1,"key":"0000002a","value":{"json":{"n":3}},
 //!                    "indexes":[{"index":"tag","key":"07"}]}}]}
 //! ```
 //!
-//! A value travels as its exact bytes (a JSON model's as a JSON *string*, a postcard
-//! model's as base64), and is stored as it came: parsing and serialising it again could
-//! give different bytes on nodes with different serde_json versions or features.
+//! A value travels as its exact bytes (a JSON model's as the JSON itself, a postcard model's
+//! as base64), and is stored as it came: parsing and serialising it again could give
+//! different bytes on nodes with different serde_json versions or features, so a JSON value
+//! is read back as the text it was written as ([`serde_json::value::RawValue`]).
 //!
 //! The one exception is a time that is only known once the transaction is decided (an
 //! [`crate::AgreedTime`]): a write says where in its value and keys those are ([`Stamps`]),
@@ -34,7 +35,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// The envelope format this code writes and applies. The rules for validating and
 /// applying are a protocol: a node meeting another format stops rather than guess.
 /// (Formats before this were earlier versions': see [`crate::STARTS_AFRESH`].)
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 /// The most entries an [`Read::Edge`] records: a longer limited scan is recorded as a
 /// [`Read::Scan`], as is every whole one.
@@ -44,13 +45,50 @@ pub const EDGE_LIMIT: usize = 100;
 pub type TableId = u32;
 
 /// A row's value, as the bytes its model's encoding produced.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
-    /// A JSON model's value: the JSON text, exactly as serialised.
+    /// A JSON model's value: the JSON text, exactly as serialised. In the envelope, it is
+    /// that JSON (`{"json":{"n":3}}`), read back as exactly this text.
     Json(String),
     /// A postcard model's value, base64 in the envelope.
+    Postcard(Vec<u8>),
+}
+
+/// A [`Value`] as the envelope writes it.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WireOut<'a> {
+    Json(&'a serde_json::value::RawValue),
+    Postcard(#[serde(with = "b64")] &'a [u8]),
+}
+
+/// A [`Value`] as the envelope reads it.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireIn {
+    Json(Box<serde_json::value::RawValue>),
     Postcard(#[serde(with = "b64")] Vec<u8>),
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Value::Json(text) => {
+                let raw = serde_json::from_str(text).map_err(|e| serde::ser::Error::custom(format!("a JSON value that isn't JSON ({e}): {text}")))?;
+                WireOut::Json(raw).serialize(s)
+            }
+            Value::Postcard(bytes) => WireOut::Postcard(bytes).serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+        Ok(match WireIn::deserialize(d)? {
+            WireIn::Json(raw) => Value::Json(Box::<str>::from(raw).into_string()),
+            WireIn::Postcard(bytes) => Value::Postcard(bytes),
+        })
+    }
 }
 
 impl Value {
@@ -65,8 +103,8 @@ impl Value {
 mod b64 {
     use super::*;
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(bytes))
+    pub fn serialize<S: Serializer, B: AsRef<[u8]>>(bytes: &B, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes.as_ref()))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
@@ -105,13 +143,45 @@ impl KeyRange {
         let join = |k: Key| Key([prefix, k.as_bytes()].concat());
         // Past every key with the prefix: the prefix, its last byte that can be made one larger
         // made so, and the rest dropped (all `ff`, or empty: nothing is past them).
-        let past = || {
-            let last = prefix.iter().rposition(|&b| b != 0xff)?;
-            let mut end = prefix[..=last].to_vec();
-            end[last] += 1;
-            Some(Key(end))
-        };
+        let past = || KeyRange::past(prefix);
         KeyRange { from: self.from.map(join).or_else(|| (!prefix.is_empty()).then(|| Key(prefix.to_vec()))), to: self.to.map(join).or_else(past) }
+    }
+
+    /// Past every key that starts with `prefix` (`None`: nothing is, as it is empty or all
+    /// `ff`): the end of an index's keys whose first fields are fixed.
+    pub fn past(prefix: &[u8]) -> Option<Key> {
+        let last = prefix.iter().rposition(|&b| b != 0xff)?;
+        let mut end = prefix[..=last].to_vec();
+        end[last] += 1;
+        Some(Key(end))
+    }
+
+    /// What is left of it after key `k`: where the next page of a scan in key order starts.
+    pub fn after_key(&self, k: &Key) -> KeyRange {
+        let mut next = k.0.clone();
+        next.push(0);
+        KeyRange { from: self.from.clone().max(Some(Key(next))), to: self.to.clone() }
+    }
+
+    /// What is left of it from key `k` on (`k` included).
+    pub fn from_key(&self, k: &Key) -> KeyRange {
+        KeyRange { from: self.from.clone().max(Some(k.clone())), to: self.to.clone() }
+    }
+
+    /// What is left of it up to key `k` (`k` included).
+    pub fn through_key(&self, k: &Key) -> KeyRange {
+        let mut end = k.0.clone();
+        end.push(0);
+        self.before_key(&Key(end))
+    }
+
+    /// What is left of it before key `k`: where the next page of a scan from the end starts.
+    pub fn before_key(&self, k: &Key) -> KeyRange {
+        let to = match &self.to {
+            Some(to) => to.clone().min(k.clone()),
+            None => k.clone(),
+        };
+        KeyRange { from: self.from.clone(), to: Some(to) }
     }
 
     /// Whether it ends before it starts, or as it does.
@@ -177,6 +247,39 @@ impl EntryRange {
     /// Whether the entry `(key, primary)` comes after it ends.
     pub fn ends_before(&self, key: &[u8], primary: &[u8]) -> bool {
         self.keys.to.as_ref().is_some_and(|t| key >= t.as_bytes()) || self.to.as_ref().is_some_and(|(k, p)| (key, primary) >= (k.as_bytes(), p.as_bytes()))
+    }
+
+    /// What is left of it after the entry `(key, primary)`: where the next page of a scan in
+    /// the index's order starts.
+    pub fn after_entry(&self, key: &Key, primary: &Key) -> EntryRange {
+        let mut next = primary.0.clone();
+        next.push(0);
+        let from = self.from.clone().max(Some((key.clone(), Key(next))));
+        EntryRange::new(self.keys.clone(), from, self.to.clone())
+    }
+
+    /// What is left of it from the entry `(key, primary)` on (that entry included).
+    pub fn from_entry(&self, key: &Key, primary: &Key) -> EntryRange {
+        let from = self.from.clone().max(Some((key.clone(), primary.clone())));
+        EntryRange::new(self.keys.clone(), from, self.to.clone())
+    }
+
+    /// What is left of it up to the entry `(key, primary)` (that entry included).
+    pub fn through_entry(&self, key: &Key, primary: &Key) -> EntryRange {
+        let mut next = primary.0.clone();
+        next.push(0);
+        self.before_entry(key, &Key(next))
+    }
+
+    /// What is left of it before the entry `(key, primary)`: where the next page of a scan
+    /// from the end starts.
+    pub fn before_entry(&self, key: &Key, primary: &Key) -> EntryRange {
+        let end = (key.clone(), primary.clone());
+        let to = Some(match &self.to {
+            Some(to) => to.clone().min(end),
+            None => end,
+        });
+        EntryRange::new(self.keys.clone(), self.from.clone(), to)
     }
 
     pub fn contains(&self, key: &Key, primary: &Key) -> bool {
@@ -409,8 +512,18 @@ impl Envelope {
     }
 
     /// The JSON text for one haplak-consensus command.
+    ///
+    /// # Panics
+    ///
+    /// If a JSON value isn't JSON, which a model's encoding never gives: see
+    /// [`Envelope::try_encode`], for one that byte-level code made.
     pub fn encode(&self) -> String {
-        serde_json::to_string(self).expect("an envelope always serialises")
+        self.try_encode().expect("an envelope's JSON values are JSON")
+    }
+
+    /// As [`Envelope::encode`], or why it can't be: a JSON value that isn't JSON.
+    pub fn try_encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
     }
 
     pub fn decode(text: &str) -> Result<Envelope, DecodeError> {
@@ -478,9 +591,21 @@ mod tests {
         let e = sample();
         let text = e.encode();
         assert_eq!(Envelope::decode(&text), Ok(e));
-        // `1.0` stays `1.0`: the value is a string, never re-serialised.
-        assert!(text.contains(r#"{\"n\":3,\"x\":1.0}"#), "{text}");
+        // `1.0` stays `1.0`: the value is written as it came, never re-serialised.
+        assert!(text.contains(r#""value":{"json":{"n":3,"x":1.0}}"#), "{text}");
         assert!(text.contains(r#""postcard":"AAH/""#), "{text}");
+        // And is read back as the text it was written as: spaces, escapes, key order and all.
+        for json in [r#"{ "b" : 1 ,"a":"\u00e9\n" }"#, r#""a string""#, "[1,2.50,null]", "-0", "1e3"] {
+            let e = Envelope::new(vec![], vec![Write::Put { model: 1, key: 1u8.to_key(), value: Value::Json(json.into()), indexes: vec![], model_version: 1, items: vec![], stamps: Stamps::default(), sums: Default::default() }]);
+            let back = Envelope::decode(&e.encode()).unwrap();
+            assert!(matches!(&back.writes[0], Write::Put { value: Value::Json(v), .. } if v == json), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_json_value_that_isnt_json_cant_be_encoded() {
+        let e = Envelope::new(vec![], vec![Write::Put { model: 1, key: 1u8.to_key(), value: Value::Json("{nope".into()), indexes: vec![], model_version: 1, items: vec![], stamps: Stamps::default(), sums: Default::default() }]);
+        assert!(e.try_encode().unwrap_err().contains("a JSON value that isn't JSON"));
     }
 
     #[test]
@@ -491,27 +616,30 @@ mod tests {
         );
         assert_eq!(
             e.encode(),
-            r#"{"format":6,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":"{\"n\":3}"}}}]}"#
+            r#"{"format":7,"reads":[{"get":{"model":1,"key":"0000002a","version":17}}],"writes":[{"put":{"model":1,"key":"0000002a","value":{"json":{"n":3}}}}]}"#
         );
         let schema = crate::core::schema::Schema::new().model(1, "Item", 2, &[("tag", false)]);
         assert_eq!(
             Envelope::define(schema.models).encode(),
-            r#"{"format":6,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
+            r#"{"format":7,"define":{"1":{"name":"Item","version":2,"encoding":"json","indexes":{"tag":{"unique":false}}}}}"#
         );
     }
 
     #[test]
     fn other_formats_stop_the_node_and_anything_else_is_malformed() {
-        assert_eq!(Envelope::decode(r#"{"format":7,"writes":[]}"#), Err(DecodeError::UnknownFormat(7)));
-        assert_eq!(Envelope::decode(r#"{"format":6}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
-        // Earlier versions' formats are refused, whatever is in them.
-        for old in [r#"{"format":1}"#, r#"{"format":2,"writes":[]}"#, r#"{"format":5,"writes":[]}"#, r#"{"format":1,"extra":1}"#] {
-            assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=5))), "{old}");
+        assert_eq!(Envelope::decode(r#"{"format":8,"writes":[]}"#), Err(DecodeError::UnknownFormat(8)));
+        assert_eq!(Envelope::decode(r#"{"format":7}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
+        // Earlier versions' formats are refused, whatever is in them: format 6's values were
+        // JSON strings.
+        let six = r#"{"format":6,"writes":[{"put":{"model":1,"key":"01","value":{"json":"{\"n\":3}"}}}]}"#;
+        for old in [r#"{"format":1}"#, r#"{"format":2,"writes":[]}"#, r#"{"format":5,"writes":[]}"#, r#"{"format":1,"extra":1}"#, six] {
+            assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=6))), "{old}");
         }
         // A newer format may have fields this code doesn't know: still "unknown", not "malformed".
         assert_eq!(Envelope::decode(r#"{"format":9,"writes":[],"new":true}"#), Err(DecodeError::UnknownFormat(9)));
-        for bad in ["hello", "{}", r#"{"format":6,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
-                    r#"{"format":6,"writes":[{"put":{"model":1,"key":"zz","value":{"json":"1"}}}]}"#] {
+        for bad in ["hello", "{}", r#"{"format":7,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
+                    r#"{"format":7,"writes":[{"put":{"model":1,"key":"zz","value":{"json":1}}}]}"#,
+                    r#"{"format":7,"writes":[{"put":{"model":1,"key":"01","value":{"json":}}}]}"#] {
             assert!(matches!(Envelope::decode(bad), Err(DecodeError::Malformed(_))), "{bad}");
         }
     }

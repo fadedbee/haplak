@@ -53,7 +53,8 @@ async fn discontinue_a_product() {
     let wait = Duration::from_secs(5);
     let this = [("product", product.as_str()), ("by", "-1")];
     page.click("adjust", &this).await.unwrap();
-    let none = page.wait_until(wait, |html| html.contains("Out of stock"));
+    let none =
+        page.wait_until(wait, |html| html.contains(">0 in the shop"));
     none.await.unwrap();
     page.click("discontinue", &this).await.unwrap();
     let done = page.wait_until(wait, |html| html.contains("Discontinued"));

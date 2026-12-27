@@ -90,6 +90,7 @@ haplak-data-help = Toutes les tables, telles que ce nœud les a. Ces pages ne fo
 haplak-data-table = Table
 haplak-data-rows = Lignes
 haplak-data-unknown = (absente de cette version de l'application)
+haplak-data-view = (une vue de { $model })
 haplak-data-all-tables = Toutes les tables
 haplak-data-back = Toute la table { $model }
 haplak-data-count = { $count ->
@@ -127,4 +128,8 @@ haplak-db-foreign-key-violation = Cela fait référence à un élément { $model
 haplak-db-referenced = Impossible de le supprimer : { $count ->
     [one] un élément { $model } y fait référence
    *[other] { $count } éléments { $model } y font référence
+}.
+haplak-db-below-sum = Il n'y en a pas assez : { $short ->
+    [one] il en manque un
+   *[other] il en manque { $short }
 }.

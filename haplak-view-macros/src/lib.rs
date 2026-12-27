@@ -200,7 +200,7 @@ impl VisitMut for Translate<'_> {
         for a in it {
             match a {
                 Expr::Assign(a) => match &*a.left {
-                    Expr::Path(n) if n.path.get_ident().is_some() => args.push((n.path.get_ident().unwrap().clone(), (*a.right).clone())),
+                    Expr::Path(n) if n.path.get_ident().is_some() => args.push((n.path.get_ident().unwrap().clone(), field_cloned(&a.right))),
                     _ => self.errors.push("t(...)'s arguments are `name = value`".into()),
                 },
                 _ => self.errors.push("t(...)'s arguments are `name = value`".into()),
@@ -220,6 +220,16 @@ impl VisitMut for Translate<'_> {
     }
 }
 
+/// A message argument that is one of the template's fields (`@node`, now `self.node`), cloned:
+/// rendering borrows the template, so a field that isn't `Copy` (a `String`) can't be moved
+/// into the message. Anything else is left as written.
+fn field_cloned(value: &Expr) -> Expr {
+    match value {
+        Expr::Field(f) if matches!(&*f.base, Expr::Path(p) if p.path.is_ident("self")) => syn::parse_quote! { ::core::clone::Clone::clone(&#f) },
+        other => other.clone(),
+    }
+}
+
 /// `#[derive(FormData)]`: `from_form(&mut Form) -> Option<Self>`; see the
 /// form_data module.
 #[proc_macro_derive(FormData, attributes(form))]
@@ -236,7 +246,11 @@ pub fn derive_template(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match derive(&input) {
         Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+        Err(e) => with_stand_in(e, &input, "Template", |rv| quote! {
+            fn render(&self, _: &#rv::Lang) -> #rv::Rendered {
+                ::core::unreachable!("the template didn't compile")
+            }
+        }),
     }
 }
 
@@ -252,8 +266,30 @@ pub fn derive_text_template(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match derive_text(&input) {
         Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
+        Err(e) => with_stand_in(e, &input, "TextTemplate", |rv| quote! {
+            fn render_text(&self, _: &#rv::Lang) -> ::std::string::String {
+                ::core::unreachable!("the template didn't compile")
+            }
+        }),
     }
+}
+
+/// A template's error, and a stand-in impl of the trait, so that each use of the struct
+/// doesn't add a second error ("the trait bound `Home: Template` is not satisfied") to the
+/// one that says what's wrong. The crate can't build, so the stand-in never runs. `method`
+/// writes the trait's method, given the crate's path.
+fn with_stand_in(e: syn::Error, input: &DeriveInput, trait_name: &str, method: impl FnOnce(&Tokens) -> Tokens) -> TokenStream {
+    let rv = krate();
+    let trait_name = syn::Ident::new(trait_name, Span::call_site());
+    let method = method(&rv);
+    let name = &input.ident;
+    let (ig, tg, wc) = input.generics.split_for_impl();
+    let error = e.to_compile_error();
+    quote! {
+        #error
+        impl #ig #rv::#trait_name for #name #tg #wc { #method }
+    }
+    .into()
 }
 
 /// A text template's parts: text, and `{expr}`s with where they start.
@@ -320,7 +356,7 @@ fn derive_text(input: &DeriveInput) -> syn::Result<Tokens> {
     let parts = text_parts(&src).map_err(|e| syn::Error::new(lit.span(), format!("{shown}:{e}")))?;
     let catalog = catalog::for_crate().map_err(|e| syn::Error::new(lit.span(), e))?;
     let strict = catalog.is_some() && !lit.value().starts_with("tests/") && !lit.value().starts_with("examples/");
-    let g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict };
+    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new() };
     let mut pushes = Vec::new();
     for p in &parts {
         match p {
@@ -329,8 +365,8 @@ fn derive_text(input: &DeriveInput) -> syn::Result<Tokens> {
                 pushes.push(quote! { out.push_str(#t); });
             }
             Node::Expr(src, pos) => {
-                let e = g.expr(src, pos)?;
-                pushes.push(quote! { out.push_str(&#rv::text_of(&(#e), lang)); });
+                let e = g.placed(src, pos)?;
+                pushes.push(quote! { out.push_str(&#rv::text_of(&#e, lang)); });
             }
             Node::Element(_) => unreachable!("text templates have no elements"),
         }
@@ -338,7 +374,9 @@ fn derive_text(input: &DeriveInput) -> syn::Result<Tokens> {
     let name = &input.ident;
     let (ig, tg, wc) = input.generics.split_for_impl();
     let path_str = path.to_string_lossy().to_string();
-    Ok(quote! {
+    let code = quote! {
+        // Generated: the template's own code is the person's, but not how it's laid out here.
+        #[allow(warnings, clippy::all, clippy::pedantic, clippy::nursery)]
         impl #ig #rv::TextTemplate for #name #tg #wc {
             fn render_text(&self, lang: &#rv::Lang) -> ::std::string::String {
                 // Rebuilds when the template changes.
@@ -349,7 +387,8 @@ fn derive_text(input: &DeriveInput) -> syn::Result<Tokens> {
                 out
             }
         }
-    })
+    };
+    generated(&name.to_string(), &g.lines, code, &path)
 }
 
 fn template_path(input: &DeriveInput) -> syn::Result<(LitStr, Span)> {
@@ -391,12 +430,14 @@ fn derive(input: &DeriveInput) -> syn::Result<Tokens> {
     let nodes = parse(src.trim_end()).map_err(|e| syn::Error::new(lit.span(), format!("{shown}:{e}")))?;
     let catalog = catalog::for_crate().map_err(|e| syn::Error::new(lit.span(), e))?;
     let strict = catalog.is_some() && !lit.value().starts_with("tests/") && !lit.value().starts_with("examples/");
-    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict };
+    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new() };
     let body = g.block(&nodes)?;
     let name = &input.ident;
     let (ig, tg, wc) = input.generics.split_for_impl();
     let path_str = path.to_string_lossy().to_string();
-    Ok(quote! {
+    let code = quote! {
+        // Generated: the template's own code is the person's, but not how it's laid out here.
+        #[allow(warnings, clippy::all, clippy::pedantic, clippy::nursery)]
         impl #ig #rv::Template for #name #tg #wc {
             fn render(&self, lang: &#rv::Lang) -> #rv::Rendered {
                 // Rebuilds when the template changes.
@@ -405,7 +446,67 @@ fn derive(input: &DeriveInput) -> syn::Result<Tokens> {
                 #body
             }
         }
-    })
+    };
+    generated(&name.to_string(), &g.lines, code, &path)
+}
+
+/// The placeholder [`Gen::place`] leaves for its `n`th line. (The `__` at the end keeps
+/// `__haplak_line_1__` from matching the start of `__haplak_line_10__`.)
+fn placeholder(n: usize) -> String {
+    format!("__haplak_line_{n}__")
+}
+
+/// A template's impl, `code`, with each of its `lines` in place of its placeholder.
+///
+/// Built by cargo, rustc is given `--out-dir` (a directory of its own for each crate it
+/// compiles), so the code is written to a file there, with each expression on a line of its
+/// own ending in a comment that gives its place in the template, and the derive expands to
+/// `include!` of the file. rustc then reports a mistake in an expression (a misspelt field,
+/// a wrong type) at that line, which shows the template's file, line and the expression as
+/// written. Without `--out-dir` (rust-analyzer's macro server, say), or if the file can't be
+/// written, the code is given inline, as tokens, and errors point at the derive.
+fn generated(name: &str, lines: &[Line], code: Tokens, template: &std::path::Path) -> syn::Result<Tokens> {
+    let mut text = code.to_string();
+    for (n, line) in lines.iter().enumerate() {
+        text = text.replace(&placeholder(n), &format!("\n{} // {}\n", line.code, line.place));
+    }
+    if let Some(path) = out_dir().and_then(|dir| write_generated(&dir, name, &text, template)) {
+        let path = path.to_string_lossy().to_string();
+        return Ok(quote! { include!(#path); });
+    }
+    text.parse().map_err(|e| syn::Error::new(Span::call_site(), format!("the template's generated code doesn't parse: {e}")))
+}
+
+/// Where rustc writes this crate's output, from its own arguments (a proc macro runs
+/// inside rustc), with `haplak-templates` beside it.
+fn out_dir() -> Option<std::path::PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    let deps = args.iter().position(|a| a == "--out-dir").and_then(|i| args.get(i + 1))?;
+    Some(std::path::Path::new(deps).parent()?.join("haplak-templates"))
+}
+
+/// Writes `text` to `<dir>/<name>-<hash>.rs`, unless that file already holds it. Written to
+/// a temporary name first, then renamed, so rustc never reads half a file.
+///
+/// The file is given the template's modification time. Cargo builds a crate again when a
+/// file it read is newer than the build's start, and this one is written during the build;
+/// but it changes only when the template (or haplak-view) does, which cargo already watches.
+fn write_generated(dir: &std::path::Path, name: &str, text: &str, template: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    let path = dir.join(format!("{name}-{:016x}.rs", h.finish()));
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Some(path);
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let tmp = dir.join(format!(".{name}-{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).ok()?;
+    if let Ok(time) = std::fs::metadata(template).and_then(|m| m.modified()) {
+        let _ = std::fs::File::options().write(true).open(&tmp).and_then(|f| f.set_modified(time));
+    }
+    std::fs::rename(&tmp, &path).ok()?;
+    Some(path)
 }
 
 /// One template's statics and slots, being built.
@@ -439,6 +540,15 @@ struct Gen {
     catalog: Option<std::sync::Arc<catalog::Catalog>>,
     /// Text must come from the catalogue.
     strict: bool,
+    /// Each expression (or `:let`) from the template, where it was, and its code: written
+    /// a line each by [`generated`], so that rustc's errors in them show the template's place.
+    lines: Vec<Line>,
+}
+
+/// One of a template's expressions, as [`Gen::placed`] left a placeholder for it.
+struct Line {
+    code: String,
+    place: String,
 }
 
 /// Whether text (outside tags) has words, rather than only spaces,
@@ -475,6 +585,21 @@ const READ_ATTRS: &[&str] = &["placeholder", "title", "alt", "aria-label", "labe
 impl Gen {
     fn error(&self, pos: &Pos, msg: impl std::fmt::Display) -> syn::Error {
         syn::Error::new(self.span, format!("{}:{pos}: {msg}", self.file))
+    }
+
+    /// The expression `{src}`, at `pos`, as a placeholder for [`generated`] to replace with
+    /// its code.
+    fn placed(&mut self, src: &str, pos: &Pos) -> syn::Result<Tokens> {
+        let e = self.expr(src, pos)?;
+        Ok(self.place(quote! { (#e) }, pos, src))
+    }
+
+    /// A placeholder for `code`, from `{src}` at `pos`.
+    fn place(&mut self, code: Tokens, pos: &Pos, src: &str) -> Tokens {
+        let id = placeholder(self.lines.len());
+        let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.lines.push(Line { code: code.to_string(), place: format!("{}:{pos} {{{src}}}", self.file) });
+        id.parse().expect("a placeholder is an identifier")
     }
 
     fn expr(&self, src: &str, pos: &Pos) -> syn::Result<Expr> {
@@ -523,7 +648,7 @@ impl Gen {
         match n {
             Node::Text(t) => b.text(t),
             Node::Expr(src, pos) => {
-                let e = self.expr(src, pos)?;
+                let e = self.placed(src, pos)?;
                 b.slot(quote! { #rv::ToDynamic::to_dynamic(&(#e), lang) });
             }
             Node::Element(el) => {
@@ -531,7 +656,7 @@ impl Gen {
                     let ts = self.for_element(el)?;
                     b.slot(ts);
                 } else if let Some((cond, pos)) = el.special(":if") {
-                    let cond = self.expr(cond, pos)?;
+                    let cond = self.placed(cond, pos)?;
                     let inner = self.element_block(el)?;
                     b.slot(quote! {
                         if #cond { #rv::Dynamic::Nested(#inner) } else { #rv::Dynamic::Text(::std::string::String::new()) }
@@ -566,12 +691,12 @@ impl Gen {
 
     /// `:let={f = @forms.get("deposit")}` → `let f = self.forms.get("deposit");`,
     /// which the element's attributes and children can use.
-    fn let_stmt(&self, el: &Element) -> syn::Result<Tokens> {
+    fn let_stmt(&mut self, el: &Element) -> syn::Result<Tokens> {
         let Some((src, pos)) = el.special(":let") else { return Ok(quote! {}) };
         let stmt = format!("let {};", assigns(src));
         let local: syn::Stmt = syn::parse_str(&stmt).map_err(|e| self.error(pos, format!("{e}: :let needs `name = expression`, not {{{src}}}")))?;
         match &local {
-            syn::Stmt::Local(l) if l.init.is_some() => Ok(quote! { #local }),
+            syn::Stmt::Local(l) if l.init.is_some() => Ok(self.place(quote! { #local }, pos, src)),
             _ => Err(self.error(pos, format!(":let needs `name = expression`, not {{{src}}}"))),
         }
     }
@@ -590,16 +715,17 @@ impl Gen {
             Expr::Field(_) | Expr::Path(_) => quote! { (&(#iter)).into_iter() },
             _ => quote! { (#iter) },
         };
+        let iter = self.place(iter, pos, iter_src);
         let filter = match el.special(":if") {
             Some((c, p)) => {
-                let c = self.expr(c, p)?;
+                let c = self.placed(c, p)?;
                 quote! { if !(#c) { continue; } }
             }
             None => quote! {},
         };
         let (keys_init, key_push, keys) = match el.special(":key") {
             Some((k, p)) => {
-                let k = self.expr(k, p)?;
+                let k = self.placed(k, p)?;
                 (
                     quote! { let mut __haplak_view_keys = ::std::vec::Vec::new(); },
                     quote! { __haplak_view_keys.push(::std::string::ToString::to_string(&(#k))); },
@@ -652,7 +778,7 @@ impl Gen {
                     }
                 }
                 Attr::Dynamic { name, expr, pos } => {
-                    let e = self.expr(expr, pos)?;
+                    let e = self.placed(expr, pos)?;
                     b.slot(quote! { #rv::AttrValue::attr(&(#e), #name) });
                 }
             }
@@ -679,9 +805,10 @@ impl Gen {
         if name == "input" {
             return self.input(el);
         }
+        if name == "navigate" || name == "patch" {
+            return self.link(el, name);
+        }
         let ty: syn::Path = match name {
-            "navigate" => syn::parse_quote!(#rv::Navigate),
-            "patch" => syn::parse_quote!(#rv::Patch),
             "form_problem" => syn::parse_quote!(#rv::FormProblem),
             "flash_group" => syn::parse_quote!(#rv::FlashGroup),
             "live_file_input" => syn::parse_quote!(#rv::LiveFileInput),
@@ -699,7 +826,7 @@ impl Gen {
                 Attr::Dynamic { name, .. } if name.starts_with(':') => {}
                 Attr::Dynamic { name, expr, pos } => {
                     let f = field(name).ok_or_else(|| self.error(pos, format!("{name:?} is not a field name")))?;
-                    let e = self.expr(expr, pos)?;
+                    let e = self.placed(expr, pos)?;
                     fields.push(quote! { #f: #e });
                 }
                 Attr::Static { name, value } => {
@@ -736,15 +863,15 @@ impl Gen {
         for a in &el.attrs {
             match a {
                 Attr::Dynamic { name: n, .. } if n.starts_with(':') => {}
-                Attr::Dynamic { name: n, expr, pos } => {
-                    let e = self.expr(expr, pos)?;
+                Attr::Dynamic { name: n, expr, pos } if matches!(n.as_str(), "form" | "name" | "label") => {
+                    let e = self.placed(expr, pos)?;
                     match n.as_str() {
                         "form" => form = Some(quote! { #e }),
                         "name" => name = Some(quote! { #e }),
-                        "label" => label = quote! { ::std::option::Option::Some(::std::convert::AsRef::<str>::as_ref(&(#e))) },
-                        _ => b.slot(quote! { #rv::AttrValue::attr(&(#e), #n) }),
+                        _ => label = quote! { ::std::option::Option::Some(::std::convert::AsRef::<str>::as_ref(&(#e))) },
                     }
                 }
+                Attr::Dynamic { .. } => self.extra(&mut b, a)?,
                 Attr::Static { name: n, value } => match (n.as_str(), value) {
                     ("form", _) => return Err(self.error(&el.pos, "<.input form={...}> takes the form as an expression")),
                     ("name", Some(v)) => {
@@ -756,8 +883,7 @@ impl Gen {
                         let s = &v[1..v.len() - 1];
                         label = quote! { ::std::option::Option::Some(#s) };
                     }
-                    (_, Some(v)) => b.text(&format!(" {n}={v}")),
-                    (_, None) => b.text(&format!(" {n}")),
+                    _ => self.extra(&mut b, a)?,
                 },
             }
         }
@@ -776,6 +902,60 @@ impl Gen {
                 },
             }, lang))
         })
+    }
+}
+
+impl Gen {
+    /// `<.navigate to="/x" class="logo">inner</.navigate>`, and `<.patch>`
+    /// likewise: a live link, whose other attributes go on the `<a>`.
+    fn link(&mut self, el: &Element, name: &str) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let ty: syn::Path = if name == "navigate" { syn::parse_quote!(#rv::Navigate) } else { syn::parse_quote!(#rv::Patch) };
+        let mut to = None;
+        let mut b = Block::default();
+        for a in &el.attrs {
+            match a {
+                Attr::Dynamic { name: n, .. } if n.starts_with(':') => {}
+                Attr::Dynamic { name: n, expr, pos } if n == "to" => {
+                    let e = self.placed(expr, pos)?;
+                    to = Some(quote! { #e });
+                }
+                Attr::Static { name: n, value: Some(v) } if n == "to" => {
+                    let s = &v[1..v.len() - 1];
+                    to = Some(quote! { #s });
+                }
+                _ => self.extra(&mut b, a)?,
+            }
+        }
+        let to = to.ok_or_else(|| self.error(&el.pos, format!("<.{name}> needs to=\"...\" or to={{...}}")))?;
+        let inner = if el.self_closed { quote! { #rv::Rendered::fixed(&[""]) } } else { self.block(&el.children)? };
+        let (statics, dyns) = b.finish();
+        let id = self.statics_ident();
+        Ok(quote! {
+            #rv::Dynamic::Nested(#rv::Template::render(&#ty {
+                to: #to,
+                attrs: {
+                    static #id: &[&str] = &[#(#statics),*];
+                    #rv::Rendered::new(#id, ::std::vec![#(#dyns),*])
+                },
+                inner: #inner,
+            }, lang))
+        })
+    }
+
+    /// An attribute a built-in component passes on to its element, as
+    /// HEEx's `:global` attributes are.
+    fn extra(&mut self, b: &mut Block, a: &Attr) -> syn::Result<()> {
+        let rv = crate::krate();
+        match a {
+            Attr::Dynamic { name: n, expr, pos } => {
+                let e = self.placed(expr, pos)?;
+                b.slot(quote! { #rv::AttrValue::attr(&(#e), #n) });
+            }
+            Attr::Static { name: n, value: Some(v) } => b.text(&format!(" {n}={v}")),
+            Attr::Static { name: n, value: None } => b.text(&format!(" {n}")),
+        }
+        Ok(())
     }
 }
 

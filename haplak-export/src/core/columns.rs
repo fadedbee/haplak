@@ -38,6 +38,11 @@ pub enum From {
     Blob,
     /// `#[serde(flatten)]`: every key no other field claims, as JSON.
     Flatten,
+    /// One part of a reference to a key of several fields (or of such a key itself): the
+    /// value at `path` in the field's JSON (its arrays' indexes), converted by `shape`. A
+    /// basket line's `basket` and `item`, in a `line: Ref<Line>`, are `line_basket` (path
+    /// `[0]`) and `line_item` (`[1]`).
+    Part { shape: Shape, path: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,8 +78,11 @@ pub struct Table {
     pub version: u32,
     pub fingerprint: String,
     pub columns: Vec<Column>,
-    /// The primary key's column, and its shape (to decode keys of removed rows).
-    pub primary: String,
+    /// The primary key's columns (several for a key of several fields, a basket line's
+    /// `basket` and `product`, or for a key field that refers to such a key), its fields, and
+    /// its shape (to decode keys of removed rows): a tuple's, for several fields.
+    pub primary: Vec<String>,
+    pub primary_fields: Vec<String>,
     pub primary_shape: Shape,
     /// A serial key (`#[primary_key(serial)]`): an identity column, with a counter.
     pub serial: bool,
@@ -143,13 +151,62 @@ fn is_blob(shape: &Shape) -> bool {
     }
 }
 
+/// A model's primary-key field names, by the model's name (`None` if the code doesn't define
+/// it): to name the columns of a reference to a key of several fields after them.
+pub type KeyFields<'a> = &'a dyn Fn(&str) -> Option<Vec<String>>;
+
+/// One column of a value: its name, its shape, and where in the value's JSON it is.
+type Part = (String, Shape, Vec<usize>);
+
+/// A value's columns, when it is a reference to a key of several fields, or a key that
+/// refers to one: one for each part, named after the key's fields (`line` to `line_basket`
+/// and `line_item`), with where in the JSON it is. Anything else is one column, the value's
+/// own (a reference to a key of one field included), and gives `None`.
+fn parts(name: &str, shape: &Shape, key_fields: KeyFields) -> Result<Option<Vec<Part>>, String> {
+    fn walk(name: &str, shape: &Shape, path: Vec<usize>, key_fields: KeyFields, out: &mut Vec<Part>) -> Result<(), String> {
+        let Shape::Id { model, key } = shape else {
+            out.push((name.to_string(), shape.clone(), path));
+            return Ok(());
+        };
+        if !matches!(**key, Shape::Tuple(_) | Shape::Id { .. }) {
+            out.push((name.to_string(), shape.clone(), path));
+            return Ok(());
+        }
+        let fields = key_fields(model).ok_or_else(|| format!("{name} refers to {model}, which this code doesn't define"))?;
+        let mut inner = Vec::new();
+        match (&**key, fields.as_slice()) {
+            (Shape::Tuple(shapes), _) if shapes.len() == fields.len() => {
+                for (i, (s, f)) in shapes.iter().zip(&fields).enumerate() {
+                    let mut p = path.clone();
+                    p.push(i);
+                    walk(&format!("{name}_{f}"), s, p, key_fields, &mut inner)?;
+                }
+            }
+            (s, [f]) => walk(&format!("{name}_{f}"), s, path.clone(), key_fields, &mut inner)?,
+            _ => return Err(format!("{name} refers to {model}, whose key of {} fields isn't the shape described", fields.len())),
+        }
+        // A key of one field that is one column is that column, named as the reference is.
+        if inner.len() == 1 {
+            out.push((name.to_string(), shape.clone(), path));
+        } else {
+            out.extend(inner);
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(name, shape, Vec::new(), key_fields, &mut out)?;
+    Ok((out.len() > 1).then_some(out))
+}
+
 /// The table for a model: its current version's description and recorded definition. A
 /// field marked `#[export(skip)]` is left out, but for a `backup`. Of `indexes`, those over
 /// several fields become indexes of their columns (if all are there, and none is JSON); one
-/// over what a function makes has no SQL to write it in, so it is left out.
-pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: &ModelDef, backup: bool) -> Result<Table, String> {
+/// over what a function makes has no SQL to write it in, so it is left out. A reference to a
+/// key of several fields is a column for each (see [`From::Part`]), so no column holds a list.
+pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: &ModelDef, backup: bool, key_fields: KeyFields) -> Result<Table, String> {
     let fingerprint = fields.fingerprint().ok_or_else(|| format!("{} has no field description (it isn't a #[haplak_db::model])", def.name))?;
-    let primary = fields.primary().ok_or_else(|| format!("{} has no primary key field", def.name))?;
+    let primaries = fields.primaries();
+    let primary_shape = fields.key_shape().ok_or_else(|| format!("{} has no primary key field", def.name))?;
     let mut columns = Vec::new();
     let mut indexes = Vec::new();
     for f in fields.fields.iter().filter(|f| backup || !f.export_skip) {
@@ -167,20 +224,49 @@ pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: 
         } else if is_blob(&f.shape) {
             columns.push(col(f.name.clone(), Kind::Commitment, true, From::Blob));
         } else {
-            let (kind, nullable) = kind_of(&f.shape);
-            columns.push(col(f.name.clone(), kind, nullable && !f.primary, From::Field(f.shape.clone())));
+            let (inner, optional) = match &f.shape {
+                Shape::Option(inner) => (&**inner, true),
+                shape => (shape, false),
+            };
+            match parts(&f.name, inner, key_fields).map_err(|e| format!("{}.{e}", def.name))? {
+                Some(parts) => {
+                    for (name, shape, path) in parts {
+                        let (kind, _) = kind_of(&shape);
+                        let mut c = col(name, kind, optional && !f.primary, From::Part { shape, path });
+                        (c.mariadb_type, c.postgres_type) = (None, None);
+                        columns.push(c);
+                    }
+                }
+                None => {
+                    let (kind, nullable) = kind_of(&f.shape);
+                    columns.push(col(f.name.clone(), kind, nullable && !f.primary, From::Field(f.shape.clone())));
+                }
+            }
         }
         if let Some(index) = &f.index {
             let (unique, references) = def.indexes.get(index).map_or((false, None), |i| (i.unique, i.references));
-            indexes.push(Index { name: index.clone(), columns: vec![f.name.clone()], unique, references });
+            let of_field = columns.iter().filter(|c| c.field == f.name).map(|c| c.name.clone()).collect();
+            indexes.push(Index { name: index.clone(), columns: of_field, unique, references });
         }
     }
     for i in indexes_of.iter().filter(|i| i.by.is_none() && i.fields.len() > 1 && def.indexes.contains_key(&i.name)) {
-        let plain = |f: &String| columns.iter().any(|c: &Column| c.name == *f && !matches!(c.kind, Kind::Json | Kind::Bytes));
+        let of_field = |f: &String| -> Vec<&Column> { columns.iter().filter(|c| c.field == *f && matches!(c.from, From::Field(_) | From::Part { .. })).collect() };
+        let plain = |f: &String| {
+            let cols = of_field(f);
+            !cols.is_empty() && cols.iter().all(|c| !matches!(c.kind, Kind::Json | Kind::Bytes))
+        };
         if i.fields.iter().all(plain) {
-            indexes.push(Index { name: i.name.clone(), columns: i.fields.clone(), unique: i.unique, references: None });
+            let cols = i.fields.iter().flat_map(|f| of_field(f).into_iter().map(|c| c.name.clone())).collect();
+            indexes.push(Index { name: i.name.clone(), columns: cols, unique: i.unique, references: None });
         }
     }
+    for (n, c) in columns.iter().enumerate() {
+        if let Some(other) = columns[..n].iter().find(|o| o.name == c.name) {
+            return Err(format!("{}: fields {} and {} would both be the column {}: rename one", def.name, other.field, c.field, c.name));
+        }
+    }
+    let primary_fields: Vec<String> = primaries.iter().map(|f| f.name.clone()).collect();
+    let primary = columns.iter().filter(|c| primary_fields.contains(&c.field)).map(|c| c.name.clone()).collect();
     Ok(Table {
         model,
         model_name: def.name.clone(),
@@ -188,9 +274,10 @@ pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: 
         version: def.version,
         fingerprint,
         columns,
-        primary: primary.name.clone(),
-        primary_shape: primary.shape.clone(),
-        serial: primary.serial,
+        primary,
+        primary_fields,
+        primary_shape,
+        serial: primaries.iter().any(|f| f.serial),
         indexes,
     })
 }
@@ -257,6 +344,24 @@ pub fn commitment(v: &J) -> Option<String> {
     v.get("c").and_then(J::as_str).map(str::to_string)
 }
 
+/// A column's cell, from its field's value (not a blob's or a flattened field's).
+fn field_cell(c: &Column, v: &J) -> Result<Cell, String> {
+    match &c.from {
+        From::Field(shape) => cell(shape, v),
+        From::Part { shape, path } => {
+            if v.is_null() {
+                return if c.nullable { Ok(Cell::Null) } else { Err(format!("{} is null", c.field)) };
+            }
+            let mut at = v;
+            for &i in path {
+                at = at.get(i).ok_or_else(|| format!("{} has no part {i}: {v}", c.field))?;
+            }
+            cell(shape, at)
+        }
+        From::Blob | From::Flatten => Err(format!("{} isn't a key's column", c.name)),
+    }
+}
+
 /// A row's cells, in the table's column order, from the JSON of its current-version value.
 pub fn row(table: &Table, value: &J, blobs: &mut dyn Blobs) -> Result<Vec<Cell>, String> {
     let obj = value.as_object().ok_or_else(|| format!("{}: a row isn't a JSON object", table.model_name))?;
@@ -264,7 +369,7 @@ pub fn row(table: &Table, value: &J, blobs: &mut dyn Blobs) -> Result<Vec<Cell>,
     for c in &table.columns {
         let v = obj.get(&c.field).unwrap_or(&J::Null);
         let cell = match &c.from {
-            From::Field(shape) => cell(shape, v).map_err(|e| format!("{}.{}: {e}", table.name, c.name))?,
+            From::Field(_) | From::Part { .. } => field_cell(c, v).map_err(|e| format!("{}.{}: {e}", table.name, c.name))?,
             From::Flatten => {
                 let claimed: Vec<&str> = table.columns.iter().map(|c| c.field.as_str()).collect();
                 let rest: serde_json::Map<String, J> = obj.iter().filter(|(k, _)| !claimed.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -283,10 +388,31 @@ pub fn row(table: &Table, value: &J, blobs: &mut dyn Blobs) -> Result<Vec<Cell>,
     Ok(cells)
 }
 
-/// The primary key's cell, from a removed row's encoded key.
-pub fn key_cell(table: &Table, key: &haplak_db::Key) -> Result<Cell, String> {
+/// The primary key's cells, one for each of its columns, from a removed row's encoded key.
+pub fn key_cells(table: &Table, key: &haplak_db::Key) -> Result<Vec<Cell>, String> {
     let json = haplak_db::core::key::decode_key(key, &table.primary_shape)?;
-    cell(&table.primary_shape, &json)
+    let values: Vec<&J> = match table.primary_fields.len() {
+        1 => vec![&json],
+        n => json.as_array().filter(|v| v.len() == n).ok_or_else(|| format!("{}: a key of {n} fields that isn't {n} values", table.name))?.iter().collect(),
+    };
+    let mut cells = Vec::with_capacity(table.primary.len());
+    for (f, v) in table.primary_fields.iter().zip(values) {
+        for c in table.columns.iter().filter(|c| c.field == *f) {
+            cells.push(field_cell(c, v).map_err(|e| format!("{}.{}: {e}", table.name, c.name))?);
+        }
+    }
+    Ok(cells)
+}
+
+impl Table {
+    /// A row's primary key as JSON, from the row's JSON: its key field's value, or, for a key of
+    /// several fields, the array of theirs (as the key decodes).
+    pub fn key_of(&self, row: &J) -> J {
+        match self.primary_fields.as_slice() {
+            [one] => row.get(one).cloned().unwrap_or(J::Null),
+            several => J::Array(several.iter().map(|f| row.get(f).cloned().unwrap_or(J::Null)).collect()),
+        }
+    }
 }
 
 /// The primary key's value as JSON, from an encoded key (for JSON exports).
@@ -332,6 +458,11 @@ mod tests {
         }
     }
 
+    /// For tables with no reference to a key of several fields.
+    fn no_keys(_: &str) -> Option<Vec<String>> {
+        None
+    }
+
     fn def() -> ModelDef {
         let schema = haplak_db::Schema::new().model(3, "AuthSettings", 2, &[("email", true)]);
         schema.models[&3].clone()
@@ -342,9 +473,9 @@ mod tests {
         assert_eq!(snake_case("AuthSettings"), "auth_settings");
         assert_eq!(snake_case("HTTPServer"), "http_server");
         assert_eq!(snake_case("User"), "user");
-        let t = table(3, &fields(), &[], &def(), false).unwrap();
+        let t = table(3, &fields(), &[], &def(), false, &no_keys).unwrap();
         assert_eq!(t.name, "auth_settings");
-        assert_eq!(t.primary, "id");
+        assert_eq!(t.primary, ["id"]);
         assert_eq!(t.indexes, vec![Index { name: "email".into(), columns: vec!["email".into()], unique: true, references: None }]);
         let kinds: Vec<(&str, &Kind, bool)> = t.columns.iter().map(|c| (c.name.as_str(), &c.kind, c.nullable)).collect();
         assert_eq!(
@@ -389,7 +520,7 @@ mod tests {
                 FieldDef::new("products", Shape::Seq(Box::new(id(Shape::U64)))),
             ],
         };
-        let t = table(3, &fields, &[], &def(), false).unwrap();
+        let t = table(3, &fields, &[], &def(), false, &no_keys).unwrap();
         let kinds: Vec<(&Kind, bool)> = t.columns.iter().skip(1).map(|c| (&c.kind, c.nullable)).collect();
         assert_eq!(kinds, [(&Kind::Text, false), (&Kind::Int { bytes: 4, signed: false }, true), (&Kind::Json, true)]);
         let cells = row(&t, &json!({"id": 1, "customer": "ann", "referrer": null, "products": [7]}), &mut Copied::default()).unwrap();
@@ -399,8 +530,86 @@ mod tests {
     }
 
     #[test]
+    fn a_key_of_several_fields_is_several_columns() {
+        use haplak_db::ToKey;
+        let id = |model: &str, key: Shape| Shape::Id { model: model.into(), key: Box::new(key) };
+        let mut basket = FieldDef::new("basket", id("Basket", Shape::String));
+        basket.primary = true;
+        let mut product = FieldDef::new("product", id("Product", Shape::U64));
+        product.primary = true;
+        let fields = FieldsDef { fields: vec![basket, product, FieldDef::new("quantity", Shape::U32)] };
+        let t = table(3, &fields, &[], &def(), false, &no_keys).unwrap();
+        assert_eq!(t.primary, ["basket", "product"]);
+        assert!(!t.serial);
+        assert_eq!(t.key_of(&json!({"basket": "ann", "product": 7, "quantity": 2})), json!(["ann", 7]));
+        let key = ("ann".to_string(), 7u64).to_key();
+        assert_eq!(key_cells(&t, &key).unwrap(), [Cell::Text("ann".into()), Cell::UInt(7)]);
+        assert_eq!(key_json(&t, &key).unwrap(), json!(["ann", 7]));
+        #[cfg(feature = "postgres")]
+        {
+            use crate::core::sql::{create_table, delete, Dialect};
+            assert!(create_table(Dialect::Postgres, &t).contains("PRIMARY KEY (\"basket\", \"product\")"));
+            let cells = key_cells(&t, &key).unwrap();
+            assert_eq!(delete(Dialect::Postgres, &t, &[cells]).unwrap(), "DELETE FROM \"auth_settings\" WHERE (\"basket\", \"product\") IN (('ann', 7));\n");
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_key_of_several_fields_is_a_column_for_each() {
+        use haplak_db::ToKey;
+        let id = |model: &str, key: Shape| Shape::Id { model: model.into(), key: Box::new(key) };
+        let line_key = Shape::Tuple(vec![id("Basket", Shape::String), id("Item", Shape::U64)]);
+        let key_fields = |model: &str| match model {
+            "Line" => Some(vec!["basket".to_string(), "item".to_string()]),
+            "Basket" | "Item" => Some(vec!["id".to_string()]),
+            _ => None,
+        };
+        // A note on one line, perhaps a gift from another; keyed by the line it is on.
+        let mut on = FieldDef::new("on", id("Line", line_key.clone()));
+        on.primary = true;
+        let mut gift = FieldDef::new("gift", Shape::Option(Box::new(id("Line", line_key))));
+        gift.index = Some("gift".into());
+        let fields = FieldsDef { fields: vec![on, gift, FieldDef::new("text", Shape::String)] };
+        let t = table(3, &fields, &[], &def(), false, &key_fields).unwrap();
+        let cols: Vec<(&str, &Kind, bool)> = t.columns.iter().map(|c| (c.name.as_str(), &c.kind, c.nullable)).collect();
+        let (text, u64) = (&Kind::Text, &Kind::Int { bytes: 8, signed: false });
+        assert_eq!(cols, [("on_basket", text, false), ("on_item", u64, false), ("gift_basket", text, true), ("gift_item", u64, true), ("text", text, false)]);
+        assert_eq!((t.primary.as_slice(), t.primary_fields.as_slice()), (&["on_basket".to_string(), "on_item".into()][..], &["on".to_string()][..]));
+        assert_eq!(t.indexes[0].columns, ["gift_basket", "gift_item"]);
+
+        let cells = row(&t, &json!({"on": ["ann", 7], "gift": ["bob", 8], "text": "hi"}), &mut Copied::default()).unwrap();
+        assert_eq!(cells, [Cell::Text("ann".into()), Cell::UInt(7), Cell::Text("bob".into()), Cell::UInt(8), Cell::Text("hi".into())]);
+        let cells = row(&t, &json!({"on": ["ann", 7], "gift": null, "text": "hi"}), &mut Copied::default()).unwrap();
+        assert_eq!(cells[2..4], [Cell::Null, Cell::Null]);
+        let key = ("ann".to_string(), 7u64).to_key();
+        assert_eq!(key_cells(&t, &key).unwrap(), [Cell::Text("ann".into()), Cell::UInt(7)]);
+        assert_eq!(t.key_of(&json!({"on": ["ann", 7], "gift": null, "text": "hi"})), json!(["ann", 7]));
+
+        // A field named as a part would be is refused, not silently shadowed.
+        let mut clash = fields.clone();
+        clash.fields.push(FieldDef::new("gift_item", Shape::U32));
+        let err = table(3, &clash, &[], &def(), false, &key_fields).unwrap_err();
+        assert!(err.contains("gift and gift_item would both be the column gift_item"), "{err}");
+
+        #[cfg(feature = "mariadb")]
+        {
+            use crate::core::sql::{create_index, create_table, Dialect};
+            // A key's text shares InnoDB's 3 072 bytes with its u64 (8): 3 064 bytes, 766
+            // characters of utf8mb4. A plain index of several columns has only each text's
+            // start, so `gift` isn't sized until it is a checked reference, indexed whole.
+            let sql = create_table(Dialect::MariaDb, &t);
+            assert!(sql.contains("`on_basket` VARCHAR(766) NOT NULL") && sql.contains("`gift_basket` LONGTEXT,"), "{sql}");
+            let mut t = t;
+            t.indexes[0].references = Some(haplak_db::Reference { model: 4, on_delete: haplak_db::OnDelete::SetNull });
+            assert!(create_table(Dialect::MariaDb, &t).contains("`gift_basket` VARCHAR(766),"));
+            let index = create_index(Dialect::MariaDb, &t, "gift", &t.indexes[0].columns, false);
+            assert_eq!(index, "CREATE INDEX IF NOT EXISTS `auth_settings__gift` ON `auth_settings` (`gift_basket`, `gift_item`);\n");
+        }
+    }
+
+    #[test]
     fn a_backup_keeps_skipped_fields() {
-        let t = table(3, &fields(), &[], &def(), true).unwrap();
+        let t = table(3, &fields(), &[], &def(), true, &no_keys).unwrap();
         let names: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(&names[7..], ["picture", "phone"]);
     }
@@ -408,7 +617,7 @@ mod tests {
     #[test]
     fn removed_rows_keys_decode() {
         use haplak_db::ToKey;
-        let t = table(3, &fields(), &[], &def(), false).unwrap();
-        assert_eq!(key_cell(&t, &7u64.to_key()).unwrap(), Cell::UInt(7));
+        let t = table(3, &fields(), &[], &def(), false, &no_keys).unwrap();
+        assert_eq!(key_cells(&t, &7u64.to_key()).unwrap(), [Cell::UInt(7)]);
     }
 }

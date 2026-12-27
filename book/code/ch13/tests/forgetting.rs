@@ -8,7 +8,7 @@ use haplak::auth::UserIndex;
 use haplak::db::Freshness;
 use haplak::testing::http;
 use haplak::view::TimeZone;
-use shop::models::Order;
+use shop::models::{Delivery, Order, OrderLine};
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")
@@ -46,19 +46,20 @@ async fn a_forgotten_customer_is_gone_from_every_node() {
         common::post(addr, "/account/forget", Some(&ann), &confirm).await;
     assert_eq!(gone.location(), Some("/"));
 
-    // On another node: no account, and the order kept without its
-    // customer or its address.
+    // On another node: no account, no address, and the order and its line
+    // kept without their customer.
     let n2 = &cluster.nodes[2].context.db;
-    let (user, order) = n2
+    let (user, order, lines, addresses) = n2
         .read(Freshness::Latest, |tx| {
             let user = tx.get_by(UserIndex::username, "ann")?;
-            let orders = tx.all::<Order>()?;
-            Ok((user, orders.into_iter().next().unwrap()))
+            let order = tx.get::<Order, _>(&1)?.unwrap();
+            let lines = tx.belonging_to::<OrderLine>(&order)?;
+            Ok((user, order, lines.len(), tx.count::<Delivery>()?))
         })
         .unwrap();
     assert!(user.is_none());
     assert_eq!(order.customer, None);
-    assert_eq!(order.delivery, None); // <1>
+    assert_eq!((lines, addresses), (1, 0)); // <1>
 
     // A new "ann" isn't given the old one's orders.
     let new_ann = common::customer(&cluster, 1, "ann").await;

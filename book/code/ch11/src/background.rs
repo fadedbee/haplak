@@ -4,7 +4,7 @@
 //! the cluster, in a transaction.
 
 use crate::core::daily::next_morning;
-use crate::core::stock::{LOW, fewest_first};
+use crate::core::stock::LOW;
 use crate::models::{Basket, Product, Task, TaskIndex};
 use haplak::auth::User;
 use haplak::db::{ClusterTime, Error, Tx};
@@ -13,18 +13,13 @@ use haplak::msg;
 use haplak::view::{Lang, TimeZone};
 
 // ANCHOR: empty
-/// Empties a basket left alone too long, putting its products back on the
-/// shelf.
+/// Empties a basket left alone too long: deletes it, and its lines with it,
+/// which frees what they held.
 pub fn empty_basket(
     tx: &mut Tx,
     basket: Basket,
     _now: ClusterTime,
 ) -> Result<(), Error> {
-    for line in &basket.lines {
-        let mut product = tx.follow(&line.product)?;
-        product.stock += line.quantity;
-        tx.update(product)?;
-    }
     tx.delete::<Basket, _>(&basket.id)?;
     Ok(())
 }
@@ -63,7 +58,7 @@ fn low_stock_report(
 ) -> Result<(), Error> {
     let mut low = tx.all::<Product>()?;
     low.retain(|p| p.stock <= LOW && !p.discontinued);
-    fewest_first(&mut low);
+    low.sort_by_key(|p| p.stock);
     let lines: Vec<String> = low
         .iter()
         .map(|p| {

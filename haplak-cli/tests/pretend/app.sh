@@ -10,6 +10,12 @@ data=$HOST/var/lib/haplak/shop
 secret=$HOST/etc/haplak/shop/node-secret
 case $1 in
 serve)
+    # Its own ports must be free (direct form), or haplak-mux there to use them.
+    if grep -q mux "$HOST/etc/haplak/shop/route.json"; then
+        [ -e "$HOST/mux-on" ] || exit 0
+    else
+        [ ! -e "$HOST/mux-on" ] || exit 0
+    fi
     mkdir -p "$data/log/tls"
     [ -e "$data/cluster" ] || cp "$secret" "$data/cluster"
     [ -e "$data/log/tls/certificate" ] || echo "issued to $RELEASE" >"$data/log/tls/certificate"

@@ -205,7 +205,7 @@ impl Database {
 
     /// A row's primary key, for people.
     fn key_text(&self, model: TableId, key: &Key) -> String {
-        let shape = self.models().codec(model).and_then(|c| c.fields.primary()).map(|f| f.shape.clone());
+        let shape = self.models().codec(model).and_then(|c| c.fields.key_shape());
         shape.and_then(|s| decode_key(key, &s).ok()).map_or_else(|| key.to_hex(), |json| json.to_string())
     }
 

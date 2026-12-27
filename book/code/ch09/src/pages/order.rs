@@ -3,7 +3,7 @@
 use super::unavailable;
 use crate::App;
 use crate::core::paths;
-use crate::models::{Order, OrderIndex};
+use crate::models::{Order, OrderIndex, OrderLine};
 use haplak::prelude::*;
 use haplak::view::Money;
 
@@ -44,6 +44,7 @@ impl LiveView<App> for Orders {
 #[template("order.heex")]
 pub struct OrderPage {
     order: Order,
+    lines: Vec<OrderLine>,
 }
 
 #[haplak::async_trait]
@@ -57,16 +58,20 @@ impl LiveView<App> for OrderPage {
         let id: u64 = params.value("id").parse().map_err(|_| none())?;
         let me = ctx.state().auth.signed_in(ctx.session());
         let me = me.unwrap_or(Id::<User>::new(0)); // no one: ids start at 1
-        let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
-            tx.get::<Order, _>(&id)
-        });
         // ANCHOR: owner
-        match read.await.map_err(unavailable)? {
+        let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
+            let Some(order) = tx.get::<Order, _>(&id)? else {
+                return Ok(None);
+            };
             // Only the customer who placed it may see it: order numbers
             // are easy to guess.
-            Some(order) if order.customer == me => Ok(OrderPage { order }),
-            _ => Err(none()), // <1>
-        }
+            if order.customer != me {
+                return Ok(None); // <1>
+            }
+            let lines = tx.belonging_to::<OrderLine>(&order)?; // <2>
+            Ok(Some(OrderPage { order, lines }))
+        });
+        read.await.map_err(unavailable)?.ok_or_else(none)
         // ANCHOR_END: owner
     }
 

@@ -11,7 +11,7 @@ use crate::core::checks::generated_password;
 use crate::core::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex};
 use crate::core::paths;
 use crate::core::tokens::{invite_token, read_invite};
-use haplak_db::{ClusterTime, Committed, Error, Freshness, Ref};
+use haplak_db::{ClusterTime, Committed, Error, Freshness, Id, Ref};
 use haplak_view::{Lang, Message, msg};
 
 /// What an admin does to another user.
@@ -210,7 +210,7 @@ impl Auth {
 
     /// The users with a two-factor login, as this node knows them.
     pub fn two_factor_users(&self) -> Result<Vec<u64>, Error> {
-        self.db.read(Freshness::Local, |tx| Ok(tx.all::<TwoFactor>()?.into_iter().filter(|t| t.confirmed).map(|t| t.user).collect()))
+        self.db.read(Freshness::Local, |tx| Ok(tx.all::<TwoFactor>()?.into_iter().filter(|t| t.confirmed).map(|t| *t.account.key()).collect()))
     }
 
     /// An admin acts on another user (see [`UserAction`]). Removing a second factor emails
@@ -257,8 +257,8 @@ impl Auth {
                         u.session_generation += 1;
                     }
                     UserAction::RemoveTwoFactor => {
-                        if tx.get::<TwoFactor, _>(&id)?.is_some() {
-                            tx.delete::<TwoFactor, _>(&id)?;
+                        if tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.is_some() {
+                            tx.delete::<TwoFactor, _>(&Id::<User>::new(id))?;
                         }
                         u.session_generation += 1;
                         if let Some(n) = &notice {

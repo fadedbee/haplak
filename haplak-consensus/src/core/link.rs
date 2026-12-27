@@ -533,7 +533,7 @@ mod tests {
         let hs = nodes[0].send(0, 1, &status(0));
         deliver(&mut nodes, 0, hs);
         let encrypted = nodes[0].send(0, 1, &record).remove(0).bytes.len();
-        assert_eq!((signed, encrypted), (451, 124));
+        assert_eq!((signed, encrypted), (452, 124));
     }
 
     /// The time service sets a node's clock back while it runs: its clock

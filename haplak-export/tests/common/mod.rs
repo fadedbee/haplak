@@ -244,7 +244,8 @@ pub mod shop {
     }
 }
 
-/// A ticket, numbered by the database, and replies that refer to it.
+/// A ticket, numbered by the database, and replies that refer to it, with a table keyed by
+/// a reply, and one that refers to that.
 pub mod tickets {
     use haplak_db::{Models, Ref};
     use serde::{Deserialize, Serialize};
@@ -274,6 +275,26 @@ pub mod tickets {
         pub text: String,
     }
 
+    /// A reply's draft: its key is a reference to a serial key.
+    #[haplak_db::model(table_id = 22, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Draft {
+        #[primary_key]
+        #[reference(on_delete = "cascade")]
+        pub reply: Ref<Reply>,
+    }
+
+    /// A draft's edits: part of the key is a reference to such a key.
+    #[haplak_db::model(table_id = 23, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Edit {
+        #[primary_key]
+        #[reference(on_delete = "cascade")]
+        pub draft: Ref<Draft>,
+        #[primary_key]
+        pub number: u32,
+    }
+
     impl Reply {
         fn size(&self) -> u64 {
             self.text.len() as u64
@@ -281,12 +302,85 @@ pub mod tickets {
     }
 
     pub fn models() -> Models {
-        Models::new().define::<Ticket>().unwrap().define::<Reply>().unwrap()
+        let models = Models::new().define::<Ticket>().unwrap().define::<Reply>().unwrap();
+        models.define::<Draft>().unwrap().define::<Edit>().unwrap()
     }
 
     pub fn fill(tx: &mut haplak_db::Tx<'_>) -> Result<(), haplak_db::Error> {
         let t = tx.insert_serial(|id| Ticket { id, subject: "kettle".into() })?;
-        tx.insert_serial(|id| Reply { id, ticket: Ref::of(&t), text: "on its way".into() })?;
+        let reply = tx.insert_serial(|id| Reply { id, ticket: Ref::of(&t), text: "on its way".into() })?;
+        let draft = Draft { reply: Ref::of(&reply) };
+        tx.insert(draft.clone())?;
+        tx.insert(Edit { draft: Ref::of(&draft), number: 1 })?;
+        Ok(())
+    }
+}
+
+/// First normal form's lists: a basket's lines are rows keyed by the basket and the item (a
+/// key of two references), and notes refer to a line, so a reference to a key of two fields
+/// is two columns, with a foreign key over both.
+pub mod baskets {
+    use haplak_db::{Models, Ref};
+    use serde::{Deserialize, Serialize};
+
+    #[haplak_db::model(table_id = 30, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Basket {
+        #[primary_key]
+        pub id: String,
+    }
+
+    #[haplak_db::model(table_id = 31, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Item {
+        #[primary_key]
+        pub code: String,
+    }
+
+    /// Gone with its basket.
+    #[haplak_db::model(table_id = 32, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Line {
+        #[primary_key]
+        #[reference(on_delete = "cascade")]
+        pub basket: Ref<Basket>,
+        #[primary_key]
+        pub item: Ref<Item>,
+        pub quantity: u32,
+    }
+
+    /// Gone with the line it is on; a gift from another line forgets it when that goes.
+    #[haplak_db::model(table_id = 33, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Note {
+        #[primary_key(serial)]
+        pub id: u64,
+        #[reference(on_delete = "cascade")]
+        pub on: Ref<Line>,
+        pub gift_from: Option<Ref<Line>>,
+        pub text: String,
+    }
+
+    pub fn models() -> Models {
+        Models::new().define::<Basket>().unwrap().define::<Item>().unwrap().define::<Line>().unwrap().define::<Note>().unwrap()
+    }
+
+    /// Ann has a teapot and a cosy, Bob a teapot; Ann's teapot has a note, a gift from Bob's.
+    pub fn fill(tx: &mut haplak_db::Tx<'_>) -> Result<(), haplak_db::Error> {
+        let (ann, bob) = (Basket { id: "ann".into() }, Basket { id: "bob".into() });
+        let (teapot, cosy) = (Item { code: "teapot".into() }, Item { code: "cosy".into() });
+        let line = |b: &Basket, i: &Item, quantity| Line { basket: Ref::of(b), item: Ref::of(i), quantity };
+        let lines = [line(&ann, &teapot, 2), line(&ann, &cosy, 1), line(&bob, &teapot, 1)];
+        for row in [ann.clone(), bob.clone()] {
+            tx.insert(row)?;
+        }
+        for row in [teapot.clone(), cosy.clone()] {
+            tx.insert(row)?;
+        }
+        for row in lines.clone() {
+            tx.insert(row)?;
+        }
+        tx.insert_serial(|id| Note { id, on: Ref::of(&lines[0]), gift_from: Some(Ref::of(&lines[2])), text: "wrap it".into() })?;
         Ok(())
     }
 }

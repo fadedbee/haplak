@@ -3,7 +3,7 @@
 
 use crate::applier::{stored_outcome, Applied, Applier, DumpSource, Shared};
 use crate::core::apply::Outcome;
-use crate::core::envelope::{Envelope, KeyRange, TableId, Read};
+use crate::core::envelope::{Envelope, KeyRange, TableId, Read, Write};
 use crate::core::key::Key;
 use crate::core::schema::{ModelDef, OnDelete, Schema};
 use crate::core::store::Snapshot;
@@ -154,6 +154,11 @@ pub enum Error {
     /// A write would have taken a total of sum `sum` of `model` past what its type holds (a
     /// `u16` total of `u8`s, say, past 65,535): nothing was written.
     SumOverflow { model: String, sum: String },
+    /// A write would have left a row of `model` with less `field` than its bound, sum `sum` of
+    /// `by`, for it (`#[at_least(..)]`): a product's `stock` below what its basket lines hold,
+    /// `short_by` too few. Nothing was written. Like a closure's refusal, it is looked at
+    /// again on a fresh snapshot before it is returned.
+    BelowSum { model: String, field: String, by: String, sum: String, short_by: String },
     Encode(String),
     Decode(String),
     /// The transaction was rejected as invalid (a bug, or a model unknown to the log).
@@ -185,16 +190,17 @@ impl Error {
     /// Whether this error is a refusal that a stale snapshot could have caused, so `write`
     /// checks it once more on a linearisable one before reporting it.
     fn is_refusal(&self) -> bool {
-        matches!(self, Error::Refused(_) | Error::AlreadyExists { .. } | Error::NotFound { .. } | Error::ForeignKeyViolation { .. } | Error::Referenced { .. })
+        matches!(self, Error::Refused(_) | Error::AlreadyExists { .. } | Error::NotFound { .. } | Error::ForeignKeyViolation { .. } | Error::Referenced { .. } | Error::BelowSum { .. })
     }
 
-    /// The message for a user, for the errors a user's action can cause: `haplak-db-foreign-key-violation`
-    /// and `haplak-db-referenced`, in haplak's catalogue.
+    /// The message for a user, for the errors a user's action can cause: `haplak-db-foreign-key-violation`,
+    /// `haplak-db-referenced` and `haplak-db-below-sum`, in haplak's catalogue.
     pub fn message(&self) -> Option<Message> {
         match self {
             Error::Refused(m) => Some(m.clone()),
             Error::ForeignKeyViolation { references, .. } => Some(Message::new("haplak-db-foreign-key-violation").arg("model", references.clone())),
             Error::Referenced { by, count, .. } => Some(Message::new("haplak-db-referenced").arg("model", by.clone()).arg("count", *count as i64)),
+            Error::BelowSum { short_by, .. } => Some(Message::new("haplak-db-below-sum").arg("short", short_by.parse::<i64>().unwrap_or(i64::MAX))),
             _ => None,
         }
     }
@@ -223,6 +229,7 @@ impl std::fmt::Display for Error {
             Error::IndexBuilding { model, index } => write!(f, "{model}'s index {index} is still being built: migrate {model}"),
             Error::SumBuilding { model, sum } => write!(f, "{model}'s sum {sum} is still being built: migrate {model}"),
             Error::SumOverflow { model, sum } => write!(f, "{model}'s sum {sum} would have a total its type can't hold"),
+            Error::BelowSum { model, field, by, sum, short_by } => write!(f, "{model}'s {field} would be {short_by} below {by}'s {sum}"),
             Error::Encode(e) => write!(f, "encoding: {e}"),
             Error::Decode(e) => write!(f, "decoding: {e}"),
             Error::Invalid(e) => write!(f, "invalid transaction: {e}"),
@@ -642,9 +649,23 @@ impl Database {
     /// Watches the rows of model `M` whose primary key is in `range` (`..` for all): every
     /// insert, update and removal, from the next slot applied on, in log order. Make the
     /// watch before reading what it shows, so nothing falls between them.
-    pub fn watch<M: Model>(&self, range: impl std::ops::RangeBounds<M::Key>) -> Result<Watch<M>, Error> {
+    ///
+    /// A view (`#[haplak_db::db_view]`) is watched the same way, by its model's keys, giving a
+    /// [`crate::ViewWatch`]: an event when one of its rows changes, or a row it totals does.
+    pub fn watch<W: crate::view::Watchable>(&self, range: impl std::ops::RangeBounds<W::Key>) -> Result<W::Watch, Error> {
+        W::watch_in(self, crate::tx::key_range(&range))
+    }
+
+    /// `watch` of a model's rows, by encoded keys.
+    pub(crate) fn watch_rows<M: Model>(&self, range: crate::core::envelope::KeyRange) -> Result<Watch<M>, Error> {
         self.known::<M>()?;
-        Ok(crate::watch::watch(&self.shared.watchers, Filter::Rows(crate::tx::key_range(&range))))
+        Ok(crate::watch::watch(&self.shared.watchers, Filter::Rows(range)))
+    }
+
+    /// `watch` of a view, by its model's encoded keys.
+    pub(crate) fn watch_view<V: crate::view::View>(&self, range: crate::core::envelope::KeyRange) -> Result<crate::ViewWatch<V>, Error> {
+        self.known::<V::Of>()?;
+        Ok(crate::watch::watch_view::<V>(&self.shared.watchers, range))
     }
 
     /// Watches the rows of model `M` whose secondary key `index` is in `range`, before or
@@ -652,6 +673,30 @@ impl Database {
     pub fn watch_by<I: IndexOn>(&self, index: I, range: impl std::ops::RangeBounds<I::Key>) -> Result<Watch<I::Model>, Error> {
         self.known::<I::Model>()?;
         Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index.name().to_string(), index.entries(crate::tx::key_range(&range)))))
+    }
+
+    /// Watches the rows of `B` that refer to `to` (a row, a `Ref` or an `Id`), through `B`'s
+    /// one reference to its model: the rows [`crate::Tx::belonging_to`] reads. A basket page
+    /// watches its lines with `db.watch_belonging_to::<BasketLine>(&Id::<Basket>::new(id))`.
+    pub fn watch_belonging_to<B: Model>(&self, to: &impl crate::reference::Owner) -> Result<Watch<B>, Error> {
+        fn model_of<O: crate::reference::Owner>(_: &O) -> std::marker::PhantomData<O::Model> {
+            std::marker::PhantomData
+        }
+        self.known::<B>()?;
+        let index = crate::tx::referring_index_like::<B, _>(model_of(to))?;
+        let entries = crate::core::envelope::KeyRange::only(&to.owner_key()).into();
+        Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index, entries)))
+    }
+
+    /// Watches the rows query `q` gives, as [`Database::watch`] does a range: it watches the
+    /// ranges the query reads, and checks its `WHERE` on each row, so a row that comes to
+    /// match it arrives as [`crate::Event::Inserted`], one that stops as [`crate::Event::Deleted`], and a
+    /// change to rows it matches neither before nor after isn't shown. Its `LIMIT` and order are
+    /// ignored: any change it shows may move a row onto a page, or off one. It watches a query
+    /// of one model's whole rows (no `JOIN`, no `SELECT` of fields).
+    pub fn watch_query<M: Model>(&self, q: &crate::Query<M>) -> Result<Watch<M>, Error> {
+        self.known::<M>()?;
+        Ok(crate::watch::watch_query(&self.shared.watchers, q.watched()))
     }
 
     fn known<M: Model>(&self) -> Result<(), Error> {
@@ -766,6 +811,35 @@ impl Database {
         self.write_attempts(&call, &mut f)
     }
 
+    /// A model's name: from this code's models, else from those the log has recorded (a model
+    /// only newer code defines), else its table id.
+    fn model_name(&self, model: TableId) -> String {
+        if let Some(def) = self.schema.models.get(&model) {
+            return def.name.clone();
+        }
+        let recorded = self.snapshot().ok().map(|s| s.schema());
+        recorded.and_then(|r| r.models.get(&model).map(|d| d.name.clone())).unwrap_or_else(|| model.to_string())
+    }
+
+    /// The error for an applier's `Dangling`: row `key`, named by `model`'s checked reference
+    /// `index`, doesn't exist once the transaction is applied. If the transaction deleted it,
+    /// that's a row still referred to (`Referenced`, as `Tx` reports it when it finds the
+    /// rows first); otherwise a row written names a row that isn't there.
+    fn dangling(&self, envelope: &Envelope, model: TableId, index: String, key: Key) -> Error {
+        let snap = self.snapshot().ok();
+        let recorded = snap.as_ref().map(|s| s.schema());
+        let def = self.schema.index(model, &index).or_else(|| recorded.as_ref().and_then(|r| r.index(model, &index)));
+        let Some(target) = def.and_then(|i| i.references).map(|r| r.model) else {
+            return Error::ForeignKeyViolation { model: self.model_name(model), index, references: String::new() };
+        };
+        let deleted = envelope.writes.iter().any(|w| matches!(w, Write::Remove { model: m, key: k } if *m == target && *k == key));
+        if deleted {
+            let count = snap.map_or(0, |s| s.index_scan(model, &index, &KeyRange::only(&key)).len()).max(1);
+            return Error::Referenced { model: self.model_name(target), by: self.model_name(model), count };
+        }
+        Error::ForeignKeyViolation { model: self.model_name(model), index, references: self.model_name(target) }
+    }
+
     fn write_attempts<T>(&self, call: &str, f: &mut impl FnMut(&mut Tx) -> Result<T, Error>) -> Result<Committed<T>, Error> {
         let deadline = Instant::now() + Duration::from_millis(self.config.write_timeout_ms);
         let (mut attempt, mut conflicts, mut fresh) = (0u32, 0u32, false);
@@ -773,7 +847,7 @@ impl Database {
         loop {
             let snap = self.snapshot()?;
             let mut tx = Tx::new(&snap, &self.models, true, began);
-            let result = f(&mut tx).and_then(|v| tx.check_references().map(|()| v));
+            let result = f(&mut tx).and_then(|v| tx.check_references().and_then(|()| tx.check_bounds()).map(|()| v));
             if let Some(e) = snap.error() {
                 return Err(Error::Storage(e));
             }
@@ -796,7 +870,7 @@ impl Database {
             drop(snap);
             attempt += 1;
             let applied = self.submit_until(&envelope, &format!("{call}.{attempt}"), items, deadline)?;
-            let name = |m: TableId| self.schema.models.get(&m).map_or_else(|| m.to_string(), |d| d.name.clone());
+            let name = |m: TableId| self.model_name(m);
             match applied.outcome {
                 Outcome::Committed => {
                     self.last_committed.fetch_max(applied.slot, Ordering::Relaxed);
@@ -811,15 +885,18 @@ impl Database {
                 Outcome::UniqueViolation { model, index } => {
                     return Err(Error::UniqueViolation { model: name(model), index });
                 }
-                Outcome::Dangling { model, index, .. } => {
-                    let references = self.schema.index(model, &index).and_then(|i| i.references).map_or_else(String::new, |r| name(r.model));
-                    return Err(Error::ForeignKeyViolation { model: name(model), index, references });
+                Outcome::Dangling { model, index, key } => {
+                    return Err(self.dangling(&envelope, model, index, key));
                 }
                 Outcome::SchemaMismatch { model } => {
                     return Err(Error::SchemaMismatch { model: name(model) });
                 }
                 Outcome::SumOverflow { model, sum } => {
                     return Err(Error::SumOverflow { model: name(model), sum });
+                }
+                Outcome::BelowSum { model, sum, by, by_sum, short_by, .. } => {
+                    let field = sum;
+                    return Err(Error::BelowSum { model: name(model), field, by: name(by), sum: by_sum, short_by: short_by.to_string() });
                 }
                 Outcome::Invalid { reason } => {
                     return Err(Error::Invalid(reason));
@@ -880,7 +957,7 @@ impl Database {
     /// As [`Database::submit`], resubmitting the same attempt until `deadline` if haplak-consensus
     /// times out (its outcome is then learnt from the first copy).
     fn submit_until(&self, envelope: &Envelope, key: &str, items: Vec<haplak_consensus::Item>, deadline: Instant) -> Result<Applied, Error> {
-        let text = envelope.encode();
+        let text = envelope.try_encode().map_err(Error::Invalid)?;
         // As haplak-consensus counts a command: an allowance for each blob it names.
         let bytes = text.len() + key.len() + items.len() * 72;
         if bytes > MAX_COMMAND_BYTES {

@@ -4,7 +4,7 @@
   <li :for={p <- &@products} :key={p.id}
       class={if p.stock <= LOW { "low" } else { "" }}>
     <.navigate to={&paths::edit_product(p.id)}>{&p.name}</.navigate>
-    <span>{t("app-in-stock", count = p.stock)}</span>
+    <span>{t("app-stock-total", total = p.stock, held = p.held)}</span>
     <button phx-click="adjust" phx-value-product={p.id} phx-value-by="-1">
       {t("app-stock-less")}
     </button>

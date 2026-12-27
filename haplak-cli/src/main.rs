@@ -19,6 +19,11 @@ use crate::core::rename::Haplak;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// The haplak a new app depends on: the version the starters are written for. Crates are
+/// versioned apart (plans/crate-versioning-policy.md), so it isn't this creator's own; raise it
+/// with haplak (`tests/new.rs` fails while it differs from the workspace's haplak).
+const HAPLAK_VERSION: &str = "0.4.0";
+
 #[derive(Parser)]
 #[command(name = "haplak", version, about = "Haplak's creator: writes new apps")]
 struct Cli {
@@ -108,7 +113,7 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let app = Names::new(&name)?;
             let haplak = match path {
-                None => Haplak::Version(env!("CARGO_PKG_VERSION").into()),
+                None => Haplak::Version(HAPLAK_VERSION.into()),
                 Some(p) => {
                     let p = p
                         .canonicalize()

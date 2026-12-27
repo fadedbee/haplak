@@ -4,7 +4,9 @@
 
 mod common;
 
+use haplak::db::Freshness;
 use haplak::testing::{Cluster, LiveClient, Outcome, http};
+use shop::models::Stock;
 use std::time::Duration;
 
 fn app() -> haplak::App {
@@ -58,6 +60,14 @@ async fn an_order_is_placed_and_confirmed_once() {
     );
     let basket = http(addr, "GET", "/basket", Some(&session), &[]).await;
     assert!(basket.unwrap().body.contains("Your basket is empty."));
+
+    // The towel it held is sold: gone from the stock, as from the basket.
+    let read = cluster.nodes[0]
+        .context
+        .db
+        .read(Freshness::Latest, |tx| tx.get::<Stock, _>(&8));
+    let towel = read.unwrap().unwrap();
+    assert_eq!((towel.stock, towel.held), (19, 0)); // <1>
 
     // The confirmation: sent by one node of the three, once.
     let mut sent = Vec::new();

@@ -54,7 +54,7 @@ fn templates_render_to_html_with_values_escaped() {
         html,
         "<h1 class=\"title\">Fruit &amp; veg</h1>\n<ul>\n<li class=\"fruit\">apple &lt;green&gt;: <span class=\"badge\">3</span></li>\n</ul>\n\n\
          <input name=\"q\" value=\"a&quot;b\" disabled>\n\
-         <a href=\"/items/Fruit &amp; veg\" data-phx-link=\"redirect\" data-phx-link-state=\"push\">More & more</a>\n\
+         <a href=\"/items/Fruit &amp; veg\" data-phx-link=\"redirect\" data-phx-link-state=\"push\" class=\"more\" title=\"Fruit &amp; veg\">More & more</a>\n\
          <style>p { color: red }</style>"
     );
     let empty = List { title: "x".into(), items: vec![], query: String::new(), busy: false }.render(&Lang::default()).to_html();
@@ -170,4 +170,21 @@ fn templates_render_in_the_viewers_language_and_zone() {
     assert!(ar.contains("١٬٥٠٠") && ar.contains("تم الحفظ"), "{ar}");
     // msg! checks the key and its arguments at build time.
     assert_eq!(haplak_view::msg!("view-size-mb", n = 3u64), haplak_view::Message::new("view-size-mb").arg("n", 3u64));
+}
+
+#[derive(Template)]
+#[template("tests/owned_args.heex")]
+struct OwnedArgs {
+    sign: String,
+    amount: &'static str,
+}
+
+/// A field given to a message whole (`n = @field`) needn't be `Copy`: rendering borrows the
+/// template, so it's cloned.
+#[test]
+fn fields_that_are_not_copy_can_be_message_arguments() {
+    let i18n = haplak_view::I18n::builtin();
+    let page = OwnedArgs { sign: "-".into(), amount: "4.20" };
+    assert_eq!(page.render(&i18n.lang("en-GB", haplak_view::TimeZone::UTC)).to_html(), "<p>-£4.20</p>");
+    assert_eq!(page.sign, "-", "still the template's");
 }

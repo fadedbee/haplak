@@ -5,7 +5,7 @@
          src={p.picture_path().unwrap_or_default()}>
     <.navigate to={&paths::product(p.id)}>{&p.name}</.navigate>
     <span class="price">{p.price()}</span>
-    <span class="muted">{t("app-in-stock", count = p.stock)}</span>
+    <span class="muted">{t("app-in-stock", count = p.available)}</span>
   </li>
 </ul>
 <p :if={@admin}>

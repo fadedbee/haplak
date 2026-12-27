@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img">
+  <!-- A teapot: its body, lid, knob, spout and handle. -->
+  <g fill="none" stroke="#8a4b2a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 14 h14 v6 a7 7 0 0 1 -7 7 h0 a7 7 0 0 1 -7 -7 z"/>
+    <path d="M10 14 a5 4 0 0 1 10 0"/>
+    <path d="M15 8 v2"/>
+    <path d="M8 17 l-5 -4 l2 7 l3 2"/>
+    <path d="M22 16 h3 a3 3 0 0 1 0 6 h-3"/>
+  </g>
+</svg>

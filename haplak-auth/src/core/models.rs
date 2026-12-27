@@ -1,6 +1,8 @@
 //! The models, kept in haplak-db like any other: the users, the cluster's settings (whether
-//! sign-ups are open, and the sign-up budget), the invitations used, recovery addresses, and
-//! the one-time links admins made.
+//! sign-ups are open, and the sign-up budget), the invitations used, two-factor logins and
+//! their recovery codes, recovery addresses, and the one-time links admins made.
+//!
+//! Every field holds one value: a user's recovery codes are a table, not a list in a row.
 
 use haplak_db::{AgreedTime, ClusterTime, Ref};
 use serde::{Deserialize, Serialize};
@@ -106,14 +108,15 @@ pub fn mail_tag(id: u64) -> String {
 
 /// A user's two-factor login (authenticator codes), if they have one: always defined, so
 /// every build can see that a user has it, and refuses them if it can't check codes.
-#[haplak_db::model(table_id = 65_003, version = 1)]
+///
+/// Version 2 moved the recovery codes to [`RecoveryCode`]. A database with older rows is
+/// refused as it opens, rather than opened without them.
+#[haplak_db::model(table_id = 65_003, version = 2)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TwoFactor {
-    /// The user's id.
+    /// Whose it is: a user can't be removed while this names them (`crate::remove_user`
+    /// removes both).
     #[primary_key]
-    pub user: u64,
-    /// The same, as a checked reference: a user can't be removed while this names them
-    /// (`crate::remove_user` removes both).
     pub account: Ref<User>,
     /// The shared secret, sealed (AES-256-GCM, under a key from the app's secret, with the
     /// user's id as associated data). Personal: left out of exports but backups.
@@ -128,12 +131,24 @@ pub struct TwoFactor {
     /// Wrong codes in a row, and until when they lock it (`None`: they never have).
     pub failures: u32,
     pub locked_until: Option<ClusterTime>,
-    /// SHA-256 hashes (hex) of the unused recovery codes.
-    #[export(skip)]
-    #[secret]
-    pub recovery: Vec<String>,
     /// When it was turned on (confirmed).
     pub enabled_at: Option<AgreedTime>,
+}
+
+/// An unused recovery code of a two-factor login: deleted as it's used, and with the login.
+#[haplak_db::model(table_id = 65_006, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryCode {
+    #[primary_key]
+    #[reference(on_delete = "cascade")]
+    pub two_factor: Ref<TwoFactor>,
+    /// Which of the codes made together it is, from 1.
+    #[primary_key]
+    pub number: u32,
+    /// Its SHA-256 (hex).
+    #[export(skip)]
+    #[secret]
+    pub hash: String,
 }
 
 /// The cluster's settings for users: one row ([`SETTINGS_ID`]). Until an admin first changes
@@ -168,13 +183,11 @@ pub struct InviteUsed {
 /// Where a user's reset links go, in an app with `AuthConfig::recovery_addresses`: an address
 /// that isn't the one they log in with, so it may be shared (a family's, say), and finds no
 /// one.
-#[haplak_db::model(table_id = 65_004, version = 1)]
+#[haplak_db::model(table_id = 65_004, version = 2)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    /// The user's id.
+    /// Whose it is (`crate::remove_user` removes both).
     #[primary_key]
-    pub user: u64,
-    /// The same, as a checked reference (`crate::remove_user` removes both).
     pub account: Ref<User>,
     /// In lower case. Personal data: left out of exports but backups.
     #[export(skip)]
@@ -245,6 +258,7 @@ mod tests {
         assert_eq!(User::references(), cleared("registered_by"));
         assert_eq!(InviteUsed::references(), cleared("user"));
         assert_eq!(TwoFactor::references(), [RefDef { index: "account".into(), model: User::TABLE_ID, name: "User", on_delete: OnDelete::Restrict }]);
+        assert_eq!(RecoveryCode::references(), [RefDef { index: "two_factor".into(), model: TwoFactor::TABLE_ID, name: "TwoFactor", on_delete: OnDelete::Cascade }]);
         let ann = user(1, "ann");
         let mut u = user(2, "bob");
         u.registered_by = Some(Ref::of(&ann));

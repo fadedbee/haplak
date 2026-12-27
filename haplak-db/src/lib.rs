@@ -38,6 +38,11 @@
 //! would leave it naming a row that doesn't exist is refused, so [`Tx::follow`] gives the row itself, and
 //! [`Tx::belonging_to`] finds the rows naming one. An [`Id<M>`] is the unchecked kind, for keys
 //! from outside and references that may outlive their rows.
+//! Reads can also be written in a SQL-like language with [`query!`](macro@query), checked as the
+//! crate compiles and compiled to the same key, index and range reads as the [`Tx`] methods
+//! ([`Query`], [`Tx::select`]), its `GROUP BY` and totals reading only the counts and sums the
+//! database keeps ([`GroupQuery`], [`ValueQuery`], [`Tx::select_value`]); the data [`console`]
+//! takes the same language, and writes the `Tx` calls a query stands for.
 //! Times are typed, and say whose clock they are by: an [`AgreedTime`] is when the write holding
 //! it was agreed, filled in as it commits; a [`ClusterTime`] is by the cluster's clocks
 //! ([`Database::now`]), for when something should happen; an [`ExternalTime`] is by someone
@@ -66,9 +71,11 @@ mod local_time;
 mod reference;
 mod model;
 mod blob;
+mod query;
 pub mod store_redb;
 mod sequence;
 mod tx;
+mod view;
 pub mod verify;
 pub mod watch;
 
@@ -77,7 +84,7 @@ pub use crate::core::apply::{apply, apply_command, skip, Halt, Outcome};
 pub use crate::core::envelope::{EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write};
 pub use crate::core::key::{Key, ToKey};
 pub use crate::core::amount::{Amount, IntType};
-pub use crate::core::schema::{Encoding, OnDelete, Reference, Schema, SumDef};
+pub use crate::core::schema::{Encoding, OnDelete, Reference, Schema, SumDef, SumRef};
 pub use crate::core::txn::{RowView, RawTx, RawTxError};
 pub use crate::database::{refused, Committed, Database, DbConfig, Error, Freshness, Migrated, DEFAULT_CACHE_BYTES, DEFAULT_COMPACT_EVERY_BYTES, MAX_COMMAND_BYTES, BLOB_WAIT};
 pub use crate::deadline::{FailingDeadline, Held as DeadlinesHeld};
@@ -85,15 +92,23 @@ pub use crate::core::fields::{Describe, FieldDef, FieldsDef, IndexInfo, Shape, T
 pub use crate::core::time::{AgreedTime, ClusterTime, Date, ExternalTime, NotADate};
 pub use crate::local_time::LocalTime;
 pub use crate::id::Id;
-pub use crate::reference::{probe as reference_probe, Follow, RefDef, RefTarget, References, Ref};
-pub use crate::model::{decode, encode, Index, IndexOn, Model, ModelCodec, Models, Narrowed, Only, Sum};
+pub use crate::reference::{probe as reference_probe, Follow, Owner, RefDef, RefTarget, References, Ref};
+pub use crate::view::{Readable, View, ViewSum, Watchable};
+#[doc(hidden)]
+pub use crate::view::{view_first_n, view_get, view_json, view_sum, view_total, view_watch, ViewFrom, ViewJson};
+pub use crate::model::{bound_of, decode, encode, Index, IndexOn, Model, ModelCodec, Models, Narrowed, Only, Sum};
 pub use crate::blob::{Blob, BlobField};
 pub use crate::store_redb::RedbSnapshot;
 pub use crate::sequence::Sequence;
 pub use crate::tx::Tx;
+pub use crate::query::{GroupQuery, Query, ValueQuery};
+#[doc(hidden)]
+pub use crate::query::hidden as __query;
 pub use crate::verify::{FileState, Verified, verify};
-pub use crate::watch::{Event, Watch, WATCH_CAPACITY};
-pub use haplak_db_macros::{embedded, model};
+pub use crate::watch::{Event, ViewEvent, ViewWatch, Watch, WATCH_CAPACITY};
+pub use haplak_db_macros::{db_view, embedded, model, query};
+#[doc(hidden)]
+pub use haplak_db_macros::{__query_expand, __view_expand};
 pub use haplak_message::Message;
 /// haplak-consensus, for `#[haplak_db::model]`'s generated code (blobs) and for apps that
 /// start their own nodes.

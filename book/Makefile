@@ -74,7 +74,7 @@ TODAY := $(shell LC_ALL=C date +'%-d %B %Y')
 # The same, as the EPUB's dc:date wants it (its title page shows the version line instead).
 ISO_TODAY := $(shell date +%F)
 
-.PHONY: all install check-tools clean print check check-code check-includes check-reference $(BOOKS)
+.PHONY: all install check-tools clean print check check-code check-includes check-reference check-appG $(BOOKS)
 
 all: $(BOOKS)
 
@@ -204,12 +204,13 @@ $(foreach b,$(BOOKS),$(foreach c,$(COUNTRIES),$(foreach p,$(PUBLISHERS),$(eval $
 # --- Checking the haplak book --------------------------------------------------
 # `make check` builds and tests the stages (all of them, or STAGES="ch02 ch03"), runs a
 # stage's check.sh if it has one (a real cluster, driven with curl), checks
-# that every listing's file and anchor exist, and builds the book's UK reading PDF and
-# EPUB. A chapter isn't finished until it passes.
-STAGES ?= $(sort $(notdir $(wildcard code/ch*)))
+# that every listing's file and anchor exist, that Appendix G's stage (appG) differs from
+# ch22's only by its queries, and builds the book's UK reading PDF and EPUB. A chapter isn't
+# finished until it passes.
+STAGES ?= $(sort $(notdir $(wildcard code/ch*))) appG
 CHECK_BOOK := haplak-book
 
-check: check-code check-includes check-reference $(OUTPUT_DIR)/$(CHECK_BOOK)/UK/$(CHECK_BOOK).pdf $(OUTPUT_DIR)/$(CHECK_BOOK)/common/$(CHECK_BOOK).epub
+check: check-code check-includes check-reference check-appG $(OUTPUT_DIR)/$(CHECK_BOOK)/UK/$(CHECK_BOOK).pdf $(OUTPUT_DIR)/$(CHECK_BOOK)/common/$(CHECK_BOOK).epub
 	@echo "check: stages $(STAGES), their listings and $(CHECK_BOOK) are good"
 
 # One stage at a time: every stage's binary is called shop, so two built together would
@@ -225,6 +226,10 @@ check-code:
 # Appendix E names every flag of the last stage's binary.
 check-reference:
 	tools/check-reference.sh
+
+# Appendix G's stage is ch22's, with `query!` in place of some reads, and nothing else.
+check-appG:
+	tools/check-appG.sh
 
 check-includes:
 	$(PANDOC) $(sort $(wildcard inputs/$(CHECK_BOOK)/*.md)) $(FILTERS) -t native -o /dev/null

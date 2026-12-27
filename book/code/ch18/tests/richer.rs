@@ -16,7 +16,7 @@ fn cards(html: &str) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn showing_more_grows_the_open_page() {
     let cluster =
-        haplak::testing::cluster("ch16-more", 1, app, shop::router).await;
+        haplak::testing::cluster("ch18-more", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let mut page =
         LiveClient::connect(addr, "/products", None).await.unwrap();
@@ -32,7 +32,7 @@ async fn showing_more_grows_the_open_page() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_card_is_the_same_in_the_catalogue_and_in_search() {
     let cluster =
-        haplak::testing::cluster("ch16-card", 1, app, shop::router).await;
+        haplak::testing::cluster("ch18-card", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let card = |html: &str| {
         let at = html.find("Linen tea towel").expect(html);

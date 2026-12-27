@@ -3,7 +3,7 @@
 # ANCHOR: name
 app-name = Kettle & Crumb
 # ANCHOR_END: name
-app-served-by = Served by node { $node }
+app-served-by = Served by { $node }
 app-nav-home = Home
 app-nav-products = Shop
 app-nav-basket = Basket
@@ -84,11 +84,16 @@ app-no-such-product = We don't sell that, or no longer do.
 app-stock-title = Stock
 app-stock-heading = Stock
 app-stock-help =
-    Every product, the fewest in stock first. Those running low are marked:
-    time to order more.
+    Every product, the fewest in the shop first. Those running low are
+    marked: time to order more.
 app-stock-less = One fewer
 app-stock-more = One more
 app-stock-sold = { $count } sold
+app-stock-total = { $total } in the shop, { $held ->
+    [0] none of them in baskets
+    [one] one of them in a basket
+   *[other] { $held } of them in baskets
+}.
 app-product-discontinued = No longer sold
 app-stock-discontinue = Discontinue
 app-stock-discontinued = Discontinued
@@ -96,16 +101,15 @@ app-stock-bring-back = Bring back
 app-takings-heading = Takings
 app-takings-none = No orders in the last week.
 app-discontinue-has-stock = { $count ->
-    [one] There's still one in stock: only a product with none left can be discontinued.
-   *[other] There are still { $count } in stock: only a product with none left can be discontinued.
-}
-app-discontinue-in-baskets = { $count ->
-    [one] A basket still holds one: it can be discontinued once that's bought or put back.
-   *[other] { $count } baskets still hold one: it can be discontinued once they're bought or put back.
+    [one] The shop still has one, on the shelf or in a basket: only a product with none left can be discontinued.
+   *[other] The shop still has { $count }, on the shelf or in baskets: only a product with none left can be discontinued.
 }
 app-stock-bring-back-first = It's discontinued: bring it back before adding stock.
 # ANCHOR: problems
 app-stock-below-none = There are none left to take away.
+app-stock-held =
+    Baskets hold the rest: none can be taken away until they're bought or
+    put back.
 app-not-changed =
     That couldn't be changed just now: the shop can't reach enough of its
     servers. Try again in a moment.
@@ -139,6 +143,8 @@ app-form-stock-bad = Give a whole number, 0 or more.
 
 app-basket-add = Put one in the basket
 app-sold-out = Sorry: someone else has just taken the last one.
+app-form-expired =
+    That page had been open too long, so nothing was changed. Try again.
 app-basket-title = Your basket
 app-basket-heading = Your basket
 app-basket-empty = Your basket is empty.

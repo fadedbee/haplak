@@ -1,9 +1,10 @@
 //! Putting products in baskets and taking them out: each change one
-//! transaction, which moves stock between the shop's shelves and the
-//! basket.
+//! transaction, writing one basket line, and giving the basket another half
+//! an hour. The product's row isn't written: its stock counts what baskets
+//! hold, and the database refuses a line that would hold more than is left.
 
-use crate::core::basket::{put_in, take_out};
-use crate::models::{Basket, Product};
+use crate::core::basket::{one_fewer, one_more};
+use crate::models::{Basket, BasketLine, Product};
 use haplak::db::{Database, Error, Id, Ref};
 use haplak::msg;
 use std::io::Read;
@@ -14,62 +15,57 @@ use std::time::Duration;
 /// How long a basket may be left alone before it's emptied.
 pub const IDLE: Duration = Duration::from_secs(30 * 60);
 
-/// Puts one of a product in a basket, taking it from the shop's stock.
+/// Puts one of a product in a basket. Refused (`Error::BelowSum`) if
+/// baskets already hold all the shop has.
 pub async fn add(
     db: &Arc<Database>,
     basket: String,
     product: u64,
 ) -> Result<(), Error> {
     let empty_at = db.now() + IDLE; // <1>
+    let basket = Basket {
+        id: basket,
+        empty_at,
+    };
     db.write_async(move |tx| {
         let found = tx.get::<Product, _>(&product)?;
-        let Some(mut product) = found else {
+        let Some(product) = found else {
             return Err(Error::Refused(msg!("app-no-such-product")));
         };
-        if product.discontinued {
-            return Err(Error::Refused(msg!("app-product-discontinued")));
-        }
-        let Some(left) = product.stock.checked_sub(1) else {
-            return Err(Error::Refused(msg!("app-sold-out"))); // <2>
-        };
-        product.stock = left;
-        let mut held = tx.get::<Basket, _>(&basket)?.unwrap_or(Basket {
-            id: basket.clone(),
-            lines: Vec::new(),
-            empty_at,
-        });
-        put_in(&mut held.lines, Ref::of(&product));
-        held.empty_at = empty_at; // <3>
-        tx.update(product)?; // <4>
-        tx.upsert(held)?;
+        tx.upsert(basket.clone())?; // <2>
+        let key = (Id::of(&basket), Id::of(&product));
+        let found = tx.get::<BasketLine, _>(&key)?;
+        let line = one_more(found, Ref::of(&basket), Ref::of(&product));
+        tx.upsert(line)?; // <3>
         Ok(())
     })
-    .await?; // <5>
+    .await?; // <4>
     Ok(())
 }
 // ANCHOR_END: add
 
 // ANCHOR: remove
-/// Takes one of a product out of a basket, back into the shop's stock.
+/// Takes one of a product out of a basket.
 pub async fn remove(
     db: &Arc<Database>,
     basket: String,
     product: u64,
 ) -> Result<(), Error> {
-    let product = Id::<Product>::new(product); // <1>
     let empty_at = db.now() + IDLE;
+    let basket = Basket {
+        id: basket,
+        empty_at,
+    };
+    let key = (Id::of(&basket), Id::<Product>::new(product)); // <1>
     db.write_async(move |tx| {
-        let Some(mut held) = tx.get::<Basket, _>(&basket)? else {
+        let Some(line) = tx.get::<BasketLine, _>(&key)? else {
             return Ok(());
         };
-        let Some(product) = take_out(&mut held.lines, product) else {
-            return Ok(());
-        };
-        held.empty_at = empty_at;
-        let mut product = tx.follow(&product)?; // <2>
-        product.stock += 1;
-        tx.update(product)?;
-        tx.update(held)?;
+        tx.update(basket.clone())?;
+        match one_fewer(line) {
+            Some(fewer) => drop(tx.update(fewer)?),
+            None => drop(tx.delete::<BasketLine, _>(&key)?), // <2>
+        }
         Ok(())
     })
     .await?;

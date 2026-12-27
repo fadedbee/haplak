@@ -73,9 +73,11 @@ async fn sitemap(
 /// feed.
 async fn feed(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let base = base(&app, &headers);
+    // ANCHOR: query
     let read = app.db.read_async(Freshness::Local, |tx| {
         tx.last_n_by(ProductIndex::added_at, .., NEWEST) // <1>
     });
+    // ANCHOR_END: query
     let Ok(products) = read.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };

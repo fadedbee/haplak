@@ -61,7 +61,7 @@ async fn add_to_basket(
     let added = baskets::add(&app.db, basket.clone(), product).await;
     let to = match added {
         Ok(()) => Redirect::to(&paths::basket()),
-        Err(Error::Refused(_)) => Redirect::to(&format!(
+        Err(Error::BelowSum { .. }) => Redirect::to(&format!(
             "{}?problem=sold-out",
             paths::product(product)
         )),

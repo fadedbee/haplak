@@ -5,7 +5,8 @@
 //! The built-in components, which the template macro knows by name (as
 //! Phoenix's `core_components.ex` provides them):
 //!
-//! - `<.navigate to="/x">` and `<.patch to="?p=2">`: live links.
+//! - `<.navigate to="/x">` and `<.patch to="?p=2">`: live links.  Other
+//!   attributes (`class="logo"`, say) go on the `<a>`.
 //! - `<.input form={f} name="amount" label="Amount, £" required/>`: a
 //!   labelled input with the form's value and the field's error.  Other
 //!   attributes go on the `<input>`.
@@ -21,7 +22,7 @@ use super::form::Form;
 use super::html::escape;
 use super::i18n::Lang;
 use haplak_message::Message;
-use super::rendered::{Dynamic, Rendered};
+use super::rendered::{Dynamic, Rendered, Statics};
 
 pub trait Template {
     fn render(&self, lang: &Lang) -> Rendered;
@@ -38,31 +39,39 @@ pub trait TextTemplate {
 /// `<.navigate to="/accounts">Accounts</.navigate>`: a link that navigates
 /// to another live view over the same socket (HEEx's `<.link navigate>`).
 /// Across `live_session`s, or without a connection, it is a plain link.
+/// `attrs` holds the other attributes, for the `<a>`.
 pub struct Navigate<'a> {
     pub to: &'a str,
+    pub attrs: Rendered,
     pub inner: Rendered,
 }
 
 impl Template for Navigate<'_> {
     fn render(&self, _: &Lang) -> Rendered {
-        const S: &[&str] = &["<a href=\"", "\" data-phx-link=\"redirect\" data-phx-link-state=\"push\">", "</a>"];
-        Rendered::new(S, vec![Dynamic::Text(escape(self.to)), Dynamic::Nested(self.inner.clone())])
+        const S: &[&str] = &["<a href=\"", "\" data-phx-link=\"redirect\" data-phx-link-state=\"push\"", ">", "</a>"];
+        link(S, self.to, &self.attrs, &self.inner)
     }
 }
 
 /// `<.patch to="?page=2">Next</.patch>`: a link that changes the URL of the
 /// current live view, which sees it in `handle_params` (HEEx's
-/// `<.link patch>`).
+/// `<.link patch>`).  `attrs` holds the other attributes, for the `<a>`.
 pub struct Patch<'a> {
     pub to: &'a str,
+    pub attrs: Rendered,
     pub inner: Rendered,
 }
 
 impl Template for Patch<'_> {
     fn render(&self, _: &Lang) -> Rendered {
-        const S: &[&str] = &["<a href=\"", "\" data-phx-link=\"patch\" data-phx-link-state=\"push\">", "</a>"];
-        Rendered::new(S, vec![Dynamic::Text(escape(self.to)), Dynamic::Nested(self.inner.clone())])
+        const S: &[&str] = &["<a href=\"", "\" data-phx-link=\"patch\" data-phx-link-state=\"push\"", ">", "</a>"];
+        link(S, self.to, &self.attrs, &self.inner)
     }
+}
+
+/// A live link, whose statics say how the client follows it.
+fn link(statics: Statics, to: &str, attrs: &Rendered, inner: &Rendered) -> Rendered {
+    Rendered::new(statics, vec![Dynamic::Text(escape(to)), Dynamic::Nested(attrs.clone()), Dynamic::Nested(inner.clone())])
 }
 
 fn nothing() -> Dynamic {
@@ -143,11 +152,16 @@ mod tests {
     #[test]
     fn links_carry_the_attributes_the_client_navigates_by() {
         let inner = Rendered::fixed(&["Accounts & more"]);
+        let none = Rendered::fixed(&[""]);
         assert_eq!(
-            Navigate { to: "/a?x=1&y=2", inner: inner.clone() }.render(&Lang::default()).to_html(),
+            Navigate { to: "/a?x=1&y=2", attrs: none.clone(), inner: inner.clone() }.render(&Lang::default()).to_html(),
             r#"<a href="/a?x=1&amp;y=2" data-phx-link="redirect" data-phx-link-state="push">Accounts & more</a>"#
         );
-        assert!(Patch { to: "?p=2", inner }.render(&Lang::default()).to_html().contains(r#"data-phx-link="patch""#));
+        let class = Rendered::fixed(&[r#" class="logo""#]);
+        assert_eq!(
+            Patch { to: "?p=2", attrs: class, inner }.render(&Lang::default()).to_html(),
+            r#"<a href="?p=2" data-phx-link="patch" data-phx-link-state="push" class="logo">Accounts & more</a>"#
+        );
     }
 
     #[test]

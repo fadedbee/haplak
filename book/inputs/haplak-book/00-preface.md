@@ -69,7 +69,9 @@ whether to use Haplak at all, read Chapter 1, then Chapter 4, which shows the cl
 
 The appendices are for reference: the Rust the book uses (Appendix A), the web for Rust
 developers (B), a guide for those coming from Rails, Django or Phoenix (C), getting your data
-out (D), every configuration setting (E), and every limit of the design in one place (F).
+out (D), every configuration setting (E), every limit of the design in one place (F),
+reads written in SQL with `query!` (G), and why every list in the shop is a table of its own,
+and when one might live inside a row instead (H).
 
 ## Conventions Used in This Book {.unnumbered}
 
@@ -129,12 +131,17 @@ writes into a new app: use any of it, and any listing, in your own programs, ope
 without asking and without keeping a notice. (The book's text is not: see the notice after
 the title page.)
 
-::: {.note title="Draft"}
-Where to download the stages will be given here.
-:::
+The stages are in the `book/code` directory of Haplak's repository,
+<https://github.com/fadedbee/haplak>, one directory per stage, beside the framework they
+build on.
 
 ## Acknowledgements {.unnumbered}
 
-::: {.note title="Draft"}
-To be written.
-:::
+Haplak stands on other people's work. Vincent Herlemont's native_db showed that Rust's
+macros could make tables out of structs, the idea behind Chapter 3's models. The cluster
+agrees through QuePaxa, the protocol of Pasindu Tennage, Bryan Ford and their colleagues,
+and its pages speak the protocol of Phoenix LiveView, whose client, by Chris McCord and the
+Phoenix team, Haplak serves unchanged. Beneath it all are the Rust crates it depends on
+(tokio, axum, redb, serde, rustls and Fluent, among many others) and the people who wrote
+them. The code and the text were written with the help of Claude, Anthropic's AI model.
+Most of all, I thank my family, for allowing me the time to work on such projects.

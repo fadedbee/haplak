@@ -86,7 +86,17 @@ impl ProductForm {
             .write_async(move |tx| {
                 let product = product.clone();
                 if let Some(id) = editing {
-                    tx.update(Product { id, ..product })?; // <1>
+                    let found = tx.get::<Product, _>(&id)?;
+                    let Some(now) = found else {
+                        let missing = msg!("app-no-such-product");
+                        return Err(Error::Refused(missing));
+                    };
+                    let stock = now.stock; // <1>
+                    tx.update(Product {
+                        id,
+                        stock,
+                        ..product
+                    })?;
                     return Ok(id);
                 }
                 let new = |id| Product { id, ..product };
@@ -99,6 +109,7 @@ impl ProductForm {
                 let taken = msg!("app-form-code-taken");
                 self.form.set_error("code", taken); // <4>
             }
+            Err(Error::Refused(why)) => self.form.set_problem(why),
             Err(_) => self.form.set_problem(msg!("app-not-changed")),
         }
     }

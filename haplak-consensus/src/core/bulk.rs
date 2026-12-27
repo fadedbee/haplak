@@ -381,7 +381,7 @@ impl FetchPolicy {
         if self.n < 2 {
             return None;
         }
-        let mut p = last.map_or(self.me, |l| l);
+        let mut p = last.unwrap_or(self.me);
         loop {
             p = (p + 1) % self.n as NodeId;
             if p != self.me {

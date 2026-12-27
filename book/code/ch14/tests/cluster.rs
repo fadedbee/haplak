@@ -106,7 +106,7 @@ async fn one_node_down_is_fine_but_two_stop_changes() {
         LiveClient::connect(cluster.addr(0), "/admin/stock", Some(&staff));
     let mut page = stock.await.unwrap();
     let more = [("product", "1"), ("by", "1")];
-    let seven = |html: &str| html.contains("7 in stock");
+    let seven = |html: &str| html.contains("7 in the shop");
     let soon = Duration::from_secs(5);
 
     cluster.nodes.remove(2).stop().await.unwrap(); // one of three

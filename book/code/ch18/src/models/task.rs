@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // ANCHOR: task
 /// A scheduled task, and when it's next to be done.
-#[haplak::model(table_id = 4, version = 1)]
+#[haplak::model(table_id = 6, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Task {
     #[primary_key]

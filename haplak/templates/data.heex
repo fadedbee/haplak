@@ -11,6 +11,7 @@
         <.navigate :if={t.known} to={&Asked::table(&t.name).path()}>{&t.name}</.navigate>
         <span :if={!t.known}>{&t.name}</span>
         <span :if={!t.known} class="muted">{t("haplak-data-unknown")}</span>
+        <span :if={t.view_of.is_some()} class="muted">{t("haplak-data-view", model = t.view_of.as_deref().unwrap_or(""))}</span>
       </td>
       <td>{t.rows}</td>
     </tr>

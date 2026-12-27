@@ -4,7 +4,8 @@ use haplak::db::Blob;
 use serde::{Deserialize, Serialize};
 
 // ANCHOR: v1
-/// A product, as version 1 stored it.
+/// A product, as version 1 stored it. (The bound on its stock isn't
+/// repeated: the shop only reads these rows now, and never writes one.)
 #[haplak::model(
     table_id = 1,
     version = 1,

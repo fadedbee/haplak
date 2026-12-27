@@ -6,6 +6,7 @@
 //! reported, not followed.
 
 use crate::core::client::ClientTree;
+use base64::Engine;
 use crate::core::params::encode;
 use crate::core::protocol::{ChanMsg, SERIALIZER_VSN};
 use futures_util::{SinkExt, StreamExt};
@@ -85,6 +86,14 @@ fn attr_after<'a>(html: &'a str, after: &str, name: &str) -> Option<&'a str> {
     Some(&rest[i..i + end])
 }
 
+/// The ticket in a page drawn where pages may move (its `haplak-rehome` meta), which carries
+/// its session to sockets at other names.
+pub fn page_ticket(html: &str) -> Option<String> {
+    let content = attr_after(html, "name=\"haplak-rehome\"", "content")?;
+    let json = content.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    serde_json::from_str::<Value>(&json).ok()?["ticket"].as_str().map(String::from)
+}
+
 /// The page's scripts and stylesheets, as the browser resolves them (`http://addr/...`): what
 /// `app.js` marks `phx-track-static`, so each join names them.
 fn tracked_files(html: &str, addr: SocketAddr) -> Vec<String> {
@@ -149,12 +158,49 @@ pub struct LiveClient {
     events: Vec<(String, Value)>,
     /// The page's scripts and stylesheets, named on each join.
     tracked: Vec<String>,
+    /// The protocol the node chose for the socket, if it chose one.
+    protocol: Option<String>,
+}
+
+/// Where [`LiveClient::connect_moved`] sends its socket.
+struct Moved<'a> {
+    page: &'a str,
+    here: &'a str,
+    ticket: Option<&'a str>,
 }
 
 impl LiveClient {
     /// Loads `path` over HTTP (it must be a live view, served 200), then
     /// connects and joins it, as a browser would.
     pub async fn connect(addr: SocketAddr, path: &str, cookie: Option<&str>) -> Result<LiveClient, String> {
+        Self::open(addr, path, cookie, None, "").await
+    }
+
+    /// As [`connect`](Self::connect), for a page at the name `page` (its socket's `Origin`)
+    /// whose socket goes to the name `here` (its `Host`), as a page moving to another node does:
+    /// the cookie loads the page but isn't sent with the socket (a browser sends it only to the
+    /// page's name); `ticket` is, in `Sec-WebSocket-Protocol` (the page's own is
+    /// [`page_ticket`]).
+    pub async fn connect_moved(addr: SocketAddr, path: &str, cookie: Option<&str>, page: &str, here: &str, ticket: Option<&str>) -> Result<LiveClient, String> {
+        Self::open(addr, path, cookie, Some(Moved { page, here, ticket }), "").await
+    }
+
+    /// As [`connect`](Self::connect) or, given `moved` (`page`, `here` and `ticket`, as
+    /// [`connect_moved`](Self::connect_moved) takes them), as that, for a page coming back
+    /// after it lost a socket: `why` (`lost`, `stopping` or `cannot-serve`) and `tries` go in the
+    /// socket's address, as the page's script sends them, for the node's figures
+    /// ([`OpenPages::figures`](crate::OpenPages::figures)).
+    pub async fn connect_back(addr: SocketAddr, path: &str, cookie: Option<&str>, moved: Option<(&str, &str, Option<&str>)>, why: &str, tries: u64) -> Result<LiveClient, String> {
+        let query = format!("&{}={}&{}={tries}", crate::core::figures::MOVED_PARAM, encode(why), crate::core::figures::TRIES_PARAM);
+        Self::open(addr, path, cookie, moved.map(|(page, here, ticket)| Moved { page, here, ticket }), &query).await
+    }
+
+    /// The protocol the node chose for the socket (`phoenix`, when offered a ticket).
+    pub fn protocol(&self) -> Option<&str> {
+        self.protocol.as_deref()
+    }
+
+    async fn open(addr: SocketAddr, path: &str, cookie: Option<&str>, moved: Option<Moved<'_>>, query: &str) -> Result<LiveClient, String> {
         let page = http(addr, "GET", path, cookie, &[]).await?;
         if page.status != 200 {
             return Err(format!("GET {path}: {} {}", page.status, page.location().unwrap_or("")));
@@ -168,13 +214,27 @@ impl LiveClient {
         });
         let id = id.ok_or("no live view container in the page")?.to_string();
         let session = attr_after(&page.body, "data-phx-main", "data-phx-session").ok_or("no data-phx-session")?.to_string();
-        let mut req = format!("ws://{addr}/live/websocket?_csrf_token={}&vsn={SERIALIZER_VSN}", encode(&csrf)).into_client_request().map_err(|e| e.to_string())?;
+        let mut req = format!("ws://{addr}/live/websocket?_csrf_token={}&vsn={SERIALIZER_VSN}{query}", encode(&csrf)).into_client_request().map_err(|e| e.to_string())?;
         let h = req.headers_mut();
-        h.insert("Origin", format!("http://{addr}").parse().map_err(|_| "bad origin")?);
-        if let Some(c) = cookie {
-            h.insert("Cookie", c.parse().map_err(|_| "bad cookie")?);
+        let parse = |v: String| v.parse().map_err(|_| format!("bad header value {v:?}"));
+        match &moved {
+            None => {
+                h.insert("Origin", parse(format!("http://{addr}"))?);
+                if let Some(c) = cookie {
+                    h.insert("Cookie", parse(c.to_string())?);
+                }
+            }
+            Some(m) => {
+                h.insert("Origin", parse(format!("http://{}", m.page))?);
+                h.insert("Host", parse(m.here.to_string())?);
+                if let Some(ticket) = m.ticket {
+                    let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
+                    h.insert("Sec-WebSocket-Protocol", parse(format!("{}, {}{bearer}", crate::core::rehome::PROTOCOL, crate::core::rehome::BEARER_PREFIX))?);
+                }
+            }
         }
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("WebSocket: {e}"))?;
+        let (ws, resp) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("WebSocket: {e}"))?;
+        let protocol = resp.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).map(String::from);
         let mut c = LiveClient {
             addr,
             ws,
@@ -191,6 +251,7 @@ impl LiveClient {
             next_file: 0,
             events: Vec::new(),
             tracked: tracked_files(&page.body, addr),
+            protocol,
         };
         match c.join(json!({"url": format!("http://{addr}{path}")}), None).await? {
             Outcome::Stayed => Ok(c),
@@ -429,6 +490,14 @@ impl LiveClient {
         self.settle(resp).await
     }
 
+    /// A `phx-click` sent without waiting for its answer, as a browser goes on while one is
+    /// handled: its ref.
+    pub async fn click_later(&mut self, event: &str, values: &[(&str, &str)]) -> Result<String, String> {
+        let value: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        let topic = self.topic.clone();
+        self.send(Some(self.join_ref.clone()), &topic, "event", json!({"type": "click", "event": event, "value": value})).await
+    }
+
     /// A `phx-change` on a form: `form` holds every field, `target` the one
     /// just changed; fields not yet touched are in `unused`.
     pub async fn change(&mut self, event: &str, form: &[(&str, &str)], target: &str, unused: &[&str]) -> Result<Outcome, String> {
@@ -478,6 +547,27 @@ impl LiveClient {
             if let Some((to, flash)) = self.to_follow.take() {
                 self.follow(&to, flash.as_deref()).await?;
             }
+        }
+    }
+
+    /// Waits for the node to tell this page to leave it ([`OpenPages::leave`](crate::OpenPages::leave)),
+    /// taking pushes meanwhile: why (`"stopping"` or `"cannot-serve"`), once the socket has
+    /// then closed.
+    pub async fn told_to_leave(&mut self, timeout: Duration) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let m = self.recv(left).await?;
+            if m.topic == crate::core::leave::TOPIC && m.event == crate::core::leave::EVENT {
+                let why = m.payload["reason"].as_str().unwrap_or("").to_string();
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                return match self.recv(left).await {
+                    Err(e) if e == "the server closed the socket" => Ok(why),
+                    Err(e) => Err(format!("told to leave ({why}), then: {e}")),
+                    Ok(m) => Err(format!("told to leave ({why}), but the socket stayed open: {}", m.encode())),
+                };
+            }
+            self.on_push(m);
         }
     }
 

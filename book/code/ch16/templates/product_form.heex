@@ -6,8 +6,8 @@
   <.input form={&@form} name="name" label={t("app-form-name")} required/>
   <.input form={&@form} name="price" label={t("app-form-price")} required
           inputmode="decimal"/>
-  <.input form={&@form} name="stock" label={t("app-form-stock")} required
-          inputmode="numeric"/>
+  <.input :if={@editing.is_none()} form={&@form} name="stock"
+          label={t("app-form-stock")} required inputmode="numeric"/>
   <.input form={&@form} name="description"
           label={t("app-form-description")}/>
   <button>{t("app-form-save")}</button>

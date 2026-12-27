@@ -222,11 +222,19 @@ Writing them is the shop's first transaction:
 4. `write` returns once the transaction has been decided and applied. Its `value` is what
    the closure returned.
 
-The shop seeds as each node starts. The router is built once per node, with the database
-open, so `router` calls `seed` first:
+The shop seeds as each node starts. `App::on_start` gives the app work to do then, once the
+node's database is open and before its pages are served:\index{on\_start@\texttt{on\_start}}
 
-```{.rust include="ch03/src/lib.rs" anchor="seeding"}
+```{.rust include="ch03/src/lib.rs" anchor="app"}
 ```
+
+The work is a function, given the node's `Context`, which calls `seed`:
+
+```{.rust include="ch03/src/lib.rs" anchor="on_start"}
+```
+
+Every node runs it, every time it starts, which is why `seed` must do nothing when the
+catalogue isn't empty. An error stops the node from starting, with the error's message.
 
 Run the shop, and the node seeds its catalogue:
 
@@ -240,11 +248,6 @@ n0 | serving http://127.0.0.1:8080
 Stop it and run it again, and it says nothing about seeding: the table isn't empty, so the
 closure returns 0 without writing.
 
-::: {.note title="Draft"}
-`router` is not the natural home for start-up work: `haplak::App` should offer a hook that
-runs once the database is open (an `on_start`, say). Until it does, seeding happens here.
-:::
-
 ## Looking at the Data
 
 The products are on the page, but what's in the database? With another framework you'd open
@@ -256,11 +259,11 @@ database, so stop the shop with Ctrl-C, and ask it something:
 $ cargo run -q -- console --config .haplak/dev/n0.json
 Reading only. Type help for the commands.
 shop> tables
-table     version  rows
---------  -------  ----
-NodeCode  1        1
-Product   1        8
-Sequence  1        1
+table       version  rows
+----------  -------  ----
+KnownModel  1        3
+Product     1        8
+Sequence    1        1
 shop> last 2 Product
 id  code             name             price_pence  stock  description
 --  ---------------  ---------------  -----------  -----  ------------...
@@ -307,112 +310,74 @@ rejected. Each of those nodes runs its closure again, finds eight products, and 
 without writing anything.
 
 You can read the log for yourself. Each node keeps it in `.haplak/dev/n0/log/`, one entry a
-line, and each entry holds the transaction as text. With *jq*, this shows the transactions
-decoded:
+line, and the console's `log` command\index{console!log@\texttt{log}} decodes it. With the
+shop stopped:
 
 ```console
-$ jq '.cmds[].text |= fromjson' .haplak/dev/n0/log/0.jsonl
+$ cargo run -q -- console --config .haplak/dev/n0.json
+Reading only. Type help for the commands.
+shop> log
+slot  by  at                        commands
+----  --  ------------------------  ------------------------------------
+0     n0  2026-12-27T10:47:06.793Z  define Product, KnownModel, Sequence
+1     n0  2026-12-27T10:47:06.796Z  writes KnownModel (3)
+2     n0  2026-12-27T10:47:06.799Z  writes Product (8), Sequence
+
+log SLOT shows one in full: log 2
 ```
 
-The first entry (slot 0) records the definition of `Product`, which the database adds to
-the log before the model is first used, and the second records which models this node's code
-knows (Chapter 14 uses it). The third is the seeding transaction, shortened here to three of
-its reads and two of its writes (the real entry has all eight products):
+Each entry fills one *slot*\index{slot} of the log. The first (slot 0) records the definitions
+of `Product` and of Haplak's own two models, which the database adds to the log before they
+are first used, and the second records which models this node's code knows, a row for each
+(Chapter 14 uses them). The third is the seeding transaction, shortened here to its first two products (its
+rows are cut short too, to fit the page):
 
-```json
-{
-  "slot": 2,
-  "by": 0,
-  "at": 1797492144954,
-  "cmds": [
-    {
-      "id": {
-        "node": 0,
-        "inc": 1,
-        "seq": 2
-      },
-      "key": "0-c585ab44cf7ebb2cdea13e02.1",
-      "text": {
-        "format": 5,
-        "reads": [
-          {
-            "count": {
-              "model": 1,
-              "seen": 0
-            }
-          },
-          {
-            "get": {
-              "model": 65500,
-              "key": "00000001",
-              "version": null
-            }
-          },
-          {
-            "get": {
-              "model": 1,
-              "key": "0000000000000001",
-              "version": null
-            }
-          }
-        ],
-        "writes": [
-          {
-            "put": {
-              "model": 1,
-              "key": "0000000000000001",
-              "value": {
-                "json": "{\"id\":1,\"code\":\"brown-betty-4\",\"name\":\"Brown Betty teapot, four cups\",\"price_pence\":2400,\"stock\":6,\"description\":\"The classic round teapot, in red clay with a brown glaze.\"}"
-              },
-              "indexes": [
-                {
-                  "index": "code",
-                  "key": "62726f776e2d62657474792d340000"
-                },
-                {
-                  "index": "price_pence",
-                  "key": "0000000000000960"
-                }
-              ],
-              "model_version": 1
-            }
-          },
-          {
-            "put": {
-              "model": 65500,
-              "key": "00000001",
-              "value": {
-                "json": "{\"model\":1,\"next\":9}"
-              },
-              "model_version": 1
-            }
-          }
-        ]
-      }
-    }
-  ]
-}
+```console
+shop> log 2
+slot 2, proposed by n0 at 2026-12-27T10:47:06.799Z
+command 2
+  reads:
+    count Product: 0
+    get Sequence 1: absent
+    last 1 Product: none
+    get Product 1: absent
+    get Product 2: absent
+    ...
+  writes:
+    put Product 1 (model version 1)
+      {"id":1,"code":"brown-betty-4","name":"Brown Betty teapot, four cups"…
+      index code brown-betty-4, index price_pence 2400
+    put Product 2 (model version 1)
+      {"id":2,"code":"brown-betty-6","name":"Brown Betty teapot, six cups",…
+      index code brown-betty-6, index price_pence 2800
+    ...
+    put Sequence 1 (model version 1)
+      {"model":1,"next":9}
 ```
 
-- `by` is the node that proposed the entry, and `at` the time it did, in milliseconds.
-- The first read is the `is_empty` call: a *count* of model 1, the products, which saw none.
-  It holds only if there are still none when the entry is checked.
-- Model 65500 is the database's own: the table of counters that serial keys come from. The
-  transaction read the products' counter (`version` `null` means "there is no such row",
-  since no product had been numbered yet), and its last write leaves the counter at 9, the
-  next product's id.
-- Each insert reads too: a `get` of the new key, which must not be there.
-- The other write is a product's row, its key (the id, 1, as eight bytes in hex) and its index
-  entries. `62726f...` is `brown-betty-4`, in the order-keeping encoding, and
-  `0000000000000960` is 2400, the price in pence, which is how numbers come to sort as
-  numbers. As each node applies the entry, it checks that no other row has the same key in a
-  unique index, so a code that another transaction took first is refused here.
+- Node 0 proposed the slot, at the time shown. A slot can hold several commands, each one
+  transaction; this one holds one, the log's command 2.
+- The first read is the `is_empty` call: a *count* of the products, which saw none. It
+  holds only if there are still none when the entry is checked.
+- `Sequence` is the database's own table of the counters that serial keys come from. The
+  transaction read the products' counter, which was absent, since no product had been
+  numbered yet. Without a counter, the first id comes after the largest in the table, so it
+  read the table's last row too, and there was none. Its last write leaves the counter at 9,
+  the next product's id.
+- Each insert reads too: a `get` of the new key, which must be absent. A read that finds a
+  row says which command last wrote it (`written by command 2`), and holds only if no
+  command has written it since.
+- Each product's write is its row, as JSON, and its index entries: its `code`, and its
+  price in pence. As each node applies the entry, it checks that no other row has the same
+  key in a unique index, so a code that another transaction took first is refused here.
 
-::: {.note title="Draft"}
-The transaction is JSON held in a JSON string, so the row's JSON is escaped twice, and
-keys are shown as hex. Making the log readable as it stands is planned; this section will
-be revised when it is.
-:::
+Keys are shown as you'd type them in the console (`get Product 1`). In the log itself they
+are bytes, in an order-keeping encoding: 2400 is eight bytes, big-endian, which is how
+numbers come to sort as numbers, and `brown-betty-4` is its UTF-8 bytes and an end marker.
+`log 2 --json` gives the same as JSON, for *jq*, and `log 2..5` a range of slots. The files
+are JSON too, an entry a line, with each transaction as written, so
+`jq . .haplak/dev/n0/log/0.jsonl` reads them; the console adds the models' names and the keys
+as you'd type them.
 
 ::: {.sidebar .rustaceans title="Why not lock rows, as other databases do?"}
 A database server locks the rows a transaction touches, so another transaction waits. That

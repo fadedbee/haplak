@@ -6,6 +6,6 @@ a { color: inherit; }
 button { font: inherit; padding: 0.4rem 0.9rem; }
 .muted { color: #666; }
 footer { margin-block-start: 2rem; font-size: 0.9rem; }
-.bar > a { display: flex; align-items: center; gap: 0.5rem; text-decoration: none; }
+.logo { display: flex; align-items: center; gap: 0.5rem; text-decoration: none; }
 .teas { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 #advice { font-weight: bold; }

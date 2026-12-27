@@ -1,7 +1,7 @@
 # The app's messages. Every key starts "app-".
 
 app-name = Haplak Starter Minimal
-app-served-by = Served by node { $node }
+app-served-by = Served by { $node }
 
 ## The home page
 

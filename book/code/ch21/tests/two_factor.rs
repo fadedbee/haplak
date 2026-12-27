@@ -17,7 +17,8 @@ const PASSWORD: &str = "correct horse battery";
 /// The code an authenticator app shows for the next 30 seconds: the
 /// current one was spent setting it up.
 fn next_code(secret: &str) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let step = totp::step(now.unwrap().as_secs()) + 1;
     totp::code(&totp::from_base32(secret).unwrap(), step)
 }

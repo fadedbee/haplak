@@ -22,7 +22,7 @@ async fn the_home_page_and_its_stylesheet_answer() {
     assert_eq!(home.status, 200);
     assert!(
         home.body.contains("It works")
-            && home.body.contains("Served by node 0"),
+            && home.body.contains("Served by node0"),
         "{}",
         home.body
     );

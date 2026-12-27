@@ -167,6 +167,12 @@ pub fn configs(layout: &Layout) -> Vec<(String, Value)> {
             if layout.proxy_protocol {
                 config["proxy_protocol"] = json!(true);
             }
+            // On one machine there's no DNS to find another node by, so a live page whose node
+            // has gone tries each node's address in turn (in order of id). Not when they listen
+            // on every address, which no browser can be sent to.
+            if layout.public.is_none() && layout.places.len() > 1 && layout.places.iter().all(|q| q.http.parse::<std::net::SocketAddr>().is_ok_and(|a| !a.ip().is_unspecified())) {
+                config["rehome"] = layout.places.iter().map(|q| json!(q.http)).collect();
+            }
             if !p.ports.is_empty() {
                 config["ports"] = p.ports.iter().map(|(port, at)| (port.to_string(), json!(at))).collect::<serde_json::Map<_, _>>().into();
             }
@@ -226,6 +232,12 @@ mod tests {
         assert_eq!(n1["secret_file"], ".haplak/dev/secret");
         assert!(n1.get("base_url").is_none());
         assert!(n1["node"].get("dns").is_none() && n1.get("tls").is_none());
+        assert_eq!(n1["rehome"], json!(["127.0.0.1:8080", "127.0.0.1:8081", "127.0.0.1:8082"]), "every node's address, for pages to move to");
+        // Not for one node, nor for nodes listening on every address.
+        let one = super::configs(&dev_layout(&DevConfig { nodes: 1, ..DevConfig::default() }, "d", "shop"));
+        assert!(one[0].1.get("rehome").is_none());
+        let everywhere = super::configs(&dev_layout(&DevConfig { host: "0.0.0.0".into(), ..DevConfig::default() }, "d", "shop"));
+        assert!(everywhere[0].1.get("rehome").is_none());
     }
 
     fn hosts(hosts: &[&str]) -> Vec<crate::Host> {

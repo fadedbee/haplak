@@ -4,7 +4,7 @@
 
 mod common;
 
-use haplak_db::{refused, Database, DbConfig, Error, Freshness, Models};
+use haplak_db::{refused, Database, DbConfig, Error, Freshness, Models, Outcome};
 use common::{free_port, temp_dir};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,6 +33,10 @@ fn node(dir: &std::path::Path, i: u16, peers: Vec<haplak_consensus::Peer>) -> ha
 }
 
 fn cluster_with_peers(name: &str) -> (std::path::PathBuf, Vec<Database>, Vec<haplak_consensus::Peer>) {
+    cluster_configured(name, config)
+}
+
+fn cluster_configured(name: &str, config: fn(&std::path::Path, u16) -> DbConfig) -> (std::path::PathBuf, Vec<Database>, Vec<haplak_consensus::Peer>) {
     let dir = temp_dir(name);
     let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
     // All three open at once: each records the same schema, and all must agree.
@@ -189,5 +193,44 @@ fn a_diverged_node_is_outvoted_and_stops() {
     let late = dbs[1].write(|tx| tx.insert(Account { id: 1_000_000, email: "late@x".into(), balance_pence: 0 }));
     assert!(late.is_ok(), "{late:?}");
     let _ = n2.shutdown();
+    shutdown(dir, dbs);
+}
+
+/// A write on a node without a quorum gives up with `OutcomeUnknown`, and doesn't stop the
+/// cluster writing once a quorum is back without the last node: the write commits then,
+/// as "it may still commit" says, and later writes after it.  (It used to stop every
+/// write until the third node returned: see haplak-consensus's
+/// `a_command_tried_without_a_quorum_does_not_stop_the_cluster`.)
+#[test]
+fn a_write_without_a_quorum_commits_once_one_is_back() {
+    // Longer than the floor margin (1 s), so the returning node's floor would be above the
+    // write's stamp; shorter than the default, to keep the test quick.
+    let (dir, mut dbs, peers) = cluster_configured("below-quorum", |dir, i| DbConfig { write_timeout_ms: 3_000, ..config(dir, i) });
+    let account = |id: u64| Account { id, email: format!("q{id}@x"), balance_pence: 0 };
+    dbs[0].write(|tx| tx.insert(account(1))).unwrap();
+    dbs.pop().unwrap().shutdown().unwrap();
+    dbs.pop().unwrap().shutdown().unwrap();
+    common::wait_until(10, "node 0 sees no quorum", || !dbs[0].node().status().snapshot().quorum());
+    let key = match dbs[0].write(|tx| tx.insert(account(2))) {
+        Err(Error::OutcomeUnknown { key }) => key,
+        other => panic!("nothing commits without a quorum: {other:?}"),
+    };
+    // Still waiting, and the node still reads what it has.
+    assert!(dbs[0].outcome(&key).unwrap().is_none());
+    assert_eq!(dbs[0].read(Freshness::Local, |tx| tx.count::<Account>()).unwrap(), 1);
+
+    let n1 = Database::open(node(&dir, 1, peers), Models::new().define::<Account>().unwrap(), config(&dir, 1)).unwrap();
+    common::wait_until(10, "node 0 sees a quorum again", || dbs[0].node().status().snapshot().quorum());
+    let started = std::time::Instant::now();
+    let after = dbs[0].write(|tx| tx.insert(account(3))).expect("a quorum is back");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    let earlier = dbs[0].outcome(&key).unwrap().expect("the write tried without a quorum was applied");
+    assert!(matches!(earlier.outcome, Outcome::Committed), "{:?}", earlier.outcome);
+    assert!(earlier.slot < after.slot, "it committed first");
+    for db in [&dbs[0], &n1] {
+        let ids: Vec<u64> = db.read(Freshness::AtLeast(after.slot), |tx| tx.all::<Account>()).unwrap().iter().map(|a| a.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+    }
+    dbs.push(n1);
     shutdown(dir, dbs);
 }

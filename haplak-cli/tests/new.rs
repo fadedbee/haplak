@@ -111,7 +111,7 @@ fn a_new_app_is_the_starter_renamed() {
 }
 
 #[test]
-fn a_released_app_depends_on_the_creators_version() {
+fn a_released_app_depends_on_the_haplak_its_starter_is_written_for() {
     let dir = scratch("released");
     let out = haplak(&["new", "shop", "--no-git", "--dir", dir.to_str().unwrap()]);
     assert!(
@@ -120,10 +120,20 @@ fn a_released_app_depends_on_the_creators_version() {
         String::from_utf8_lossy(&out.stderr)
     );
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    // The workspace's haplak, which the starter is built and tested against: not the
+    // creator's own version, as crates are versioned apart.
+    let framework = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../haplak/Cargo.toml"),
+    )
+    .unwrap();
+    let version = framework
+        .lines()
+        .find_map(|l| l.strip_prefix("version = \""))
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap();
     assert!(
         manifest.contains(&format!(
-            "haplak = {{ version = \"{}\", default-features = false, features = [\"mimalloc\"] }}",
-            env!("CARGO_PKG_VERSION")
+            "haplak = {{ version = \"{version}\", default-features = false, features = [\"mimalloc\"] }}"
         )),
         "{manifest}"
     );

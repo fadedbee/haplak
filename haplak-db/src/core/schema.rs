@@ -55,6 +55,20 @@ pub struct SumDef {
     /// The type of what it adds up (each row's value), which gives its total's type: the next
     /// wider type of the same signedness (an `i64`'s total is an `i128`).
     pub of: IntType,
+    /// A bound: each row's value is at least another model's sum, for the group that is this
+    /// row (a product's `stock` is at least its basket lines' `quantity_by_product`). A write
+    /// that would leave a row below it is refused, on every node (`Outcome::BelowSum`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<SumRef>,
+}
+
+/// A sum of another model, which a bound names: its model and its name. It is grouped by a
+/// reference to the bounded model, so each group is one of the bounded model's rows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SumRef {
+    pub model: TableId,
+    pub sum: String,
 }
 
 impl SumDef {
@@ -147,7 +161,7 @@ impl Schema {
     /// Gives `model` sum `name`, grouped by index `by` (or not), for tests.
     pub fn sum(mut self, model: TableId, name: &str, by: Option<&str>) -> Schema {
         let def = self.models.get_mut(&model).expect("the model is defined");
-        def.sums.insert(name.to_string(), SumDef { by: by.map(str::to_string), over: None, building: false, of: IntType::I64 });
+        def.sums.insert(name.to_string(), SumDef { by: by.map(str::to_string), over: None, building: false, of: IntType::I64, at_least: None });
         self
     }
 

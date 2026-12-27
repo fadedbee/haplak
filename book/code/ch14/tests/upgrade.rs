@@ -75,9 +75,8 @@ async fn a_rolling_upgrade_migrates_once_every_node_can() {
     cluster.restart(0, new_app, shop::router).await; // <1>
     tokio::time::sleep(Duration::from_secs(2)).await;
     let n0 = &cluster.nodes[0].context.db;
-    let building = n0.read(Freshness::Latest, |tx| {
-        tx.range_by(ProductIndex::stock, ..)
-    });
+    let building = n0
+        .read(Freshness::Latest, |tx| tx.range_by(ProductIndex::stock, ..));
     assert!(matches!(building, Err(Error::IndexBuilding { .. }))); // <2>
 
     // So a node on version 1 can still write.

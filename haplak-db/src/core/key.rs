@@ -338,6 +338,8 @@ fn decode_one(bytes: &[u8], at: &mut usize, shape: &super::fields::Shape) -> Res
         }
         S::Tuple(parts) => J::Array(parts.iter().map(|p| decode_one(bytes, at, p)).collect::<Result<_, _>>()?),
         S::Id { key, .. } => decode_one(bytes, at, key)?,
+        // A time's key is its milliseconds since 1970, as it is written in JSON.
+        S::Time(_) => J::from(be!(u64)),
         // As `Date` writes its key (year, month, day), and as it is written in JSON.
         S::Date => {
             let (y, m, d) = (be!(u16), be!(u8), be!(u8));
@@ -358,6 +360,8 @@ mod tests {
         let k = (1.5f64, 'x', true).to_key();
         assert_eq!(decode_key(&k, &Shape::Tuple(vec![Shape::F64, Shape::Char, Shape::Bool])).unwrap(), serde_json::json!([1.5, "x", true]));
         assert_eq!(decode_key(&(-1.25f32).to_key(), &Shape::F32).unwrap(), serde_json::json!(-1.25));
+        let time = Shape::Time(super::super::fields::TimeSource::Agreed);
+        assert_eq!(decode_key(&(3u64, 1_798_307_851_992u64).to_key(), &Shape::Tuple(vec![Shape::U64, time])).unwrap(), serde_json::json!([3, 1_798_307_851_992u64]));
         assert_eq!(decode_key(&None::<u8>.to_key(), &Shape::Option(Box::new(Shape::U8))).unwrap(), serde_json::Value::Null);
         assert!(decode_key(&7u32.to_key(), &Shape::U64).is_err(), "the wrong width");
         // A date as it is in JSON, so it deserialises back (as a sum grouped by a day's do).

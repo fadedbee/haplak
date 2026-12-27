@@ -290,14 +290,14 @@ pub(crate) fn insert_user(tx: &mut Tx, config: &AuthConfig, user: &User) -> Resu
 /// there was one.
 pub fn remove_user(tx: &mut Tx, id: u64) -> Result<Option<User>, Error> {
     let Some(user) = tx.get::<User, _>(&id)? else { return Ok(None) };
-    if tx.get::<Recovery, _>(&id)?.is_some() {
-        tx.delete::<Recovery, _>(&id)?;
+    if tx.get::<Recovery, _>(&Id::<User>::new(id))?.is_some() {
+        tx.delete::<Recovery, _>(&Id::<User>::new(id))?;
     }
     for link in tx.all_by(PasswordLinkIndex::account, &Ref::of(&user))? {
         tx.delete::<PasswordLink, _>(&link.id)?;
     }
-    if tx.get::<TwoFactor, _>(&id)?.is_some() {
-        tx.delete::<TwoFactor, _>(&id)?;
+    if tx.get::<TwoFactor, _>(&Id::<User>::new(id))?.is_some() {
+        tx.delete::<TwoFactor, _>(&Id::<User>::new(id))?;
     }
     let user = tx.delete::<User, _>(&id)?;
     haplak_mail::forget(tx, &user.mail_tag())?;
@@ -432,7 +432,7 @@ impl Auth {
     /// Whether user `id` logs in with a code (a confirmed two-factor login), as the cluster
     /// has it now.
     pub async fn has_two_factor(&self, id: u64) -> Result<bool, Error> {
-        let row = self.db.read_async(Freshness::Latest, move |tx| tx.get::<TwoFactor, _>(&id)).await?;
+        let row = self.db.read_async(Freshness::Latest, move |tx| tx.get::<TwoFactor, _>(&Id::<User>::new(id))).await?;
         Ok(row.is_some_and(|t| t.confirmed))
     }
 
@@ -443,7 +443,7 @@ impl Auth {
             return false;
         }
         let id = user.id;
-        !self.db.read(Freshness::Local, move |tx| tx.get::<TwoFactor, _>(&id)).ok().flatten().is_some_and(|t| t.confirmed)
+        !self.db.read(Freshness::Local, move |tx| tx.get::<TwoFactor, _>(&Id::<User>::new(id))).ok().flatten().is_some_and(|t| t.confirmed)
     }
 
     pub(crate) fn failed(&self, net: Option<Network>) -> Result<Login, Error> {

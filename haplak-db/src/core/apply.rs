@@ -90,7 +90,7 @@
 use super::amount::Amount;
 use super::envelope::{DecodeError, Envelope, IndexKey, KeyRange, TableId, Read, Write, EDGE_LIMIT, FORMAT};
 use super::key::Key;
-use super::schema::{ModelDef, Schema, SumDef};
+use super::schema::{ModelDef, Schema, SumDef, SumRef};
 use super::store::{Row, Store, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +116,9 @@ pub enum Outcome {
     /// A sum's total (sum `sum` of `model`) would have passed what its type holds: nothing
     /// was applied.
     SumOverflow { model: TableId, sum: String },
+    /// A row (`key`, of `model`) would have had less for its bounded sum `sum` than its bound,
+    /// sum `by_sum` of model `by`, for it: `short_by` less. Nothing was applied.
+    BelowSum { model: TableId, sum: String, key: Key, by: TableId, by_sum: String, short_by: Amount },
     /// Not a transaction this code would write (bad JSON, an unknown model or index):
     /// nothing was applied.
     Invalid { reason: String },
@@ -360,7 +363,45 @@ fn decide<S: Store>(store: &S, e: &Envelope) -> Outcome {
     if let Some((model, sum)) = overflow(store, &finals) {
         return Outcome::SumOverflow { model, sum };
     }
+    if let Some(below) = below(store, &finals) {
+        return below;
+    }
     Outcome::Committed
+}
+
+/// The first bound (`SumDef::at_least`) the writes would break: a row whose value for a
+/// bounded sum would be less than the other model's total for the group that is the row. Each
+/// row written of a bounded model is checked, and each row whose group's total the writes
+/// change. A row with no value for the sum (none, or written before the bound) isn't bounded.
+fn below<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> Option<Outcome> {
+    let changes = total_changes(store, finals);
+    let puts_sums = finals.values().any(|w| matches!(w, Write::Put { sums, .. } if !sums.is_empty()));
+    if changes.is_empty() && !puts_sums {
+        return None;
+    }
+    let schema = store.recorded_schema();
+    let bounds: Vec<(TableId, &String, &SumRef)> =
+        schema.models.iter().flat_map(|(m, d)| d.sums.iter().filter(|(_, s)| !s.building).filter_map(move |(n, s)| s.at_least.as_ref().map(|r| (*m, n, r)))).collect();
+    let mut checks: BTreeSet<(usize, Key)> = BTreeSet::new();
+    for (i, (model, _, r)) in bounds.iter().enumerate() {
+        checks.extend(finals.iter().filter(|((m, _), w)| m == model && matches!(w, Write::Put { .. })).map(|((_, k), _)| (i, k.clone())));
+        checks.extend(changes.keys().filter(|(m, s, _)| *m == r.model && *s == r.sum).map(|(_, _, g)| (i, g.clone())));
+    }
+    for (i, key) in checks {
+        let (model, name, r) = bounds[i];
+        let value = match finals.get(&(model, key.clone())) {
+            Some(Write::Put { sums, .. }) => sums.get(name).copied(),
+            Some(Write::Remove { .. }) => None,
+            None => store.get(model, &key).and_then(|row| row.sums.get(name).copied()),
+        };
+        let Some(value) = value else { continue };
+        let change = changes.get(&(r.model, r.sum.clone(), key.clone())).copied().unwrap_or_default();
+        let total = store.sum_total(r.model, &r.sum, &key) + change;
+        if value < total {
+            return Some(Outcome::BelowSum { model, sum: name.clone(), key, by: r.model, by_sum: r.sum.clone(), short_by: total - value });
+        }
+    }
+    None
 }
 
 /// The first sum (its model and name) whose total the writes would take past its type.
@@ -882,7 +923,7 @@ mod tests {
         let unknown_index = Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("colour", "red")])]);
         assert!(matches!(apply(&mut s, 1, 0, &unknown_index), Outcome::Invalid { .. }));
         assert!(matches!(apply_command(&mut s, 2, 0, "not json"), Ok(Outcome::Invalid { .. })));
-        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":7,"writes":[]}"#), Err(Halt::UnknownFormat(7)));
+        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":8,"writes":[]}"#), Err(Halt::UnknownFormat(8)));
         assert_eq!(s.applied_index(), 3, "a halt does not count as applied");
         assert!(s.scan(ITEM, &KeyRange::all()).is_empty());
     }
@@ -997,6 +1038,61 @@ mod tests {
             let mut s = MemStore::with_schema(&schema());
             let big = Envelope::new(vec![], vec![order(1, 10, &[], u64::MAX)]);
             assert!(matches!(apply(&mut s, 0, 0, &big), Outcome::Invalid { reason } if reason.contains("i64")));
+        }
+
+        /// A product's `stock` (a sum of its own) is at least its lines' `by_product`.
+        mod bounds {
+            use super::*;
+            use crate::core::schema::SumRef;
+
+            const PRODUCT: TableId = 4;
+            const LINE: TableId = 5;
+
+            fn schema() -> Schema {
+                let mut s = Schema::new().model(PRODUCT, "Product", 1, &[]).sum(PRODUCT, "stock", None).model(LINE, "Line", 1, &[("product", false)]).sum(LINE, "by_product", Some("product"));
+                s.models.get_mut(&PRODUCT).unwrap().sums.get_mut("stock").unwrap().at_least = Some(SumRef { model: LINE, sum: "by_product".into() });
+                s
+            }
+
+            fn product(k: u32, stock: i64) -> Write {
+                let sums = [("stock".to_string(), Amount::from(stock))].into();
+                Write::Put { model: PRODUCT, key: k.to_key(), value: json("{}"), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums }
+            }
+
+            fn line(k: u32, product: u32, quantity: i64) -> Write {
+                let sums = [("by_product".to_string(), Amount::from(quantity))].into();
+                let indexes = vec![IndexKey { index: "product".into(), key: product.to_key() }];
+                Write::Put { model: LINE, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![], stamps: Stamps::default(), sums }
+            }
+
+            fn refused(s: &mut MemStore, writes: Vec<Write>) -> Outcome {
+                let at = s.applied_index();
+                apply(s, at, 0, &Envelope::new(vec![], writes))
+            }
+
+            fn below(product: u32, short_by: i64) -> Outcome {
+                Outcome::BelowSum { model: PRODUCT, sum: "stock".into(), key: product.to_key(), by: LINE, by_sum: "by_product".into(), short_by: Amount::from(short_by) }
+            }
+
+            #[test]
+            fn a_row_may_never_have_less_than_its_bound() {
+                let mut s = MemStore::with_schema(&schema());
+                commit(&mut s, vec![product(1, 2), product(2, 5), line(1, 1, 2)]);
+                // A line past the stock is refused, whoever writes it: here, with no check
+                // before it was sent.
+                assert_eq!(refused(&mut s, vec![line(2, 1, 1)]), below(1, 1));
+                // So is lowering the stock below what lines hold.
+                assert_eq!(refused(&mut s, vec![product(1, 0)]), below(1, 2));
+                // Other products are bounded by their own lines only.
+                commit(&mut s, vec![line(2, 2, 5)]);
+                // Room made in the same write is room: the line goes, and the stock with it.
+                commit(&mut s, vec![Write::Remove { model: LINE, key: 1u32.to_key() }, product(1, 0)]);
+                // Moving a line to another product checks that one.
+                assert_eq!(refused(&mut s, vec![line(2, 1, 5)]), below(1, 5));
+                // A product written before the bound (no value for the sum) isn't bounded.
+                let bare = Write::Put { model: PRODUCT, key: 3u32.to_key(), value: json("{}"), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums: BTreeMap::new() };
+                assert!(matches!(refused(&mut s, vec![bare]), Outcome::Invalid { .. }), "a write lacking a sum's value is invalid already");
+            }
         }
 
         #[test]

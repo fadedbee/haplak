@@ -19,7 +19,7 @@ const PAGE: &str = "/admin/products/1/picture";
 #[tokio::test(flavor = "multi_thread")]
 async fn a_picture_uploaded_on_one_node_is_served_by_another() {
     let cluster =
-        haplak::testing::cluster("ch12-picture", 3, app, shop::router)
+        haplak::testing::cluster("ch15-picture", 3, app, shop::router)
             .await;
     let staff = common::admin(&cluster, 0, "staff").await;
     let page = LiveClient::connect(cluster.addr(0), PAGE, Some(&staff));
@@ -66,7 +66,7 @@ async fn a_picture_uploaded_on_one_node_is_served_by_another() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_isnt_a_picture_is_refused() {
     let cluster =
-        haplak::testing::cluster("ch12-refused", 1, app, shop::router)
+        haplak::testing::cluster("ch15-refused", 1, app, shop::router)
             .await;
     let staff = common::admin(&cluster, 0, "staff").await;
     let page = LiveClient::connect(cluster.addr(0), PAGE, Some(&staff));
@@ -89,7 +89,7 @@ async fn a_file_that_isnt_a_picture_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn changing_a_product_keeps_its_picture() {
     let cluster =
-        haplak::testing::cluster("ch12-keep", 1, app, shop::router).await;
+        haplak::testing::cluster("ch15-keep", 1, app, shop::router).await;
     let addr = cluster.addr(0);
     let staff = common::admin(&cluster, 0, "staff").await;
     let page = LiveClient::connect(addr, PAGE, Some(&staff));

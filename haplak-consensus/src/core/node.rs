@@ -352,7 +352,7 @@ impl NodeCore {
         if !in_step(self.clock_offset_ms) {
             return;
         }
-        let from = self.recorder.max_slot().map_or(len, |s| (s + 1).max(len));
+        let from = self.recorder.max_slot().map_or(len, |s| (s + 1).max(len)).max(floors.peers_bound());
         let floor = (self.epoch_ms + now).saturating_add_signed(self.clock_offset_ms.unwrap_or(0)).saturating_sub(*margin);
         if let Some(promise) = floors.promise(floor, from, (*margin / 2).max(1)) {
             // Durable before any frame carries it: the runtime and the
@@ -1223,7 +1223,7 @@ mod tests {
         // reaches recorders 0, 2, 3 and 4.
         c.submit(0, 10, "b");
         c.deliver(11, |_, to, m| is_record(m) && to != 1);
-        let to_zero: Vec<_> = c.queue.drain(..).collect();
+        let to_zero = std::mem::take(&mut c.queue);
         // Node 1 hedges for slot 0 with the value its recorder holds ("a") and
         // hears back from recorders 0, 1 and 2, whose first values are all the
         // original leader proposal: the fast path decides "a".
@@ -1250,8 +1250,8 @@ mod tests {
         // n0 leads slots 9-15.
         let entries: Vec<Entry> = (0..PIPELINE).map(|s| Entry { by: if s == 0 { 4 } else { 0 }, at: 0, cmds: Vec::new() }).collect();
         let mut c = Cluster::new();
-        for i in 0..5 {
-            c.nodes[i] = NodeCore::new(params(i as NodeId), 1, Log::from_entries(entries.clone()), BTreeMap::new(), BTreeSet::new(), 0);
+        for (i, node) in c.nodes.iter_mut().enumerate() {
+            *node = NodeCore::new(params(i as NodeId), 1, Log::from_entries(entries.clone()), BTreeMap::new(), BTreeSet::new(), 0);
         }
         assert_eq!((c.nodes[0].leader_of(8), c.nodes[0].leader_of(9)), (4, 0));
         assert_eq!(c.nodes[4].lane_heir(0, 800), 4, "a main leader not heard from lately is not handed a lane");
@@ -1264,8 +1264,8 @@ mod tests {
         assert!(filled.cmds.is_empty());
         assert_eq!(filled.by, 0, "n4 handed its lane to n0");
         assert!(c.outputs[4].iter().any(|o| matches!(o, Output::Note(Note::Proposing { slot: 8, leader: true, on_behalf: Some(0), .. }))));
-        for n in 0..5 {
-            assert_eq!(c.nodes[n].leader_of(16), 0, "node {n}: n0 now leads every slot of the next window");
+        for (n, node) in c.nodes.iter().enumerate() {
+            assert_eq!(node.leader_of(16), 0, "node {n}: n0 now leads every slot of the next window");
         }
     }
 
@@ -1284,8 +1284,8 @@ mod tests {
         let slots = c.nodes[0].log().len();
         let total: usize = (0..slots).map(|s| c.decided(0, s).map_or(0, |v| v.len())).sum();
         assert_eq!(total, 40);
-        for n in 0..5 {
-            assert_eq!(c.nodes[n].log().next_index(), 40, "node {n}");
+        for (n, node) in c.nodes.iter().enumerate() {
+            assert_eq!(node.log().next_index(), 40, "node {n}");
         }
         // Every command was decided exactly once.
         let mut all: Vec<String> = (0..slots).flat_map(|s| c.decided(0, s).unwrap_or_default()).collect();
@@ -1309,8 +1309,8 @@ mod tests {
             }
         }
         c.settle(1);
-        for n in 0..5 {
-            assert_eq!(c.nodes[n].log().next_index(), 5, "node {n}");
+        for (n, node) in c.nodes.iter().enumerate() {
+            assert_eq!(node.log().next_index(), 5, "node {n}");
         }
     }
 
@@ -1351,11 +1351,11 @@ mod tests {
         }
         let full = c.nodes[0].log().clone();
         // Nodes 0 to 3 compact up to slot 8; node 4 has lost its log.
-        for i in 0..4 {
-            let base = c.nodes[i].log().base_at(8, |_| false);
-            let outs = c.nodes[i].compact(2, base);
+        for node in c.nodes.iter_mut().take(4) {
+            let base = node.log().base_at(8, |_| false);
+            let outs = node.compact(2, base);
             assert!(outs.is_empty(), "{outs:?}");
-            assert_eq!((c.nodes[i].log().first(), c.nodes[i].log().len()), (8, 12));
+            assert_eq!((node.log().first(), node.log().len()), (8, 12));
         }
         assert_eq!(c.nodes[0].leader_of(12), full.by(4).unwrap() % 5, "leaders carry on across the base");
         c.nodes[4] = NodeCore::new(params(4), 2, Log::default(), BTreeMap::new(), BTreeSet::new(), 10);
@@ -1378,9 +1378,9 @@ mod tests {
             c2.submit(0, 0, &format!("c{i}"));
             c2.settle(1);
         }
-        for i in 0..3 {
-            let base = c2.nodes[i].log().base_at(8, |_| false);
-            c2.nodes[i].compact(2, base);
+        for node in c2.nodes.iter_mut().take(3) {
+            let base = node.log().base_at(8, |_| false);
+            node.compact(2, base);
         }
         c2.nodes[4] = NodeCore::new(params(4), 2, Log::default(), BTreeMap::new(), BTreeSet::new(), 10);
         c2.queue.clear();
@@ -1405,8 +1405,8 @@ mod tests {
             c.deliver(n as u64, |_, to, _| to <= n);
             c.settle(n as u64);
         }
-        for n in 0..5 {
-            let heard = c.nodes[n].last_heard().iter().enumerate().filter(|(j, h)| *j != n && h.is_some()).count();
+        for (n, node) in c.nodes.iter().enumerate() {
+            let heard = node.last_heard().iter().enumerate().filter(|(j, h)| *j != n && h.is_some()).count();
             assert_eq!(heard, 4, "node {n} heard from every peer");
         }
         for n in 0..5 {

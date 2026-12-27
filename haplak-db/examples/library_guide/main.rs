@@ -7,7 +7,7 @@ mod schema;
 use haplak_db::console::Console;
 use haplak_db::core::console::parse;
 use haplak_db::{
-    refused, AgreedTime, ClusterTime, Committed, Database, Date, DbConfig, Error, Event, ExternalTime, Freshness, Id, Models, Ref, Tx,
+    query, refused, AgreedTime, ClusterTime, Committed, Database, Date, DbConfig, Error, Event, ExternalTime, Freshness, Id, Models, Ref, Tx, ViewEvent,
 };
 use schema::*;
 use std::collections::BTreeSet;
@@ -46,8 +46,11 @@ fn models_v1() -> R<Models> {
         .define::<Item>()?
         .define::<Loan>()?
         .define::<ReadingList>()?
+        .define::<ReadingListEntry>()?
         .define::<Fine>()?
-        .define::<Review>()
+        .define::<Review>()?
+        .define::<Talk>()?
+        .define::<Booking>()
 }
 // ANCHOR_END: models_v1
 
@@ -66,8 +69,13 @@ fn models() -> R<Models> {
         .define::<Item>()?
         .define::<Loan>()?
         .define::<ReadingList>()?
+        .define::<ReadingListEntry>()?
         .define::<Fine>()?
         .define::<Review>()?
+        .define::<Talk>()?
+        .define::<Booking>()?
+        .view::<TalkSeats>()? // for the data console: see section 13
+        .view::<Account>()?
         .upgrade::<v1::Branch, Branch>(town_of)? // older rows need a function
         .reads_older::<Book>(); // older rows read as they are
     Ok(models)
@@ -223,10 +231,18 @@ fn seed(db: &Database) -> R<()> {
         let c = item(tx, 1007)?;
         tx.insert_serial(|id| loan(id, c, &ann, Some(now + Duration::from_secs(7 * 86_400))))?;
         let (orlando, wolf_hall, bleak, middlemarch) = (book(tx, "978-0-19-000006")?, book(tx, "978-0-00-000007")?, book(tx, "978-0-14-000003")?, book(tx, "978-0-14-000001")?);
-        let entry = |book: &Ref<Book>, note: &str| Entry { book: book.clone(), note: note.into() };
-        tx.insert(ReadingList { key: (1, "summer".into()), owner: ann, entries: vec![entry(&orlando, "for the train"), entry(&wolf_hall, "")] })?;
-        tx.insert(ReadingList { key: (1, "someday".into()), owner: ann, entries: vec![entry(&bleak, "all of it")] })?;
-        tx.insert(ReadingList { key: (2, "winter".into()), owner: bob, entries: vec![entry(&middlemarch, "")] })?;
+        // ANCHOR: seed_lists
+        for (owner, name, books) in [
+            (ann, "summer", vec![(&orlando, "for the train"), (&wolf_hall, "")]),
+            (ann, "someday", vec![(&bleak, "all of it")]),
+            (bob, "winter", vec![(&middlemarch, "")]),
+        ] {
+            let list = tx.insert_serial(|id| ReadingList { id, owner, name: name.into() })?;
+            for (book, note) in books {
+                tx.insert(ReadingListEntry { list: Ref::of(&list), book: book.clone(), note: note.into() })?;
+            }
+        }
+        // ANCHOR_END: seed_lists
         let first = tx.insert_serial(|id| Review {
             id,
             book: middlemarch.clone(),
@@ -253,8 +269,32 @@ fn seed(db: &Database) -> R<()> {
         // ANCHOR_END: seed_fines
         Ok(())
     })?;
+    // Two talks, and who has booked.
+    db.write(|tx| {
+        for (code, title, days, seats) in [("LDS-C", "Middlemarch, read aloud", 5, 12), ("YRK-M", "Who was Orlando?", 9, 8)] {
+            let branch = Ref::of(&tx.get::<Branch, _>(code)?.ok_or(refused("no-such-branch"))?);
+            tx.insert_serial(|id| Talk { id, branch, title: title.into(), starts_at: (now + Duration::from_secs(days * 86_400)).date().at_hour(19), seats })?;
+        }
+        Ok(())
+    })?;
+    for (talk, member, seats) in [(1, 1, 2), (1, 2, 4), (2, 1, 1)] {
+        book_seats(db, talk, member, seats)?;
+    }
     Ok(())
 }
+
+// ANCHOR: book_seats
+/// Books `seats` more seats at a talk for a member.
+fn book_seats(db: &Database, talk: u64, member: u64, seats: u32) -> R<Committed<()>> {
+    db.write(|tx| {
+        let talk: Talk = tx.get(&talk)?.ok_or(refused("no-such-talk"))?;
+        let member: Member = tx.get(&member)?.ok_or(refused("no-such-member"))?;
+        let had = tx.get::<Booking, _>(&(Id::of(&talk), Id::of(&member)))?.map_or(0, |b| b.seats);
+        tx.upsert(Booking { talk: Ref::of(&talk), member: Ref::of(&member), seats: had + seats })?;
+        Ok(())
+    })
+}
+// ANCHOR_END: book_seats
 
 fn queries(db: &Database) -> R<()> {
     let now = db.now(); // read before the transaction, and passed in
@@ -264,10 +304,11 @@ fn queries(db: &Database) -> R<()> {
         // ANCHOR_END: q_get
         println!("Q get: {:?}", leeds.map(|b| b.name));
 
-        // ANCHOR: q_get_tuple
-        let summer: Option<ReadingList> = tx.get(&(1, "summer".to_string()))?;
-        // ANCHOR_END: q_get_tuple
-        println!("Q tuple key: {} entries", summer.map_or(0, |l| l.entries.len()));
+        // ANCHOR: q_get_fields
+        let key = (Id::<ReadingList>::new(1), Id::<Book>::new("978-0-19-000006".to_string()));
+        let entry: Option<ReadingListEntry> = tx.get(&key)?;
+        // ANCHOR_END: q_get_fields
+        println!("Q key of two fields: {:?}", entry.map(|e| e.note));
 
         // ANCHOR: q_get_by
         let typed = "ANN@Example.com";
@@ -280,6 +321,12 @@ fn queries(db: &Database) -> R<()> {
         let holder: Option<Member> = tx.get_by(MemberIndex::card, "C-0001")?;
         // ANCHOR_END: q_get_by_optional
         println!("Q card: {:?}", holder.map(|m| m.name));
+
+        // ANCHOR: q_get_by_fields
+        let summer: Option<ReadingList> = tx.get_by(ReadingListIndex::owner_name, &(Ref::of(&ann), "summer".to_string()))?;
+        // ANCHOR_END: q_get_by_fields
+        let summer = summer.expect("Ann's summer list");
+        println!("Q unique over two fields: list {}", summer.id);
 
         // ANCHOR: q_follow
         let loan: Loan = tx.first()?.expect("a loan");
@@ -297,9 +344,10 @@ fn queries(db: &Database) -> R<()> {
         // ANCHOR: q_belonging_to
         let middlemarch: Book = tx.get("978-0-14-000001")?.expect("Middlemarch");
         let copies: Vec<Item> = tx.belonging_to(&middlemarch)?; // through Item::book
-        let lists: Vec<ReadingList> = tx.belonging_to(&middlemarch)?; // through entries.book
+        let entries: Vec<ReadingListEntry> = tx.belonging_to(&summer)?; // through ReadingListEntry::list
+        let on_lists: Vec<ReadingListEntry> = tx.belonging_to(&middlemarch)?; // through ReadingListEntry::book
         // ANCHOR_END: q_belonging_to
-        println!("Q belonging_to: {} copies, on {} lists", copies.len(), lists.len());
+        println!("Q belonging_to: {} copies; {} entries; on {} lists", copies.len(), entries.len(), on_lists.len());
 
         // ANCHOR: q_all
         let branches: Vec<Branch> = tx.all()?;
@@ -311,10 +359,11 @@ fn queries(db: &Database) -> R<()> {
         // ANCHOR_END: q_range
         println!("Q range (key prefix): {:?}", penguin.iter().map(|b| &b.title).collect::<Vec<_>>());
 
-        // ANCHOR: q_range_tuple
-        let anns_lists: Vec<ReadingList> = tx.range((1, String::new())..(2, String::new()))?;
-        // ANCHOR_END: q_range_tuple
-        println!("Q range (first part of a tuple key): {:?}", anns_lists.iter().map(|l| &l.key.1).collect::<Vec<_>>());
+        // ANCHOR: q_range_fields
+        let from = |talk| (Id::<Talk>::new(talk), Id::<Member>::new(0));
+        let first_booked: Vec<Booking> = tx.first_n(from(1)..from(2), 10)?;
+        // ANCHOR_END: q_range_fields
+        println!("Q range (first field of the key): {:?}", first_booked.iter().map(|b| (*b.member.key(), b.seats)).collect::<Vec<_>>());
 
         // ANCHOR: q_all_by
         let in_leeds: Vec<Branch> = tx.all_by(BranchIndex::town, "Leeds")?;
@@ -369,8 +418,9 @@ fn queries(db: &Database) -> R<()> {
         // ANCHOR: q_min_max
         let shortest_long: Option<Book> = tx.first_by(BookIndex::long, ..)?; // MIN(pages) of long books
         let newest_book: Option<Book> = tx.last_by(BookIndex::published, ..)?; // MAX(published)
+        let oldest: Option<Date> = tx.min_by(BookIndex::published, ..)?; // the key alone: no row is read
         // ANCHOR_END: q_min_max
-        println!("Q min/max: {:?} {:?}", shortest_long.map(|b| b.title), newest_book.map(|b| b.title));
+        println!("Q min/max: {:?} {:?} {oldest:?}", shortest_long.map(|b| b.title), newest_book.map(|b| b.title));
 
         // ANCHOR: q_count
         let books = tx.count::<Book>()?; // no row is read
@@ -417,19 +467,42 @@ fn queries(db: &Database) -> R<()> {
         // ANCHOR_END: q_or
         println!("Q or: {:?}", victorian.iter().map(|b| &b.title).collect::<Vec<_>>());
 
-        // ANCHOR: q_sum
+        // ANCHOR: q_filter
         let cy: Member = tx.get(&3)?.expect("Cy");
-        let owed: i64 = tx.all_by(FineIndex::member, &Ref::of(&cy))?.iter().filter(|f| f.paid_at.is_none()).map(|f| f.pence).sum();
+        let unpaid: Vec<Fine> = tx.all_by(FineIndex::member, &Ref::of(&cy))?.into_iter().filter(|f| f.paid_at.is_none()).collect();
+        // ANCHOR_END: q_filter
+        println!("Q filter: Cy's unpaid fines: {:?}", unpaid.iter().map(|f| f.id).collect::<Vec<_>>());
+
+        // ANCHOR: q_sum
+        let owed = tx.sum_by(FineSum::owed, &Ref::of(&cy))?; // what Cy owes
+        let charged = tx.sum(FineSum::pence)?; // every fine there has been
         // ANCHOR_END: q_sum
-        println!("Q sum: Cy owes {owed}p");
+        println!("Q sum: Cy owes {owed}p; {charged}p charged");
+        assert_eq!(owed, unpaid.iter().map(|f| i128::from(f.pence)).sum::<i128>(), "the kept total is the rows'");
 
         // ANCHOR: q_group
-        let mut by_stars = Vec::new();
-        for stars in 1..=5u8 {
-            by_stars.push((stars, tx.count_by(ReviewIndex::stars, &stars)?));
-        }
+        let by_stars: Vec<(u8, usize)> = tx.groups_by(ReviewIndex::stars, .., 10)?; // at most 10 groups
+        let one_star = tx.count_by(ReviewIndex::stars, &1)?; // a group nothing is in counts 0
         // ANCHOR_END: q_group
-        println!("Q group: {by_stars:?}");
+        println!("Q group: {by_stars:?}, {one_star} of one star");
+
+        // ANCHOR: q_sums
+        let booked = tx.sums_by(BookingSum::seats_by_talk, .., 10)?;
+        // ANCHOR_END: q_sums
+        println!("Q sums: {:?}", booked.iter().map(|(talk, seats)| (*talk.key(), *seats)).collect::<Vec<_>>());
+
+        // ANCHOR: q_view
+        let talk: TalkSeats = tx.get(&1)?.expect("talk 1");
+        let every_talk: Vec<TalkSeats> = tx.range(..)?;
+        // ANCHOR_END: q_view
+        println!("Q view: {} has {} of {} seats free; {:?}", talk.title, talk.free, talk.seats, every_talk.iter().map(|t| t.free).collect::<Vec<_>>());
+
+        // ANCHOR: q_views
+        let soon: Vec<Talk> = tx.first_n_by(TalkIndex::starts_at, now.., 5)?; // the next five talks
+        let soon: Vec<TalkSeats> = tx.views(soon)?;
+        let account: Account = tx.view(cy.clone())?;
+        // ANCHOR_END: q_views
+        println!("Q views: {:?}; {} owes {}p", soon.iter().map(|t| (&t.title, t.free)).collect::<Vec<_>>(), account.name, account.owed);
 
         // ANCHOR: q_exists
         let taken = tx.count_by(MemberIndex::email, &lower("BOB@example.com"))? > 0;
@@ -447,6 +520,31 @@ fn queries(db: &Database) -> R<()> {
         let by_ann: Vec<Review> = tx.all_by(ReviewIndex::reviewer, &Id::of(&ann))?;
         // ANCHOR_END: q_replies
         println!("Q replies: {} replies; Ann wrote {}", replies.len(), by_ann.len());
+
+        // ANCHOR: q_sql
+        let victorian_sql: Vec<Book> = tx.select(&query!(
+            FROM Book WHERE author IN ("Charles Dickens", "George Eliot") ORDER BY published
+        ))?;
+        let anns: Vec<(u64, String)> = tx.select(&query!(
+            SELECT Loan.id, Book.title FROM Loan JOIN Item JOIN Book WHERE Loan.member = {Ref::of(&ann)}
+        ))?;
+        let unpaid_sql: Vec<Fine> = tx.select(&query!(FROM Fine WHERE member = {Ref::of(&cy)} AND paid_at IS NULL))?;
+        let charged_sql = tx.select_value(&query!(SELECT SUM(pence) FROM Fine))?;
+        let by_stars_sql: Vec<(u8, usize)> = tx.select(&query!(SELECT stars, COUNT(*) FROM Review GROUP BY stars))?;
+        // ANCHOR_END: q_sql
+        assert_eq!(victorian_sql, victorian, "IN reads as the two ranges do");
+        assert_eq!(anns, out.iter().map(|(id, title, _)| (*id, title.clone())).collect::<Vec<_>>(), "the join reads as the follows do");
+        assert_eq!((&unpaid_sql, charged_sql), (&unpaid, charged));
+        assert_eq!(by_stars_sql, by_stars, "the groups that have rows, from the kept counts");
+        println!("Q sql: {:?}; {anns:?}; {} unpaid; {charged_sql}p; {by_stars_sql:?}", victorian_sql.iter().map(|b| &b.title).collect::<Vec<_>>(), unpaid_sql.len());
+
+        // ANCHOR: q_sql_view
+        let to_book: Vec<(String, u32)> = tx.select(&query!(
+            SELECT title, free FROM TalkSeats WHERE starts_at > {now} AND free > 0 ORDER BY starts_at LIMIT 5
+        ))?;
+        let owes: Option<i64> = tx.select_one(&query!(SELECT owed FROM Account WHERE id = 3))?;
+        // ANCHOR_END: q_sql_view
+        println!("Q sql view: {to_book:?}; Cy owes {owes:?}");
         Ok(())
     })
 }
@@ -463,12 +561,13 @@ fn writes(db: &Database) -> R<()> {
 
     // ANCHOR: w_upsert_put
     let old = db.write(|tx| {
-        let owner = Ref::of(&tx.get::<Member, _>(&2)?.ok_or(refused("no-such-member"))?);
-        tx.upsert(ReadingList { key: (2, "winter".into()), owner, entries: Vec::new() }) // returns the old row
+        let winter = Ref::of(&tx.get::<ReadingList, _>(&3)?.ok_or(refused("no-such-list"))?);
+        let book = Ref::of(&tx.get::<Book, _>("978-0-14-000001")?.ok_or(refused("no-such-book"))?);
+        tx.upsert(ReadingListEntry { list: winter, book, note: "by the fire".into() }) // returns the old row
     })?;
     db.write(|tx| tx.put(Branch { code: "YRK-M".into(), name: "York Minster".into(), opened_on: date("1927-03-12"), town: "York".into() }))?;
     // ANCHOR_END: w_upsert_put
-    println!("upsert replaced {:?}", old.value.map(|l| l.entries.len()));
+    println!("upsert replaced {:?}", old.value.map(|e| e.note));
 
     // ANCHOR: w_next_id
     let fine = db.write(|tx| {
@@ -484,8 +583,7 @@ fn writes(db: &Database) -> R<()> {
     // ANCHOR: w_refused
     let borrowed = db.write(|tx| {
         let cy: Member = tx.get(&3)?.ok_or(refused("no-such-member"))?;
-        let owes: i64 = tx.all_by(FineIndex::member, &Ref::of(&cy))?.iter().filter(|f| f.paid_at.is_none()).map(|f| f.pence).sum();
-        if owes > 0 {
+        if tx.sum_by(FineSum::owed, &Ref::of(&cy))? > 0 {
             return Err(refused("library-fines-unpaid")); // nothing is submitted
         }
         let item = Ref::of(&tx.get::<Item, _>(&1006)?.ok_or(refused("no-such-item"))?);
@@ -521,6 +619,20 @@ fn writes(db: &Database) -> R<()> {
     assert!(matches!(huge, Err(Error::TooLarge(_))), "{huge:?}"); // over MAX_COMMAND_BYTES
     // ANCHOR_END: w_errors
 
+    // ANCHOR: w_bound
+    // Talk 1 has 6 of its 12 seats free, and Cy wants 7.
+    match book_seats(db, 1, 3, 7) {
+        Err(e @ Error::BelowSum { .. }) => println!("refused: {e}; for the user: {:?}", e.message()),
+        other => println!("booked: {other:?}"),
+    }
+    // The other way, a room with 5 seats is too small for the 6 booked.
+    let smaller = db.write(|tx| {
+        let talk: Talk = tx.get(&1)?.ok_or(refused("no-such-talk"))?;
+        tx.update(Talk { seats: 5, ..talk })
+    });
+    assert!(matches!(smaller, Err(Error::BelowSum { .. })), "{smaller:?}");
+    // ANCHOR_END: w_bound
+
     // ANCHOR: w_delete
     // Restrict (a plain Ref): members call this branch home.
     let busy = db.write(|tx| tx.delete::<Branch, _>("LDS-C"));
@@ -530,7 +642,7 @@ fn writes(db: &Database) -> R<()> {
     let gone = db.write(|tx| tx.delete::<Book, _>("978-0-14-000002"))?;
     println!("deleted {}", gone.value.title);
 
-    // Set to None: Dee was referred by Eve; Eve's reading lists cascade.
+    // Set to None: Dee was referred by Eve. (Eve's reading lists and bookings would cascade.)
     db.write(|tx| tx.delete::<Member, _>(&5))?;
     let dee: Member = db.read(Freshness::Local, |tx| tx.get(&4))?.expect("Dee");
     assert!(dee.referred_by.is_none());
@@ -591,6 +703,23 @@ fn watches(db: &Database) -> R<()> {
     let mine = anns.try_next(); // without waiting
     // ANCHOR_END: watch
     println!("Ann's watch: {:?}", mine.map(|e| e.map(|e| e.slot())));
+
+    // ANCHOR: watch_view
+    let mut seats = db.watch::<TalkSeats>(1..=1)?; // talk 1's row, and its total
+    let mut bookings = db.watch_belonging_to::<Booking>(&Id::<Talk>::new(1))?; // its bookings' rows
+    book_seats(db, 1, 3, 2)?;
+    match seats.blocking_next() {
+        Some(Ok(ViewEvent::Changed { .. })) => {
+            let talk: TalkSeats = db.read(Freshness::Local, |tx| tx.get(&1))?.expect("talk 1");
+            println!("{} seats free", talk.free);
+        }
+        Some(Ok(ViewEvent::Lagged)) => println!("missed some: read afresh, and watch again"),
+        other => println!("{other:?}"),
+    }
+    if let Some(Ok(Event::Inserted { new, .. })) = bookings.blocking_next() {
+        println!("member {} booked {}", new.member.key(), new.seats);
+    }
+    // ANCHOR_END: watch_view
     Ok(())
 }
 
@@ -680,7 +809,7 @@ fn looking(db: &Database, dump_to: &std::path::Path) -> R<()> {
     // ANCHOR: console
     let snapshot = db.snapshot()?;
     let console = Console::new(db.models(), &snapshot); // .show_hidden(true) for #[export(skip)]
-    for line in ["tables", "describe Member", "get Member 1", "last 2 Loan", "follow Loan 1 item", "belonging_to Book 978-0-14-000001 Item", "count Review stars 3"] {
+    for line in ["tables", "describe Member", "get Member 1", "last 2 Loan", "follow Loan 1 item", "belonging_to Book 978-0-14-000001 Item", "count Review stars 3", "describe TalkSeats", "get TalkSeats 1"] {
         let command = parse(line).map_err(Error::Invalid)?.expect("a command");
         println!("> {line}\n{}", console.answer(&command).map_err(Error::Invalid)?);
     }

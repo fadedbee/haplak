@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "haplak"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-auth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "axum",
@@ -1224,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "flate2",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "serde",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-consensus"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -1261,13 +1261,14 @@ dependencies = [
 
 [[package]]
 name = "haplak-db"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
  "getrandom 0.3.4",
  "haplak-consensus",
  "haplak-db-macros",
+ "haplak-db-query",
  "haplak-message",
  "jiff",
  "postcard",
@@ -1281,13 +1282,18 @@ dependencies = [
 
 [[package]]
 name = "haplak-db-macros"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
+ "haplak-db-query",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "haplak-db-query"
+version = "0.1.0"
 
 [[package]]
 name = "haplak-demo"
@@ -1299,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-export"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1346,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-mail"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
@@ -1367,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-mux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "haplak",
@@ -1392,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-smtp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "rcgen",
@@ -1414,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-tls"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "haplak-consensus",
@@ -1428,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-view"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1464,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-view-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fluent-syntax",
  "proc-macro-crate",

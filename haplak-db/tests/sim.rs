@@ -316,8 +316,8 @@ impl App for Db {
     type Event = Event;
 
     fn init(&mut self, h: &mut Harness<Event>) {
-        for i in 0..NODES {
-            self.durable_every[i] = 1 + h.rng.below(8);
+        for every in self.durable_every.iter_mut().take(NODES) {
+            *every = 1 + h.rng.below(8);
         }
         for c in 0..CLIENTS {
             let at = CLIENT_START_MS + h.rng.below(50);
@@ -385,15 +385,15 @@ impl App for Db {
     }
 
     fn read_index(&mut self, h: &mut Harness<Event>, i: usize, nonce: u64, high: Option<Slot>) {
-        for c in 0..CLIENTS {
-            if let Phase::Rechecking { node, inc, nonce: n, high: h_ } = &mut self.clients[c].phase
+        for client in self.clients.iter_mut().take(CLIENTS) {
+            if let Phase::Rechecking { node, inc, nonce: n, high: h_ } = &mut client.phase
                 && *node == i
                 && *inc == h.inc(i)
                 && *n == nonce
             {
                 match high {
                     Some(high) => *h_ = Some(high),
-                    None => self.clients[c].phase = Phase::Idle,
+                    None => client.phase = Phase::Idle,
                 }
             }
         }

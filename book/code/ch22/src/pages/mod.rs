@@ -49,7 +49,7 @@ pub fn account_routes(pages: LiveSession<App>) -> LiveSession<App> {
 /// The admins' pages, at their URLs.
 pub fn admin_routes(pages: LiveSession<App>) -> LiveSession<App> {
     pages
-        .live::<stock::Stock>(paths::STOCK)
+        .live::<stock::StockPage>(paths::STOCK)
         .live::<picture::PicturePage>(paths::EDIT_PICTURE)
         .live::<product_form::ProductForm>(paths::NEW_PRODUCT)
         .live::<product_form::ProductForm>(paths::EDIT_PRODUCT)
