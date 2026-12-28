@@ -4,9 +4,9 @@
 use super::unavailable;
 use crate::App;
 use crate::baskets;
-use crate::core::basket::{SESSION_KEY, total};
-use crate::core::paths;
-use crate::models::{Basket, BasketLine};
+use crate::pure::basket::{SESSION_KEY, total};
+use crate::pure::models::{Basket, BasketLine};
+use crate::pure::paths;
 use haplak::db::{Database, Id};
 use haplak::prelude::*;
 use haplak::view::Money;

@@ -1,4 +1,4 @@
-pub mod core;
+pub mod pure;
 pub mod server;
 mod stream;
 

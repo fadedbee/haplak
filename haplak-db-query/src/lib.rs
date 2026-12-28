@@ -28,10 +28,10 @@
 //! compares it (`None` below every `Some`, so `= NULL` is refused in favour of `IS NULL`),
 //! strings compare by their bytes, `LIKE` takes only a prefix, and there is no `OFFSET`.
 
-pub mod core;
+pub mod pure;
 
-pub use crate::core::explain::explain;
-pub use crate::core::lexer::{lex, lex_with_holes, Span, Tok, TokKind};
-pub use crate::core::parse::{parse, Agg, CmpOp, Count, Dialect, Expr, FieldRef, Item, Join, Literal, Name, OrderItem, Path, Projection, Query, Value};
-pub use crate::core::plan::{plan, prefix_end, Access, Aggregate, FieldInfo, FieldKind, GroupItem, IndexInfo, IndexOn, JoinBy, JoinPlan, KeyRange, KeyRef, ModelInfo, OrderPlan, Plan, SumInfo, ViewInfo, Warning};
-pub use crate::core::QueryError;
+pub use crate::pure::explain::explain;
+pub use crate::pure::lexer::{lex, lex_with_holes, Span, Tok, TokKind};
+pub use crate::pure::parse::{parse, Agg, CmpOp, Count, Dialect, Expr, FieldRef, Item, Join, Literal, Name, OrderItem, Path, Projection, Query, Value};
+pub use crate::pure::plan::{plan, prefix_end, Access, Aggregate, FieldInfo, FieldKind, GroupItem, IndexInfo, IndexOn, JoinBy, JoinPlan, KeyRange, KeyRef, ModelInfo, OrderPlan, Plan, SumInfo, ViewInfo, Warning};
+pub use crate::pure::QueryError;

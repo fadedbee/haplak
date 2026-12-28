@@ -1,8 +1,8 @@
 //! `haplak deploy init`: writes `deploy/production/` (or `deploy/staging/`) in an app's
-//! directory (the files from [`crate::core::deploy`], and the secrets), refusing to change
+//! directory (the files from [`crate::pure::deploy`], and the secrets), refusing to change
 //! a file that's there and differs.
 
-use crate::core::deploy::{self, SECRETS};
+use crate::pure::deploy::{self, SECRETS};
 use haplak_config::DeployConfig;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};

@@ -9,8 +9,8 @@
 
 mod common;
 
-use haplak_db::core::memstore::MemStore;
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::memstore::MemStore;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{apply, KeyRange, Outcome, RawTx};
 use common::*;
 
@@ -50,6 +50,7 @@ fn simulate(seed: u64, stats: &mut Stats) {
                 if matches!(outcome, Outcome::Conflict { .. }) { stats.conflicts += 1 } else { stats.unique += 1 }
                 assert_eq!(contents(before), contents(after), "seed {seed}: aborted {i} changed something");
             }
+            Outcome::Expired => panic!("seed {seed}: {i} expired, but nothing here says until when it counts"),
             Outcome::Invalid { reason } => panic!("seed {seed}: {i} invalid: {reason}"),
             Outcome::SchemaMismatch { .. } => panic!("seed {seed}: {i} is not a schema transaction"),
             Outcome::Dangling { .. } => panic!("seed {seed}: {i} dangles, but this schema checks no references"),

@@ -46,7 +46,7 @@ async fn renaming_keeps_sessions_and_frees_the_old_name() {
 
     // An admin gives Ann a new password, shown once: her sessions end, and it logs her in.
     let password = apps[0].auth.start().await.unwrap().expect("the first user");
-    let admin = apps[0].auth.db.read(Freshness::Latest, |tx| tx.get_by(haplak_auth::core::models::UserIndex::username, "admin")).unwrap().unwrap();
+    let admin = apps[0].auth.db.read(Freshness::Latest, |tx| tx.get_by(haplak_auth::pure::models::UserIndex::username, "admin")).unwrap().unwrap();
     let _ = password;
     let given = apps[1].auth.update_user(&admin, id, UserAction::NewPassword, None).await.unwrap();
     let new = given.value.password.expect("a new password");
@@ -95,7 +95,7 @@ async fn an_app_that_logs_in_by_email() {
     let r = post(n[1], "/reset", &[("token", &token), ("password", "second horse"), ("confirm", "second horse")]).await;
     assert_eq!(r.location(), Some("/"), "{}", r.body);
     // Following it proved the address: it's confirmed now.
-    let user = apps[2].auth.db.read(Freshness::Latest, |tx| tx.get_by(haplak_auth::core::models::UserIndex::email, "ann@example.com")).unwrap().unwrap();
+    let user = apps[2].auth.db.read(Freshness::Latest, |tx| tx.get_by(haplak_auth::pure::models::UserIndex::email, "ann@example.com")).unwrap().unwrap();
     assert!(user.email_confirmed && user.username.is_none());
     workers.into_iter().for_each(haplak_mail::Deliverer::stop);
     let _ = std::fs::remove_dir_all(dir);

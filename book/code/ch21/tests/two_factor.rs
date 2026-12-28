@@ -4,7 +4,7 @@
 
 mod common;
 
-use haplak::auth::core::totp;
+use haplak::auth::pure::totp;
 use haplak::auth::{User, UserIndex};
 use haplak::testing::http;
 

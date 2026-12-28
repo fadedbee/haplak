@@ -20,7 +20,7 @@ owns, and how many are in baskets, are its own business:
 
 Its routes are plain axum handlers, at addresses named with the others:
 
-```{.rust include="ch15/src/core/paths.rs" anchor="outside"}
+```{.rust include="ch15/src/pure/paths.rs" anchor="outside"}
 ```
 
 ```{.rust include="ch15/src/api.rs" anchor="routes"}
@@ -72,7 +72,7 @@ them. haplak's `export` feature writes the whole database as PostgreSQL or Maria
 as JSON Lines, and comes with two ways in. Turn it on beside `auth`:
 
 ```toml
-haplak = { version = "0.4", default-features = false, features = ["auth", "export"] }
+haplak = { version = "0.5", default-features = false, features = ["auth", "export"] }
 ```
 
 **From the command line,** the shop's binary gains an `export` subcommand, which reads a

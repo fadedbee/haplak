@@ -35,11 +35,11 @@
 //! ```
 //!
 //! The pure parts (the ACME order, renewal timing, the formats) are in
-//! [`core`].
+//! [`pure`].
 
 pub mod acme;
 pub mod config;
-pub mod core;
+pub mod pure;
 pub mod https;
 mod manager;
 pub mod store;
@@ -182,7 +182,7 @@ pub fn start(cfg: TlsConfig, node_cfg: &NodeConfig, node: &NodeHandle) -> io::Re
     Ok(Tls { config: tls::server_config(resolver.clone()), resolver, stop, thread: Some(thread), state_dir, handle })
 }
 
-use crate::core::names;
+use crate::pure::names;
 
 impl Tls {
     /// A rustls server config that always uses the current certificate.

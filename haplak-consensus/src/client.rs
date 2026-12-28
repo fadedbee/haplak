@@ -1,7 +1,7 @@
 //! Client for appending a string to a running cluster.
 
-use crate::core::msg::Wire;
-use crate::core::types::{CmdId, Slot};
+use crate::pure::msg::Wire;
+use crate::pure::types::{CmdId, Slot};
 use crate::net::{read_wire, write_frame, CONNECT_TIMEOUT};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;

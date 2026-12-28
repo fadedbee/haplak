@@ -7,7 +7,7 @@
 //! `Database::file_space` says when it is worth it. A file installed from a snapshot is
 //! new, so compact already.
 
-use crate::core::file::Space;
+use crate::pure::file::Space;
 use redb::{CompactionMode, Database};
 use std::path::Path;
 

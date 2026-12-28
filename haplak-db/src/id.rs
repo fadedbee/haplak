@@ -126,8 +126,8 @@
 //!
 //! Pure: no IO, clocks or threads.
 
-use crate::core::fields::{Describe, Shape};
-use crate::core::key::ToKey;
+use crate::pure::fields::{Describe, Shape};
+use crate::pure::key::ToKey;
 use crate::model::Model;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;

@@ -3,9 +3,9 @@
 //! counts, declared sums and the ends of an index), never from rows.
 
 use super::{hidden, Project, Sort};
-use crate::core::amount::Amount;
-use crate::core::envelope::KeyRange;
-use crate::core::key::Key;
+use crate::pure::amount::Amount;
+use crate::pure::envelope::KeyRange;
+use crate::pure::key::Key;
 use crate::model::Model;
 use crate::tx::Tx;
 use crate::Error;

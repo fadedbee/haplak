@@ -82,7 +82,7 @@ Chapter 8's stock page marked three or fewer as low, both fixed in the code. A s
 want to change those without a new build, so they're now *settings*: a struct of the shop's
 own, deriving the same traits as `haplak::Config`:
 
-```{.rust include="ch19/src/settings.rs" anchor="settings"}
+```{.rust include="ch19/src/pure/settings.rs" anchor="settings"}
 ```
 
 1. In the file, a missing field takes its default, and a misspelt one is refused.

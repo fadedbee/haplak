@@ -88,7 +88,7 @@ Then open the database on that node, with the models this code knows, and a `DbC
 let config = DbConfig {
     path: dir.join("db.redb"),
     durable_every_ms: 1_000,   // at most this long between durable redb commits
-    write_timeout_ms: 10_000,  // then a write's outcome is reported as unknown
+    write_timeout_ms: 10_000,  // how long a write may take, with its retries
     max_retries: 20,           // runs of a write's closure after conflicts
     cache_bytes: 64 << 20,     // redb's page cache
     ..DbConfig::default()      // open_timeout_ms, compact_every_{slots,bytes,minutes}
@@ -103,7 +103,7 @@ let db = Database::open(node, models()?, config)?;
 |---|---|---|
 | `path` | the redb file | |
 | `durable_every_ms` | the longest gap between durable commits. Commits in between are cheaper; after a crash they're replayed from the log. | |
-| `write_timeout_ms` | how long a write may take, with its retries, before `Error::OutcomeUnknown` | |
+| `write_timeout_ms` | how long a write may take, with its retries, before it fails or its outcome is unknown ([section 6](#when-the-majority-is-gone)) | |
 | `max_retries` | how often a conflicting write's closure runs again before `Error::Conflict` | |
 | `open_timeout_ms` | how long opening may go without progress while catching up | |
 | `compact_every_slots`, `compact_every_bytes`, `compact_every_minutes` | when haplak-consensus may drop the log behind the database's durable state | bytes: `DEFAULT_COMPACT_EVERY_BYTES` (4 GiB); minutes: an hour |
@@ -398,7 +398,7 @@ A model may hold a `Vec`, or a struct of your own, and haplak-db stores it. Sect
 | `#[index(optional)]` | for an `Option` field: rows with `None` aren't indexed (so a unique optional index allows many `None`s) |
 | `#[index(by = f)]` | index `f(&field)` rather than the field (here, lower case) |
 | `#[index(by = f, key = T)]` | the same, where `f` returns another type `T` |
-| `#[sum]` | keeps the total of the field (a whole number) over the whole table: `XSum::field` |
+| `#[sum]` | keeps the total of the field (a whole number of up to 64 bits) over the whole table: `XSum::field` |
 | `#[sum(by = i)]` | keeps its total for each key of the index `i`: `XSum::field_by_i` |
 | `#[at_least(YSum::n)]` | a bound: the field may never be less than that total of another model's rows, for the rows that refer to this one |
 | `#[reference(on_delete = "restrict" \| "set_null" \| "cascade")]` | what deleting the row a `Ref` names does to this row. A plain `Ref` restricts by default; an `Option<Ref>` sets it to `None`. |
@@ -408,6 +408,21 @@ A model may hold a `Vec`, or a struct of your own, and haplak-db stores it. Sect
 | `#[export(skip)]` | left out of exports, and hidden by the console unless `show_hidden` |
 | `#[secret]` | never shown by the data console, even with `show_hidden` |
 | `#[sql(postgres_type = .., mariadb_type = ..)]` | the column type for SQL exports |
+
+**How large a total can be:** a total is wider than what it adds up, and of the same
+signedness, so **at least 2^48 rows (281 million million) add up without overflowing**,
+whatever their values:
+
+| the field | its total | rows that can't overflow it |
+|---|---|---|
+| `u8`, `i8` | `u64`, `i64` | 2^56 |
+| `u16`, `i16` | `u64`, `i64` | 2^48 |
+| `u32`, `i32` | `u128`, `i128` | 2^96 |
+| `u64`, `i64`, or what a function makes of a row | `u128`, `i128` | 2^64 |
+
+A `u128` or `i128` field can't be summed, or bounded with `#[at_least]`: no type is wider for
+its total, which two rows could overflow. That is a compile error, as is a sum of floats (the
+total would depend on the order of adding) or of a `usize` (its size depends on the machine).
 
 **On other structs:** `#[haplak_db::db_view(of = M)]` makes a [view](#views).
 `#[haplak_db::embedded]` is for a struct held inside a row: it makes the `Ref`s in it
@@ -478,7 +493,8 @@ pub struct Account {
 
 - `#[row]` is the model's row. The view derefs to it, so `talk_seats.title` works.
 - `#[sum(..)]` is a kept total, grouped by a reference to the view's model. Its field may be
-  any type the total fits in: `booked` is a `u32`, though the total of `u32`s is a `u64`.
+  any type the total fits in: `booked` is a `u32`, though the total of `u32`s is a `u128`. (One
+  too large for the field is an error when the view is read.)
 - `#[value(..)]` is an expression over the fields before it.
 
 A view is read, queried and watched as its model is ([Q32 and Q33](#reading-views), Q41, and
@@ -1234,6 +1250,41 @@ The email clash is caught although the case differs, because the unique index is
 `lower(email)`. A whole transaction must fit in `MAX_COMMAND_BYTES` (1 MiB). Large
 files belong in blobs ([section 10](#10-blobs)), and large imports in several writes.
 
+### When the majority is gone
+
+A cluster that can't reach most of its nodes can't save anything. That's a fault, like a full
+disk: rare, and not something for every page to model. `write` has three kinds of result, and
+most apps treat the last two the same:
+
+| result | what it means | what to say |
+|---|---|---|
+| `Ok` | saved, on a majority of the nodes | |
+| `Err(OutcomeUnknown)` | the majority was lost while the write was being decided: nobody can say whether it was saved until the nodes are back | "Look before you try again" |
+| any other `Err` | **nothing was saved** | why, or "Try again in a moment" |
+
+```rust
+let hull = Branch { code: "HUL".into(), name: "Hull Central".into(), opened_on: date("1901-01-01"), town: "Hull".into() };
+let problem = match db.write(|tx| tx.insert(hull.clone())) {
+    Ok(_) => None,
+    Err(Error::OutcomeUnknown { .. }) => Some("It may have been saved. Look before you try again."),
+    Err(_) => Some("It wasn't saved. Try again in a moment."),
+};
+```
+
+(This one is compiled, but not run: it needs a cluster that loses its majority.)
+
+A node that already knows it has no majority fails the write at once, with
+`Error::NoMajority`. It counts another node as up for 2.5 heartbeats (2.5 seconds by default),
+so only a write in the first moments of the fault is sent, and it gives `OutcomeUnknown` after
+`write_timeout_ms`.
+
+- **Once the nodes are back, what you see is what was saved.** Every write expires: if it isn't
+  decided within its time, it does nothing, so an old write doesn't turn up later. One that was
+  being decided as the majority was lost is settled before anything newer.
+- **Make trying again safe where it matters:** read something that the transaction also changes.
+  An order that reads a basket, and deletes it, can't be placed twice, as the second try finds
+  the basket empty. A unique key does the same.
+
 ## 7. Times
 
 | type | what it is | stored? |
@@ -1507,6 +1558,11 @@ returns `Error::SumBuilding`. A new version can't change what an existing sum ad
 it's grouped: give the changed one a new `name`. A bound added to a model doesn't hold for its
 older rows until they have been migrated. A view stores nothing, so it can change at any time.
 
+> **From haplak-db 0.4 to 0.5,** totals became wider ([section 3](#what-the-attributes-mean)).
+> Writes also expire ([section 6](#when-the-majority-is-gone)), which the log records. Stored
+> data and logs are read as they are, but stop every node and upgrade them together: an older
+> node stops at the first write that a newer one makes.
+
 ## 13. Looking inside
 
 ### The data console
@@ -1620,11 +1676,13 @@ Offline tools, for files whose node is stopped:
 
 Below the typed API is a byte-level one, for tools that work with rows as JSON
 (exporters, importers, admin tools). `Models::row_json` reads any stored row as the
-current version's JSON. `RawTx` builds a transaction from raw keys and values, and
+current version's JSON, but with each `u128` and `i128` as a string of digits (a
+`serde_json::Value` holds no integer beyond 64 bits), as `ModelCodec::put_json` reads them
+back. `RawTx` builds a transaction from raw keys and values, and
 `submit` sends it under a key of your choosing:
 
 ```rust
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{IndexKey, Model, Outcome, RawTx, ToKey, Value};
 let snap = db.snapshot()?;
 let row = snap.get(Member::TABLE_ID, &1u64.to_key()).expect("Ann's row");
@@ -1641,29 +1699,11 @@ let again = db.outcome("import-hull-1")?; // learnt again, by key
 ```
 
 haplak-consensus never applies one key twice, so submitting the same envelope again
-under the same key learns the first attempt's outcome. You must supply the index keys
+under the same key learns the first attempt's outcome. Unlike a `write`, a submitted envelope
+never expires, so one sent without a majority may still commit once there is one, unless
+you give it a time with `envelope.until(ms)`. You must supply the index keys
 yourself, and for a model with sums, each row's value for them (`raw.declare_sums(..)`). The
 typed API does both for you.
-
-### When a write's outcome is unknown
-
-If a write can't be confirmed within `write_timeout_ms`, it may still commit later. Ask,
-rather than writing it again:
-
-```rust
-match db.write(|tx| tx.put(Branch { code: "HUL".into(), name: "Hull Central".into(), opened_on: date("1901-01-01"), town: "Hull".into() })) {
-    Err(Error::OutcomeUnknown { key }) => {
-        // It may still commit: ask again later, rather than writing it twice.
-        let later = db.outcome(&key)?;
-        println!("{key}: {later:?}");
-    }
-    other => {
-        other?;
-    }
-}
-```
-
-(This one is compiled, but not run: it needs a cluster that loses its majority.)
 
 ## 15. Stopping
 
@@ -1696,9 +1736,10 @@ Output: `agree: all 2 databases are at slot 33 with identical contents`.
 | `ForeignKeyViolation` | a `Ref` names a row that doesn't exist |
 | `Referenced` | a delete is refused by a restricting reference |
 | `BelowSum` | the write would leave a row below its bound (`#[at_least(..)]`) |
-| `SumOverflow` | a total would be more than its type can hold |
+| `SumOverflow` | a total would be more than its type can hold: not before 2^48 rows ([section 3](#what-the-attributes-mean)) |
 | `Conflict` | the write still conflicted after `max_retries` runs |
-| `OutcomeUnknown { key }` | no outcome within `write_timeout_ms`; ask `outcome(key)` |
+| `NoMajority` | this node can't reach most of the others: nothing was saved ([section 6](#when-the-majority-is-gone)) |
+| `OutcomeUnknown { key }` | the majority was lost while the write was being decided, or it took longer than `write_timeout_ms`: look before trying again |
 | `TooLarge(bytes)` | a transaction over `MAX_COMMAND_BYTES` |
 | `IndexBuilding`, `SumBuilding` | a query on an index, or a sum, still being built |
 | `NoUpgrade`, `SchemaMismatch` | at `open`: rows this code can't read, or a model that changed without a new version |

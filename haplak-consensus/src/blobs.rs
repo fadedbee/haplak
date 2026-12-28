@@ -29,8 +29,8 @@
 //! decided items and handles peers' transfers, and by the node's handle,
 //! whose callers read items and upload files.
 
-use crate::core::blob::{piece_count, Commitment, Item, Manifest, PIECE};
-use crate::core::types::{Entry, NodeId};
+use crate::pure::blob::{piece_count, Commitment, Item, Manifest, PIECE};
+use crate::pure::types::{Entry, NodeId};
 use crate::storage::write_atomic;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -934,7 +934,7 @@ impl Drop for Sweeper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::{CmdId, Command};
+    use crate::pure::types::{CmdId, Command};
 
     fn store(name: &str) -> (PathBuf, Blobs) {
         let dir = std::env::temp_dir().join(format!("haplak-consensus-sweep-{name}-{}", std::process::id()));
@@ -946,7 +946,7 @@ mod tests {
     /// Item `k`'s content and manifest.
     fn content(k: u8) -> (Vec<u8>, Manifest) {
         let data = vec![k; 10];
-        let m = Manifest::of([k; crate::core::blob::NONCE_LEN], &data);
+        let m = Manifest::of([k; crate::pure::blob::NONCE_LEN], &data);
         (data, m)
     }
 

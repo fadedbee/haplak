@@ -2,7 +2,7 @@
 
 POP3 for Rust servers (RFC 1939): letting older mail apps fetch the inbox, and delete what they have fetched.
 
-Commands are parsed, and each session's list of messages is kept, in `core/`, which does no IO and reads no clock. A thin driver runs it over tokio. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
+Commands are parsed, and each session's list of messages is kept, in `pure/`, which does no IO and reads no clock. A thin driver runs it over tokio. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
 
 ## Serving
 
@@ -24,7 +24,7 @@ haplak_pop3::serve(stream, client_ip, Tls::Implicit(rustls_config), &Config::def
 
 ## Testing
 
-`cargo test` runs the core's unit tests, then a client written by hand against an inbox kept in memory, over plain TCP, STLS (with a command sent before the handshake, which must be ignored) and TLS. With Python 3 installed, Python's `poplib` fetches and deletes through it too.
+`cargo test` runs the pure code's unit tests, then a client written by hand against an inbox kept in memory, over plain TCP, STLS (with a command sent before the handshake, which must be ignored) and TLS. With Python 3 installed, Python's `poplib` fetches and deletes through it too.
 
 ## Licence
 

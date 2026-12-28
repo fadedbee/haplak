@@ -1,7 +1,7 @@
 //! haplak-view: a Phoenix LiveView server in Rust, for the unmodified
 //! LiveView JavaScript client.
 //!
-//! - **Pure code** ([`core`]): the rendered tree and its diff, templates,
+//! - **Pure code** ([`pure`]): the rendered tree and its diff, templates,
 //!   channel messages, signed tokens, parameters, routes, forms and flash.
 //! - **[`LiveView`]** and [`LiveContext`]: what an app implements, and what
 //!   its callbacks act through.
@@ -57,7 +57,7 @@
 extern crate self as haplak_view;
 
 pub mod asset;
-pub mod core;
+pub mod pure;
 pub mod error;
 pub mod live_view;
 pub mod pages;
@@ -71,25 +71,25 @@ pub mod testing;
 
 pub use crate::asset::Assets;
 pub use crate::error::{ErrorReporter, JournalReporter, MemoryReporter, Panic, Report};
-pub use crate::core::flash::Flash;
-pub use crate::core::form::{Form, Forms};
-pub use crate::core::i18n::{Catalogue, I18n, Lang, CATALOGUE};
+pub use crate::pure::flash::Flash;
+pub use crate::pure::form::{Form, Forms};
+pub use crate::pure::i18n::{Catalogue, I18n, Lang, WholeNumber, CATALOGUE};
 pub use jiff::Timestamp;
 pub use jiff::tz::TimeZone;
 pub use haplak_message::{Arg, Currency, Message, Money};
-pub use crate::core::html::{AttrValue, Safe, ToDynamic, escape, text_of, unescape};
-pub use crate::core::params::{Params, encode, encode_segment};
-pub use crate::core::rate::{Network, Rate, Who};
+pub use crate::pure::html::{AttrValue, Safe, ToDynamic, escape, text_of, unescape};
+pub use crate::pure::params::{Params, encode, encode_segment};
+pub use crate::pure::rate::{Network, Rate, Who};
 pub use crate::rate::{Limits, RateLimit};
-pub use crate::core::rendered::{Comprehension, Dynamic, Rendered};
-pub use crate::core::template::{FlashGroup, FormProblem, Input, Navigate, Patch, Template, TextTemplate};
-pub use crate::core::leave::Leave;
-pub use crate::core::rehome::Rehome;
+pub use crate::pure::rendered::{Comprehension, Dynamic, Rendered};
+pub use crate::pure::template::{FlashGroup, FormProblem, Input, Navigate, Patch, Template, TextTemplate};
+pub use crate::pure::leave::Leave;
+pub use crate::pure::rehome::Rehome;
 pub use crate::pages::OpenPages;
 pub use crate::live_view::{Gone, LiveContext, LiveView, Mailbox, Nav, Refusal, Session};
 pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIVEVIEW_VERSION, LOCALE_KEY, Live, LiveSession, PHOENIX_VERSION, Page, RECONNECTING_CLASS, SERVED_BY_CLASS, UPDATED_CLASS, ZONE_KEY, client_addr, default_layout, request_lang};
 pub use crate::session_cookie::{ISSUED_KEY, SessionCookie};
-pub use crate::core::upload::{Entry, EntryMeta, EntryState, UploadConfig};
+pub use crate::pure::upload::{Entry, EntryMeta, EntryState, UploadConfig};
 pub use crate::upload::{LiveFileInput, LiveImgPreview, MakeWriter, TempFiles, TempUpload, UploadChanged, UploadRef, UploadWriter};
 pub use haplak_view_macros::{FormData, Template, TextTemplate, asset, assets, catalogue, msg, routes};
 

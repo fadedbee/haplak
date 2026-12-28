@@ -2,8 +2,8 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::pure::models::{Product, ProductIndex};
+use crate::pure::paths;
 use haplak::prelude::*;
 
 // ANCHOR: products

@@ -21,7 +21,7 @@
 //! })?;
 //! ```
 
-use crate::core::outbox::{Email, EmailContent, EmailIndex};
+use crate::pure::outbox::{Email, EmailContent, EmailIndex};
 use haplak_db::{Error, Id, Ref, Tx};
 
 /// 128 random bits, as 32 hex digits.

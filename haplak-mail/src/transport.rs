@@ -2,7 +2,7 @@
 //! when no server is configured), or memory ([`Memory`], for tests).
 
 use crate::config::{MailConfig, Security};
-pub use crate::core::message::Outgoing;
+pub use crate::pure::message::Outgoing;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

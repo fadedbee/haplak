@@ -1,8 +1,8 @@
 //! `/metrics`, every app's figures in Prometheus's text format (see
-//! [`crate::core::metrics`]). It answers only requests from this machine (a monitoring
+//! [`crate::pure::metrics`]). It answers only requests from this machine (a monitoring
 //! agent on each host, or an ssh tunnel); others get 404, as if it weren't there.
 
-use crate::core::metrics::{self, Responses};
+use crate::pure::metrics::{self, Responses};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};

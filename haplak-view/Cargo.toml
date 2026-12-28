@@ -1,6 +1,6 @@
 [package]
 name = "haplak-view"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 description = "A Phoenix LiveView server in Rust, for the unmodified LiveView JavaScript client"
 license = "MIT OR Apache-2.0"
@@ -26,7 +26,7 @@ icu_provider = { version = "2.4.0", features = ["sync"] }
 icu_time = "2.4.0"
 intl-memoizer = "0.5.3"
 jiff = "0.2.39"
-haplak-message = { path = "../haplak-message", version = "0.2.0" }
+haplak-message = { path = "../haplak-message", version = "0.3.0" }
 unic-langid = "0.9.6"
 writeable = "0.6"
 getrandom = "0.3"
@@ -36,7 +36,7 @@ futures-util = "0.3"
 ring = "0.17.14"
 haplak-view-macros = { path = "../haplak-view-macros", version = "0.2.0" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 tokio-tungstenite = { version = "0.30", optional = true }
 brotli = "9.1.3"
@@ -49,3 +49,6 @@ haplak-view = { path = ".", features = ["testing"] }
 # docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
 [package.metadata.docs.rs]
 all-features = true
+
+[lints]
+workspace = true

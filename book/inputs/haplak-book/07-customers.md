@@ -13,7 +13,7 @@ at once. The next chapter uses it to close the staff's pages to everyone but adm
 Users are a feature of the `haplak` crate. Turn it on in `Cargo.toml`:
 
 ```toml
-haplak = { version = "0.4", default-features = false, features = ["auth"] }
+haplak = { version = "0.5", default-features = false, features = ["auth"] }
 ```
 
 The feature brings haplak-auth (and haplak-mail, which it uses to send password resets).

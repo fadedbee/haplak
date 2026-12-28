@@ -8,11 +8,11 @@
 //!
 //! The current fingerprint is cached for a year.  Another fingerprint, or
 //! none, gets the file this node has, but `no-cache` (see
-//! [`crate::core::asset::REVALIDATE`]).  Text is sent compressed (brotli or
+//! [`crate::pure::asset::REVALIDATE`]).  Text is sent compressed (brotli or
 //! gzip, as `Accept-Encoding` allows), each made once per process, the first
 //! time it is asked for, and only kept if smaller.
 
-use crate::core::asset::{Encoding, cache_control, choose, compressible, content_type, fingerprinted, hash_hex};
+use crate::pure::asset::{Encoding, cache_control, choose, compressible, content_type, fingerprinted, hash_hex};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::Path;
@@ -30,10 +30,10 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 static SERVED: LazyLock<Mutex<HashMap<String, HashSet<String>>>> = LazyLock::new(Default::default);
 
 /// Whether a page tracking `tracked` (its scripts' and stylesheets' URLs) on `host` was drawn by
-/// another build (see [`crate::core::asset::page_is_stale`]).
+/// another build (see [`crate::pure::asset::page_is_stale`]).
 pub(crate) fn page_is_stale<'a>(tracked: impl IntoIterator<Item = &'a str>, host: Option<&str>) -> bool {
     let served = SERVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::core::asset::page_is_stale(tracked, host, &served)
+    crate::pure::asset::page_is_stale(tracked, host, &served)
 }
 
 /// A set of files, served under one prefix.  Keep it in a static, so each
@@ -99,7 +99,7 @@ impl Assets {
 }
 
 async fn serve(files: Arc<HashMap<String, Arc<File>>>, path: String, headers: HeaderMap) -> Response {
-    let (name, requested) = crate::core::asset::unfingerprinted(&path);
+    let (name, requested) = crate::pure::asset::unfingerprinted(&path);
     let Some(file) = files.get(&name).cloned() else { return StatusCode::NOT_FOUND.into_response() };
     let mut reply = Response::new(axum::body::Body::empty());
     let h = reply.headers_mut();

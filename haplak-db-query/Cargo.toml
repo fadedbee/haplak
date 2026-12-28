@@ -1,9 +1,12 @@
 [package]
 name = "haplak-db-query"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 description = "The query language of haplak-db: its lexer, parser and planner, shared by the query! macro and the data console"
 license = "MIT OR Apache-2.0"
 repository.workspace = true
 
 [dependencies]
+
+[lints]
+workspace = true

@@ -17,14 +17,14 @@
 //!
 //! Every node checks references (`#[reference(..)]`) as it applies each transaction, so the
 //! models are written in an order in which each names rows already written (see
-//! [`crate::core::order`]). A `"set_null"` reference that can't be (to its own model, or round a
+//! [`crate::pure::order`]). A `"set_null"` reference that can't be (to its own model, or round a
 //! cycle) is written as none, and filled in once every row is in. A `"restrict"` reference round
 //! a cycle can't be, and stops the import unless its row comes in the same transaction.
 
-use crate::core::jsonl::{self, Line};
-use crate::core::order::{self, References};
+use crate::pure::jsonl::{self, Line};
+use crate::pure::order::{self, References};
 use crate::Error;
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{BlobField, Database, ModelCodec, OnDelete, Shape};
 use serde_json::Value as J;
 use sha2::{Digest, Sha256};
@@ -191,7 +191,7 @@ pub(crate) fn import(db: &Database, path: &Path) -> Result<Imported, Error> {
             let mut items: Vec<haplak_consensus::Item> = Vec::new();
             let bytes = line.len();
             for field in blob_fields(&codec) {
-                let Some(hex) = value.get(&field).and_then(crate::core::columns::commitment) else { continue };
+                let Some(hex) = value.get(&field).and_then(crate::pure::columns::commitment) else { continue };
                 let file = std::fs::File::open(blobs_dir.join(&hex)).map_err(|e| Error::Refused(format!("{}: blob {hex}: {e}", blobs_dir.display())))?;
                 let uploaded = db.upload(file)?;
                 uploaded.new_items(&mut items);

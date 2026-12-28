@@ -5,7 +5,7 @@
 //! the caller to report, and leaves it to the old hook otherwise, so each
 //! panic is written to the journal once.
 
-use crate::core::error::{Panic, payload_message};
+use crate::pure::error::{Panic, payload_message};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};

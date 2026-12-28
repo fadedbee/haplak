@@ -4,7 +4,7 @@
 
 use haplak::db::Freshness;
 use haplak::testing::LiveClient;
-use shop::models::Product;
+use shop::pure::models::Product;
 use std::time::{Duration, Instant};
 
 fn app() -> haplak::App {

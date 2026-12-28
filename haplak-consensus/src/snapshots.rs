@@ -1,5 +1,5 @@
 //! Snapshots on disk: dumps this node serves to peers, and one it is
-//! receiving, in `<data_dir>/snapshot/` (see [`crate::core::snapshot`] for
+//! receiving, in `<data_dir>/snapshot/` (see [`crate::pure::snapshot`] for
 //! the protocol, and the runtime for the messages).
 //!
 //! * The application supplies dumps through a [`SnapshotSource`], written in
@@ -14,9 +14,9 @@
 //!   application (`Feed::Snapshot`), which installs it and calls
 //!   `NodeHandle::snapshot_installed`.
 
-use crate::core::base::Base;
-use crate::core::snapshot::{chunk_end, DumpHasher, Receiving, SNAPSHOT_PIECE};
-use crate::core::types::{NodeId, Slot};
+use crate::pure::base::Base;
+use crate::pure::snapshot::{chunk_end, DumpHasher, Receiving, SNAPSHOT_PIECE};
+use crate::pure::types::{NodeId, Slot};
 use crate::storage::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -48,7 +48,7 @@ pub trait SnapshotSource: Send + Sync {
     /// `Ok(None)`: it can't say (just now, or at all); the sweep then
     /// deletes nothing as unreferenced, and finds nothing missing, in that
     /// shard.  It may take a while, and runs in the sweep's own thread.
-    fn live_items(&self, _shard: u8) -> io::Result<Option<(Slot, Vec<crate::core::blob::Commitment>)>> {
+    fn live_items(&self, _shard: u8) -> io::Result<Option<(Slot, Vec<crate::pure::blob::Commitment>)>> {
         Ok(None)
     }
 }
@@ -242,7 +242,7 @@ impl Snapshots {
     pub fn manifest_complete(&mut self) -> io::Result<()> {
         let state_path = self.dir.join("incoming.json");
         let Some((r, file)) = self.receiving.as_mut() else { return Ok(()) };
-        let digest = crate::core::blob::hex(&r.digest().expect("complete"));
+        let digest = crate::pure::blob::hex(&r.digest().expect("complete"));
         let earlier: Option<IncomingState> = fs::read(&state_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         match earlier {
             Some(s) if s.digest == digest && file.metadata()?.len() == r.len => r.resume(s.checked),
@@ -264,7 +264,7 @@ impl Snapshots {
             if self.fsync {
                 file.sync_data()?;
             }
-            let digest = crate::core::blob::hex(&r.digest().expect("complete"));
+            let digest = crate::pure::blob::hex(&r.digest().expect("complete"));
             write_atomic(&self.dir.join("incoming.json"), &serde_json::to_vec(&IncomingState { digest, checked }).map_err(io::Error::other)?, self.fsync)?;
         }
         Ok(())

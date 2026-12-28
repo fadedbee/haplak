@@ -5,9 +5,9 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::core::stock::{self, LOW, fewest_first};
-use crate::models::{Order, OrderSum, Product, Stock};
+use crate::pure::models::{Order, OrderSum, Product, Stock};
+use crate::pure::paths;
+use crate::pure::stock::{self, LOW, fewest_first};
 use haplak::db::{Database, Date, Error};
 use haplak::prelude::*;
 use haplak::view::Money;

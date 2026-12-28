@@ -13,7 +13,7 @@
 //!   When the peer is unreachable the queue fills and further large messages
 //!   are dropped, which is what UDP would have done to small ones;
 //! * a second sender thread per peer, with its own connection and queue, for
-//!   the bulk stream (files, in 1 MiB pieces: see [`crate::core::bulk`]), so
+//!   the bulk stream (files, in 1 MiB pieces: see [`crate::pure::bulk`]), so
 //!   files never queue behind or ahead of consensus messages.  A piece
 //!   dropped from a full queue is sent again when the peer asks for it.
 //!
@@ -21,10 +21,10 @@
 //! promotes the uploads a decided slot names before its log line, and
 //! fetches missing ones from peers.
 //!
-//! Peer traffic goes through a [`Link`]: frames of [`crate::core::frame`]
+//! Peer traffic goes through a [`Link`]: frames of [`crate::pure::frame`]
 //! (a JWS with a detached JSON payload, signed with the secret when there is
 //! one, or binary and encrypted when `encrypt` is set), checked against the
-//! replay windows of [`crate::core::replay`].
+//! replay windows of [`crate::pure::replay`].
 //!
 //! Library callers reach the loop through a channel plus a wake-up datagram.
 //! Each log subscriber is a cursor into the in-memory log, fed through a
@@ -32,20 +32,20 @@
 //! its own, rather than stalling the node or making it run out of memory.
 
 use crate::config::{NodeConfig, Peer};
-use crate::core::bulk::{Bulk, FetchPolicy, Fetching, SendStep, Sending};
-use crate::core::compaction::choose_base;
-use crate::core::snapshot::{hash_messages, Chunk, Receiving, SNAPSHOT_PIECE};
+use crate::pure::bulk::{Bulk, FetchPolicy, Fetching, SendStep, Sending};
+use crate::pure::compaction::choose_base;
+use crate::pure::snapshot::{hash_messages, Chunk, Receiving, SNAPSHOT_PIECE};
 use crate::snapshots::{SnapshotSource, Snapshots, Want};
-use crate::core::dedupe::{flags, Dup};
-use crate::core::digest::{Digest, Digests, Verdict};
-use crate::core::frame::Stream;
-use crate::core::link::{Inbound, Link, LinkParams, Out};
-use crate::core::msg::{Msg, Wire};
-use crate::core::node::{preview, NodeCore, Note, Output, Submitted};
-use crate::core::blob::{Commitment, Item, Manifest, PieceHasher, NONCE_LEN, PIECE};
-use crate::core::session::Entropy;
-use crate::core::txt::{LiveTxt, TxtRecord};
-use crate::core::types::{CmdId, Entry, NodeId, Slot};
+use crate::pure::dedupe::{flags, Dup};
+use crate::pure::digest::{Digest, Digests, Verdict};
+use crate::pure::frame::Stream;
+use crate::pure::link::{Inbound, Link, LinkParams, Out};
+use crate::pure::msg::{Msg, Wire};
+use crate::pure::node::{preview, NodeCore, Note, Output, Submitted};
+use crate::pure::blob::{Commitment, Item, Manifest, PieceHasher, NONCE_LEN, PIECE};
+use crate::pure::session::Entropy;
+use crate::pure::txt::{LiveTxt, TxtRecord};
+use crate::pure::types::{CmdId, Entry, NodeId, Slot};
 use crate::net::{write_frame, CONNECT_TIMEOUT, MAX_FRAME};
 use crate::poll::{self, PollFd, POLLIN, POLLOUT};
 use crate::blobs::{Blobs, FinishReply, BlobCounts};
@@ -130,8 +130,8 @@ pub enum Feed {
     /// A decided slot.
     Slot(LogEvent),
     /// Agreed time reached `time` (ms since the Unix epoch, a whole number
-    /// of `core::floor::AGREED_TIME_UNIT_MS`) before slot `next`: every
-    /// later slot's effective time is at least `time` (see `core::floor`).
+    /// of `pure::floor::AGREED_TIME_UNIT_MS`) before slot `next`: every
+    /// later slot's effective time is at least `time` (see `pure::floor`).
     /// Only with floor promises on.
     AgreedTime { next: Slot, time: u64 },
     /// The subscription asked for slots this node has compacted away: its
@@ -214,18 +214,18 @@ struct Shared {
     peers: Vec<Peer>,
     /// A peer counts as functioning if heard from within this many ms.
     alive_ms: u64,
-    /// The short-lived TXT records served (see [`crate::core::txt`]), their
+    /// The short-lived TXT records served (see [`crate::pure::txt`]), their
     /// expiry in ms after `start`.
     txt: RwLock<Vec<LiveTxt>>,
     /// The application's DNS records (see [`NodeHandle::set_records`]).
     #[cfg(feature = "dns")]
-    records: RwLock<Arc<crate::core::dns::records::RecordSet>>,
+    records: RwLock<Arc<crate::pure::dns::records::RecordSet>>,
     /// For every node, the newest generation of this node's TXT records it
     /// has acknowledged.
     txt_acked: Vec<AtomicU64>,
     /// Items kept beside the log, for [`Status`]'s counts.
     blobs: Blobs,
-    /// What the state digests say (see [`crate::core::digest`]).
+    /// What the state digests say (see [`crate::pure::digest`]).
     verdict: Mutex<Verdict>,
 }
 
@@ -421,7 +421,7 @@ impl NodeHandle {
 
     /// Publishes the application's state digest after applying `slots`
     /// slots: frames carry it to every peer, and [`digest_verdict`](Self::digest_verdict)
-    /// compares it with theirs (see [`crate::core::digest`]).
+    /// compares it with theirs (see [`crate::pure::digest`]).
     pub fn publish_digest(&self, slots: Slot, digest: u64) {
         self.send(Event::Digest((slots, digest)));
     }
@@ -520,7 +520,7 @@ impl NodeHandle {
         rx.recv_timeout(timeout).map_err(wait_error)?
     }
 
-    /// Replaces this node's short-lived TXT records (see [`crate::core::txt`]):
+    /// Replaces this node's short-lived TXT records (see [`crate::pure::txt`]):
     /// every node's DNS serves them (and its peers' own) until they expire.
     /// The answer is their generation: [`NodeStatus::txt_acked`] tells when
     /// each peer holds it.  Nothing enters the log.
@@ -539,9 +539,9 @@ impl NodeHandle {
     pub fn set_records(&self, records: &[crate::AppRecord]) -> Result<(), String> {
         let apex = match &self.dns {
             Some(dns) => dns.apex().clone(),
-            None => crate::core::dns::wire::Name::parse(crate::dns::DEFAULT_ZONE)?,
+            None => crate::pure::dns::wire::Name::parse(crate::dns::DEFAULT_ZONE)?,
         };
-        let set = crate::core::dns::records::RecordSet::new(&apex, records)?;
+        let set = crate::pure::dns::records::RecordSet::new(&apex, records)?;
         *self.status.records.write().expect("records lock") = Arc::new(set);
         Ok(())
     }
@@ -694,12 +694,12 @@ pub struct Status {
     pub alive_ms: u64,
     /// What this node adds to its clock for cluster time, in ms: the median
     /// of how far the cluster's clocks are from its own (see
-    /// [`crate::core::clock`]); `None` until it has heard a quorum's clocks.
+    /// [`crate::pure::clock`]); `None` until it has heard a quorum's clocks.
     pub clock_offset_ms: Option<i64>,
     /// This node knows cluster time, and its clock is within a minute of
     /// it.  Otherwise it proposes nothing until it is.
     pub clock_in_step: bool,
-    /// What the state digests say (see [`crate::core::digest`]).
+    /// What the state digests say (see [`crate::pure::digest`]).
     pub digests: Verdict,
     /// Every node of the cluster, by id, this one included.
     pub nodes: Vec<PeerStatus>,
@@ -743,7 +743,7 @@ pub struct PeerStatus {
     /// Heard from within `alive_ms` (the node itself always is).
     pub functioning: bool,
     /// The smoothed round trip to it, in µs, measured from the timestamps
-    /// every frame carries (see [`crate::core::rtt`]); `None`: not yet
+    /// every frame carries (see [`crate::pure::rtt`]); `None`: not yet
     /// measured, or the node itself.
     pub rtt_us: Option<u64>,
     /// The lowest round trip to it in the last minute (30 to 60 s), in µs:
@@ -793,7 +793,7 @@ impl NodeStatus {
     }
 
     /// Cluster time now, in ms since the Unix epoch: this node's clock, corrected by the
-    /// median of how far the cluster's clocks are from it (see [`crate::core::clock`]). While
+    /// median of how far the cluster's clocks are from it (see [`crate::pure::clock`]). While
     /// no quorum is heard from it keeps the last correction, and before the first it is this
     /// node's own clock, so it always answers, at once. It can step back a little as
     /// corrections change.
@@ -866,7 +866,7 @@ impl NodeStatus {
             dropped_large: self.dropped_large(),
             alive_ms: s.alive_ms,
             clock_offset_ms: Some(s.clock_offset_ms.load(Ordering::SeqCst)).filter(|&o| o != i64::MIN),
-            clock_in_step: crate::core::clock::in_step(Some(s.clock_offset_ms.load(Ordering::SeqCst)).filter(|&o| o != i64::MIN)),
+            clock_in_step: crate::pure::clock::in_step(Some(s.clock_offset_ms.load(Ordering::SeqCst)).filter(|&o| o != i64::MIN)),
             digests: *s.verdict.lock().expect("verdict lock"),
             nodes,
             blobs: s.blobs.counts(),
@@ -923,7 +923,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
     // (Below the hot window, the checkpoint at its start names them.)
     let named: Vec<Item> = rec.log.hot_base().items.iter().cloned().chain(rec.log.held().iter().flat_map(|e| e.items().copied())).collect();
     let blobs = Blobs::open(&data_dir, cfg.fsync, &named, &cfg.blobs)?;
-    crate::core::learner::check_dups(&rec.log)
+    crate::pure::learner::check_dups(&rec.log)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", data_dir.join("log").display())))?;
 
     let udp = UdpSocket::bind(addr)?;
@@ -1031,14 +1031,14 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
         Some((bound, zone, window)) => {
             let apex = zone.apex().to_string();
             let reader = NodeStatus { status: status.clone(), id };
-            let view = move || crate::core::dns::zone::View {
+            let view = move || crate::pure::dns::zone::View {
                 functioning: reader.functioning(window),
                 // The path's own delay, without queueing: the nearest by distance.
                 rtt_us: reader.status.rtt_min_us.iter().map(|a| Some(a.load(Ordering::SeqCst)).filter(|&x| x != NEVER)).collect(),
                 serves: reader.status.serves.load(Ordering::SeqCst),
                 leader: reader.leader(),
                 records: reader.status.records.read().expect("records lock").clone(),
-                txt: reader.txt_records().into_iter().filter_map(|(n, v)| Some((crate::core::dns::wire::Name::parse(&n).ok()?, v))).collect(),
+                txt: reader.txt_records().into_iter().filter_map(|(n, v)| Some((crate::pure::dns::wire::Name::parse(&n).ok()?, v))).collect(),
             };
             let server = bound.serve(zone, view)?;
             if !cfg.quiet {
@@ -1181,7 +1181,7 @@ fn sender_loop(from: Option<IpAddr>, to: SocketAddr, rx: Receiver<Vec<u8>>) {
 
 /// The node's side of an application's applier, for another thread:
 /// publishes state digests and reads what they say (see
-/// [`crate::core::digest`]; [`NodeHandle::publish_digest`] and
+/// [`crate::pure::digest`]; [`NodeHandle::publish_digest`] and
 /// [`NodeHandle::digest_verdict`]), and compacts the log and installs
 /// snapshots ([`NodeHandle::compact_log`] and the others of that name).
 #[derive(Clone)]
@@ -2330,9 +2330,9 @@ impl Loop {
             return; // compacted meanwhile: the peer asks again, and hears so
         }
         let end = log.hot().min(start.saturating_add(max));
-        match self.storage.read_cold(start, end, crate::core::types::MAX_MESSAGE_BYTES as u64) {
+        match self.storage.read_cold(start, end, crate::pure::types::MAX_MESSAGE_BYTES as u64) {
             Ok(cold) => {
-                let entries = crate::core::node::fetch_reply(cold.into_iter().map(|c| c.entry));
+                let entries = crate::pure::node::fetch_reply(cold.into_iter().map(|c| c.entry));
                 if !entries.is_empty() {
                     let msg = Msg::Entries { start, entries };
                     self.send_peer(to, &msg);

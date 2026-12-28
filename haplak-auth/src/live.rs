@@ -13,8 +13,8 @@
 //!   address; and the links admins have made for them.
 
 use crate::auth::{HasAuth, Login, LoginWith};
-use crate::core::checks::{check_password, parse_email, parse_username};
-use crate::core::paths;
+use crate::pure::checks::{check_password, parse_email, parse_username};
+use crate::pure::paths;
 use haplak_view::{Form, LiveContext, LiveView, Message, Params, Refusal, Rendered, Template, msg};
 
 /// The account page's problems: there, "wrong" is the current password.
@@ -44,7 +44,7 @@ pub(crate) fn problem_message(code: &str) -> Option<Message> {
         "changed" => msg!("auth-email-changed"),
         "elsewhere" => msg!("auth-recovery-elsewhere"),
         "identifier" => msg!("auth-identifier-needed"),
-        "username" => msg!("auth-username-invalid", min = crate::core::checks::USERNAME_MIN, max = crate::core::checks::USERNAME_MAX),
+        "username" => msg!("auth-username-invalid", min = crate::pure::checks::USERNAME_MIN, max = crate::pure::checks::USERNAME_MAX),
         "code-locked" => msg!("auth-code-locked"),
         "code-unavailable" => msg!("auth-2fa-unavailable"),
         "invalid" | "unavailable" => msg!("auth-unavailable"),

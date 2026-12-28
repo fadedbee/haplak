@@ -5,11 +5,11 @@
 //! instance lives per browser tab, for as long as its WebSocket does.  After
 //! every callback the view is rendered again, and only what changed is sent.
 
-use crate::core::flash::Flash;
-use crate::core::i18n::Lang;
+use crate::pure::flash::Flash;
+use crate::pure::i18n::Lang;
 use haplak_message::Message;
-use crate::core::params::Params;
-use crate::core::rendered::Rendered;
+use crate::pure::params::Params;
+use crate::pure::rendered::Rendered;
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -112,14 +112,14 @@ pub struct LiveContext<S> {
     /// Rate limits' counts (none for a test context, which isn't limited).
     pub(crate) limits: Option<Arc<crate::rate::Limits>>,
     /// Who rate limits count against.
-    pub(crate) who: crate::core::rate::Who,
+    pub(crate) who: crate::pure::rate::Who,
     /// Events for the page's hooks, sent with the next render.
     pub(crate) events: Vec<(String, serde_json::Value)>,
 }
 
 impl<S> LiveContext<S> {
     pub(crate) fn new(state: Arc<S>, session: Session, url: String, flash: Flash, lang: Lang, mailbox: Option<Mailbox>) -> Self {
-        LiveContext { state, session, connected: mailbox.is_some(), url, flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::core::rate::Who::Unknown, events: Vec::new() }
+        LiveContext { state, session, connected: mailbox.is_some(), url, flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new() }
     }
 
     /// For tests of views: a connected context with no socket behind it.
@@ -158,7 +158,7 @@ impl<S> LiveContext<S> {
     ///     return;
     /// }
     /// ```
-    pub fn rate_limited(&mut self, name: &str, rates: &[crate::core::rate::Rate]) -> bool {
+    pub fn rate_limited(&mut self, name: &str, rates: &[crate::pure::rate::Rate]) -> bool {
         let Some(limits) = &self.limits else { return false };
         match limits.check(name, &self.who, rates) {
             Ok(()) => false,
@@ -290,10 +290,10 @@ impl<S> LiveContext<S> {
     /// files' chunks going to writers `maker` makes.  Keep the returned
     /// [`UploadRef`](crate::upload::UploadRef) in the view, to render it
     /// (`<.live_file_input upload={&@photo}/>`) and its entries.
-    pub fn allow_upload(&mut self, name: &str, config: crate::core::upload::UploadConfig, maker: impl crate::upload::MakeWriter) -> crate::upload::UploadRef {
+    pub fn allow_upload(&mut self, name: &str, config: crate::pure::upload::UploadConfig, maker: impl crate::upload::MakeWriter) -> crate::upload::UploadRef {
         self.uploads.retain(|u| u.name() != name);
         let id = crate::server::random_id();
-        let u = crate::upload::UploadRef::new(crate::core::upload::Upload::new(name, id, config), Arc::new(maker));
+        let u = crate::upload::UploadRef::new(crate::pure::upload::Upload::new(name, id, config), Arc::new(maker));
         self.uploads.push(u.clone());
         u
     }
@@ -320,7 +320,7 @@ impl<S> LiveContext<S> {
     /// taken out of the upload.  Entries still arriving or being stored are
     /// waited for (up to two minutes): a form submitted at 100% arrives
     /// before its files are stored.  Failed entries stay, to show why.
-    pub async fn consume_uploaded_entries(&mut self, name: &str) -> Vec<(crate::core::upload::Entry, Box<dyn Any + Send>)> {
+    pub async fn consume_uploaded_entries(&mut self, name: &str) -> Vec<(crate::pure::upload::Entry, Box<dyn Any + Send>)> {
         let Some(u) = self.upload(name) else { return Vec::new() };
         let mut changed = u.subscribe();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
@@ -331,7 +331,7 @@ impl<S> LiveContext<S> {
             }
         }
         let mut g = u.lock();
-        let stored: Vec<crate::core::upload::Entry> = g.upload.entries.iter().filter(|e| e.state == crate::core::upload::EntryState::Stored).cloned().collect();
+        let stored: Vec<crate::pure::upload::Entry> = g.upload.entries.iter().filter(|e| e.state == crate::pure::upload::EntryState::Stored).cloned().collect();
         let mut out = Vec::new();
         for e in stored {
             g.upload.cancel(&e.meta.entry_ref);

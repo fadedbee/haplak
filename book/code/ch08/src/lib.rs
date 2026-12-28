@@ -5,15 +5,14 @@
 
 mod admin;
 pub mod baskets;
-pub mod core;
-pub mod models;
 mod pages;
+pub mod pure;
 mod seed;
 mod web;
 
 pub use seed::seed;
 
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
@@ -32,10 +31,10 @@ static ASSETS: LazyLock<Assets> = LazyLock::new(|| haplak::assets!());
 // ANCHOR: models
 pub fn models() -> Result<Models, haplak::db::Error> {
     let models = Models::new()
-        .define::<models::Product>()?
-        .define::<models::Basket>()?
-        .define::<models::BasketLine>()?
-        .view::<models::Stock>()?;
+        .define::<pure::models::Product>()?
+        .define::<pure::models::Basket>()?
+        .define::<pure::models::BasketLine>()?
+        .view::<pure::models::Stock>()?;
     // haplak: models
     Ok(models)
 }

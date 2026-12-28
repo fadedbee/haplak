@@ -5,8 +5,8 @@
 //! connection gets a thread of its own (at most [`MAX_TCP`] at once), which
 //! answers any number of queries and closes after [`TCP_IDLE`] without one.
 
-use crate::core::dns::wire::Name;
-use crate::core::dns::zone::{Transport, View, Zone};
+use crate::pure::dns::wire::Name;
+use crate::pure::dns::zone::{Transport, View, Zone};
 use crate::poll::{self, PollFd, POLLIN};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};

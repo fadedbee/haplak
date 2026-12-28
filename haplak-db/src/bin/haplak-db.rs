@@ -2,7 +2,7 @@
 //!
 //! `haplak-db verify FILE...` opens each database file read-only (its node must be
 //! stopped) and prints how far it has applied the log and its full-state hash: the hash
-//! its dump would end with (see `haplak_db::core::dump`), the same on every node at the
+//! its dump would end with (see `haplak_db::pure::dump`), the same on every node at the
 //! same slot. Given several files, it says whether they agree: databases stopped at the same
 //! slot must hold exactly the same. Exits 1 if they don't, or a file can't be read.
 //!

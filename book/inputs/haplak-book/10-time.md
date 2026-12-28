@@ -48,7 +48,7 @@ without waiting for it.
 
 A basket now says when it's to be emptied:
 
-```{.rust include="ch10/src/models/basket.rs" anchor="basket"}
+```{.rust include="ch10/src/pure/models/basket.rs" anchor="basket"}
 ```
 
 `#[deadline]`\index{deadline} on a field means that the database acts when that time
@@ -148,7 +148,7 @@ with the change that caused it. There's no broker to run, and no worker to watch
 Every morning at seven, the admins get an email listing the products running low. That's a
 deadline too. It needs a row to be on:
 
-```{.rust include="ch10/src/models/task.rs" anchor="task"}
+```{.rust include="ch10/src/pure/models/task.rs" anchor="task"}
 ```
 
 Its key is a natural one, the task's name (Chapter 3): the code that runs the task knows its
@@ -156,7 +156,7 @@ name, nothing else refers to the row, and the name never changes, so an id would
 
 When the task is next due is pure:
 
-```{.rust include="ch10/src/core/daily.rs" anchor="next"}
+```{.rust include="ch10/src/pure/daily.rs" anchor="next"}
 ```
 
 The first node to start makes the row, as the first to start fills the catalogue. And every

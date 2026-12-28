@@ -3,15 +3,15 @@
 //! slot at a time.
 
 #[cfg(any(feature = "mariadb", feature = "postgres"))]
-use crate::core::columns::Cell;
-use crate::core::columns::{self, Blobs, From as Col, Table};
-use crate::core::jsonl;
-use crate::core::stop::{self, Effect, Held, Stop};
-use crate::core::timefmt::{self, Instant};
+use crate::pure::columns::Cell;
+use crate::pure::columns::{self, Blobs, From as Col, Table};
+use crate::pure::jsonl;
+use crate::pure::stop::{self, Effect, Held, Stop};
+use crate::pure::timefmt::{self, Instant};
 use crate::source::{Items, LogFrom, SlotEvent, Source};
 use crate::{Error, ExportOptions, Format};
 use base64::Engine;
-use haplak_db::core::schema::ModelDef;
+use haplak_db::pure::schema::ModelDef;
 use haplak_db::{Encoding, Envelope, Key, ModelCodec, TableId, Models, Schema, Value, Write as DbWrite};
 #[cfg(any(feature = "mariadb", feature = "postgres"))]
 use haplak_db::Model as _;
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 #[cfg(any(feature = "mariadb", feature = "postgres"))]
-use crate::core::sql::{self, Dialect};
+use crate::pure::sql::{self, Dialect};
 
 /// One exported model.
 #[derive(Clone)]
@@ -220,7 +220,7 @@ fn bookkeeping_facts(cluster: &str, next: u64, time_ms: u64, d: Dialect, tables:
 /// larger (a table that became serial may have no counter yet).
 #[cfg(any(feature = "mariadb", feature = "postgres"))]
 fn counters<'t>(snap: &haplak_db::RedbSnapshot, models: &Models, tables: &[&'t Table]) -> Result<Vec<(&'t Table, u64)>, Error> {
-    use haplak_db::core::store::Snapshot;
+    use haplak_db::pure::store::Snapshot;
     use haplak_db::ToKey;
     let mut out = Vec::new();
     for t in tables.iter().filter(|t| t.serial) {

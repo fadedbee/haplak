@@ -7,28 +7,26 @@ mod admin;
 pub mod api;
 pub mod background;
 pub mod baskets;
-mod components;
-pub mod core;
 pub mod customers;
 mod feeds;
-pub mod models;
 pub mod orders;
 mod pages;
+pub mod pure;
 pub mod search;
 mod seed;
 mod web;
 
 pub use seed::seed;
 
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page, Rate,
     Rendered, SessionCookie, Template, escape,
 };
-use models::Product;
-use models::old::ProductV1;
+use pure::models::Product;
+use pure::models::old::ProductV1;
 use std::sync::{Arc, LazyLock};
 
 /// The app's messages, from `locales/` (every key starts `app-`).
@@ -41,15 +39,15 @@ static ASSETS: LazyLock<Assets> = LazyLock::new(|| haplak::assets!());
 // ANCHOR: models
 pub fn models() -> Result<Models, haplak::db::Error> {
     let models = Models::new()
-        .define::<models::Product>()?
-        .define::<models::Basket>()?
-        .define::<models::BasketLine>()?
-        .define::<models::Order>()?
-        .define::<models::OrderLine>()?
-        .define::<models::Delivery>()?
-        .define::<models::Task>()?
-        .define::<models::Word>()?
-        .view::<models::Stock>()?;
+        .define::<pure::models::Product>()?
+        .define::<pure::models::Basket>()?
+        .define::<pure::models::BasketLine>()?
+        .define::<pure::models::Order>()?
+        .define::<pure::models::OrderLine>()?
+        .define::<pure::models::Delivery>()?
+        .define::<pure::models::Task>()?
+        .define::<pure::models::Word>()?
+        .view::<pure::models::Stock>()?;
     // haplak: models
     Ok(models)
 }
@@ -74,7 +72,7 @@ pub fn app() -> haplak::Result<haplak::App> {
     // ANCHOR_END: migrate
     // ANCHOR: deadline
     let app = app.on_deadline(
-        models::BasketIndex::empty_at,
+        pure::models::BasketIndex::empty_at,
         background::empty_basket,
     );
     // ANCHOR_END: deadline

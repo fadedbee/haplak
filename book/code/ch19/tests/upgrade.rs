@@ -3,8 +3,8 @@
 //! migrates every product and builds the new indexes.
 
 use haplak::db::{Error, Freshness, Models};
-use shop::models::old::ProductV1;
-use shop::models::{Product, ProductIndex};
+use shop::pure::models::old::ProductV1;
+use shop::pure::models::{Product, ProductIndex};
 use std::time::Duration;
 
 /// The shop as it was: version 1 of `Product`, and no pages.

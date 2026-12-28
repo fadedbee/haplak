@@ -1,12 +1,12 @@
 //! Socket helpers: length-prefixed frames for TCP.  (Peer frames are built
-//! and authenticated in [`crate::core::frame`].)
+//! and authenticated in [`crate::pure::frame`].)
 
-use crate::core::msg::Wire;
+use crate::pure::msg::Wire;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-pub use crate::core::frame::MAX_FRAME;
+pub use crate::pure::frame::MAX_FRAME;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {

@@ -2,7 +2,7 @@
 
 IMAP for Rust servers: letting people's mail apps read, flag, file and search their mail, and hear at once when it changes.
 
-The session's bookkeeping (sequence numbers, what the client has been told, searching, and each message's structure) is in `core/`, which does no IO and reads no clock. A thin driver runs it over tokio. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
+The session's bookkeeping (sequence numbers, what the client has been told, searching, and each message's structure) is in `pure/`, which does no IO and reads no clock. A thin driver runs it over tokio. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
 
 ## Serving
 
@@ -31,7 +31,7 @@ haplak_imap::serve(stream, client_ip, Tls::Implicit(rustls_config), &config, Tim
 
 ## Testing
 
-`cargo test` runs the core's unit tests, then a client written by hand against an account kept in memory, over plain TCP, STARTTLS and TLS. With Python 3 installed, Python's `imaplib` reads, files and searches mail through it too.
+`cargo test` runs the pure code's unit tests, then a client written by hand against an account kept in memory, over plain TCP, STARTTLS and TLS. With Python 3 installed, Python's `imaplib` reads, files and searches mail through it too.
 
 Commands are parsed, and responses written, by [imap-codec](https://crates.io/crates/imap-codec), by Damian Poddebniak. Messages are read by [mail-parser](https://crates.io/crates/mail-parser), from Stalwart Labs.
 

@@ -8,7 +8,7 @@ use haplak::auth::UserIndex;
 use haplak::db::Freshness;
 use haplak::testing::http;
 use haplak::view::TimeZone;
-use shop::models::{Delivery, Order, OrderLine};
+use shop::pure::models::{Delivery, Order, OrderLine};
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")

@@ -1,13 +1,13 @@
 //! The thread that keeps a node's certificate current: it decides when to
-//! order (see [`crate::core::renew`]), runs the order (see
-//! [`crate::core::order`]), has the cluster serve its DNS-01 records, and
+//! order (see [`crate::pure::renew`]), runs the order (see
+//! [`crate::pure::order`]), has the cluster serve its DNS-01 records, and
 //! installs the result.
 
 use crate::acme::Client;
 use crate::config::TlsConfig;
-use crate::core::names;
-use crate::core::order::{parse_directory, Action, Order, Params};
-use crate::core::renew::{backoff_ms, parse_ari, plan, Plan, Window};
+use crate::pure::names;
+use crate::pure::order::{parse_directory, Action, Order, Params};
+use crate::pure::renew::{backoff_ms, parse_ari, plan, Plan, Window};
 use crate::store::{new_key, Held, Store};
 use crate::tls::CertResolver;
 use haplak_consensus::{TxtHandle, TxtRecord};
@@ -283,8 +283,8 @@ impl Manager {
     /// Has every node serve `records`, waiting until every node holds them,
     /// or (after `dns_wait_ms`) at least every node that is functioning.
     fn publish(&self, records: &[(String, String)]) -> Result<(), String> {
-        let ttl_ms = self.cfg.dns_wait_ms + crate::core::order::POLL_LIMIT_S as u64 * 1000 + TXT_SLACK_MS;
-        let ttl_ms = ttl_ms.min(haplak_consensus::core::txt::MAX_TXT_TTL_MS);
+        let ttl_ms = self.cfg.dns_wait_ms + crate::pure::order::POLL_LIMIT_S as u64 * 1000 + TXT_SLACK_MS;
+        let ttl_ms = ttl_ms.min(haplak_consensus::pure::txt::MAX_TXT_TTL_MS);
         let txt: Vec<TxtRecord> = records.iter().map(|(name, value)| TxtRecord { name: name.clone(), value: value.clone(), ttl_ms }).collect();
         let generation = self.txt.set(txt)?;
         let deadline = Instant::now() + Duration::from_millis(self.cfg.dns_wait_ms);

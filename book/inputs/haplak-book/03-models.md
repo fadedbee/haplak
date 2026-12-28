@@ -9,10 +9,10 @@ that decides what to write must never do anything else.
 ## Your First Model: `Product`
 
 A model is a Rust struct whose values the database keeps in a table, one row per struct
-instance. Make a module for the shop's models, `src/models/`, and put the first one in
-`src/models/product.rs`:
+instance. Make a module for the shop's models, `src/pure/models/` (the end of this chapter
+says why it's in `pure`), and put the first one in `src/pure/models/product.rs`:
 
-```{.rust include="ch03/src/models/product.rs" anchor="product"}
+```{.rust include="ch03/src/pure/models/product.rs" anchor="product"}
 ```
 
 1. `#[haplak::model]` makes the struct a model. Its `table_id` names its table, for good:
@@ -40,7 +40,7 @@ it where it is.)
 A price is shown in the way of the viewer's own language (`£24.00` in British English), so
 the model gives its price as a `Money`, which the templates format:
 
-```{.rust include="ch03/src/models/product.rs" anchor="price"}
+```{.rust include="ch03/src/pure/models/product.rs" anchor="price"}
 ```
 
 ::: note
@@ -160,7 +160,7 @@ correct it and no other row names it, so an id would only be a second name for t
 
 Add both pages to the routes, and their URLs to `paths.rs`:
 
-```{.rust include="ch03/src/core/paths.rs" anchor="routes"}
+```{.rust include="ch03/src/pure/paths.rs" anchor="routes"}
 ```
 
 ```{.rust include="ch03/src/pages/mod.rs" anchor="routes"}
@@ -205,9 +205,9 @@ With one node, they're all the same. Chapter 4, with three, is where they differ
 ## Seeding the First Catalogue
 
 The shop opens with eight products. Their details are plain data, so they're pure code, in
-`src/core/catalogue.rs`:
+`src/pure/catalogue.rs`:
 
-```{.rust include="ch03/src/core/catalogue.rs" anchor="first"}
+```{.rust include="ch03/src/pure/catalogue.rs" anchor="first"}
 ```
 
 Writing them is the shop's first transaction:
@@ -407,22 +407,35 @@ more than once. Return `Err` from it (for example `Err(haplak::db::refused("sold
 and nothing is sent to the log.
 :::
 
-## The `core` Directory, and Why Purity Matters
+## The `pure` Directory, and Why Purity Matters
 
-The shop keeps some code in `src/core/`: the routes, the brewing guide and now the first
-catalogue. Code there is *pure*:\index{pure code} it doesn't touch files, the network, the
-clock or randomness. Its results depend only on its arguments.
+The shop keeps some code in `src/pure/`: the routes, the brewing guide, the model and now
+the first catalogue. Code there is *pure*:\index{pure code} it doesn't touch files, the
+network, the clock or randomness. Its results depend only on its arguments.
 
-That matters twice over. Pure code is easy to test: its tests need no running node, and
+There's a simple test for what belongs there. If you could work out the answer with pen and
+paper, knowing only the arguments, put it in `pure`. The rest of the shop gathers, lets pure
+code decide, and then acts. In Chapter 9, the checkout page reads the clock, passes today's
+date to a pure function that says whether the card is good, and then saves the order.
+
+Models are pure too: they say what is stored, and storing it is someone else's job.
+
+Purity matters twice over. Pure code is easy to test: its tests need no running node, and
 they take microseconds:
 
-```{.rust include="ch02/src/core/brewing.rs" anchor="tests"}
+```{.rust include="ch02/src/pure/brewing.rs" anchor="tests"}
 ```
 
 And pure code is what a transaction's closure is made of. A closure built from pure
 functions, reading only through `tx`, decides the same thing every time it runs on the same
-snapshot, which is exactly what retrying needs. Keeping the shop's rules in `core` keeps
+snapshot, which is exactly what retrying needs. Keeping the shop's rules in `pure` keeps
 them that way as the shop grows.
+
+Two tools keep `pure` honest. `cargo clippy` reports pure code that reads the clock or a file,
+by the list in the shop's `clippy.toml`. `haplak check-pure`\index{haplak check-pure} reports
+pure code that names any of the shop outside `pure`, or a library it doesn't know to be pure.
+It also gives a hint, which is not an error, when a file outside `pure` uses nothing impure and
+could move in.
 
 ## Seeing It Work
 

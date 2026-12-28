@@ -1,7 +1,7 @@
 //! A five-node cluster with DNS, queried over real UDP and TCP sockets.
 #![cfg(feature = "dns")]
 
-use haplak_consensus::core::dns::wire::{Message, Name, RData, NOERROR, SERVFAIL, TYPE_A, TYPE_AAAA, TYPE_NS};
+use haplak_consensus::pure::dns::wire::{Message, Name, RData, NOERROR, SERVFAIL, TYPE_A, TYPE_AAAA, TYPE_NS};
 use haplak_consensus::dns::{DnsConfig, NodeAddr};
 use haplak_consensus::{NodeConfig, NodeHandle, Peer};
 use std::io::{Read, Write};
@@ -189,7 +189,7 @@ fn txt(m: &Message) -> Vec<String> {
 #[test]
 fn application_records_are_served_until_replaced() {
     use haplak_consensus::AppRecord;
-    use haplak_consensus::core::dns::wire::{TYPE_MX, TYPE_TXT};
+    use haplak_consensus::pure::dns::wire::{TYPE_MX, TYPE_TXT};
     let dir = std::env::temp_dir().join(format!("haplak-consensus-dns-test-app-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (cfgs, dns) = configs(&dir);
@@ -206,7 +206,7 @@ fn application_records_are_served_until_replaced() {
     assert!(node.set_records(&[AppRecord::txt("a..b", 5, "x")]).is_err());
     assert_eq!(udp(dns[0], "cluster.example.com", TYPE_MX).answers.len(), 1);
     node.set_records(&[]).unwrap();
-    assert_eq!(udp(dns[0], &owner, TYPE_TXT).rcode(), haplak_consensus::core::dns::wire::NXDOMAIN);
+    assert_eq!(udp(dns[0], &owner, TYPE_TXT).rcode(), haplak_consensus::pure::dns::wire::NXDOMAIN);
     node.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -226,18 +226,18 @@ fn txt_records_set_on_one_node_are_served_by_every_node() {
     let status = |i: usize| nodes[i].as_ref().unwrap().status();
     eventually(10, "every node holds both", || status(1).txt_acked(g1).iter().all(|&a| a) && status(3).txt_acked(g3).iter().all(|&a| a));
     for server in &dns {
-        assert_eq!(txt(&udp(*server, name, haplak_consensus::core::dns::wire::TYPE_TXT)), ["from-1", "from-3"], "{server}");
+        assert_eq!(txt(&udp(*server, name, haplak_consensus::pure::dns::wire::TYPE_TXT)), ["from-1", "from-3"], "{server}");
     }
     // A restarted node starts with nothing, and is sent the records again.
     nodes[0].take().unwrap().shutdown().unwrap();
     let again = haplak_consensus::spawn(cfgs[0].clone()).unwrap();
     eventually(10, "the restarted node holds both", || again.status().txt_records().len() == 2);
-    assert_eq!(txt(&udp(dns[0], name, haplak_consensus::core::dns::wire::TYPE_TXT)), ["from-1", "from-3"]);
+    assert_eq!(txt(&udp(dns[0], name, haplak_consensus::pure::dns::wire::TYPE_TXT)), ["from-1", "from-3"]);
     // Clearing withdraws a node's records everywhere.
     let handle = nodes[3].as_ref().unwrap().txt_handle().unwrap();
     let cleared = handle.set(vec![]).unwrap();
     eventually(10, "the clearing reached everyone", || handle.status().txt_acked(cleared).iter().all(|&a| a));
-    assert_eq!(txt(&udp(dns[2], name, haplak_consensus::core::dns::wire::TYPE_TXT)), ["from-1"]);
+    assert_eq!(txt(&udp(dns[2], name, haplak_consensus::pure::dns::wire::TYPE_TXT)), ["from-1"]);
     assert!(nodes[1].as_ref().unwrap().set_txt(vec![haplak_consensus::TxtRecord { ttl_ms: 0, ..rec("x") }]).is_err());
     again.shutdown().unwrap();
     for n in nodes.into_iter().flatten() {

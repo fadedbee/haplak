@@ -3,9 +3,9 @@
 //! and a forgotten person's emails never sent.
 
 use haplak_db::{Database, DbConfig, Freshness, Id, Models};
-use haplak_mail::{Dead, Deliverer, Email, EmailContent, Mail, Memory, SendError, State, deliver, forget};
+use haplak_mail::{Dead, Deliverer, Email, EmailContent, Mail, Memory, Outgoing, SendError, State, Transport, deliver, forget};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const FROM: &str = "Test <test@example.com>";
@@ -190,4 +190,57 @@ fn a_forgotten_persons_emails_are_cleared_and_never_sent() {
     assert_eq!((e.state, e.why), (State::Dead, Some(Dead::Forgotten)));
     assert_eq!(content(&dbs[2], a.id()), None);
     stop(dir, workers, dbs);
+}
+
+/// Says which node is sending, then waits to be told that it's sent.
+struct Held {
+    node: usize,
+    sending: mpsc::Sender<usize>,
+    go_on: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Transport for Held {
+    fn send(&self, _: &Outgoing) -> Result<Option<String>, SendError> {
+        self.sending.send(self.node).unwrap();
+        self.go_on.lock().unwrap().recv().unwrap();
+        Ok(None)
+    }
+}
+
+/// The majority is lost while an email is being sent: that it was sent is recorded once the
+/// majority is back, so it isn't sent again.
+#[test]
+fn what_became_of_an_email_is_recorded_once_a_majority_is_back() {
+    let dir = temp_dir("majority");
+    let mut dbs: Vec<Option<Arc<Database>>> = cluster(&dir).into_iter().map(Some).collect();
+    let ((sending, sends), (say_go_on, go_on)) = (mpsc::channel(), mpsc::channel());
+    let go_on = Arc::new(Mutex::new(go_on));
+    let held = |node| Arc::new(Held { node, sending: sending.clone(), go_on: go_on.clone() });
+    let mut workers: Vec<Option<Deliverer>> = dbs.iter().enumerate().map(|(i, db)| Some(deliver(db.clone().unwrap(), held(i), FROM.into()))).collect();
+    let mail = Mail::new("ann@example.com", "Hello", "Some text.").unwrap();
+    let id = mail.id().to_string();
+    dbs[0].as_ref().unwrap().write(|tx| mail.queue(tx)).unwrap();
+    let sender = sends.recv_timeout(Duration::from_secs(10)).expect("a node sends it");
+
+    let db = dbs[sender].clone().unwrap();
+    let peers: Vec<_> = db.node().status().snapshot().nodes.iter().map(|n| haplak_consensus::Peer::new(n.id, n.addr)).collect();
+    for i in (0..3).filter(|i| *i != sender) {
+        workers[i].take().unwrap().stop();
+        let db = dbs[i].take().unwrap();
+        db.stop().unwrap();
+        db.node().stop().unwrap();
+    }
+    assert!(eventually(|| !db.node().status().snapshot().quorum()), "it sees that they're gone");
+    say_go_on.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let state = |db: &Database| db.read(Freshness::Local, |tx| tx.get::<Email, str>(&id)).unwrap().unwrap().state;
+    assert_eq!(state(&db), State::Claimed, "it can't be recorded yet");
+
+    let back = (sender + 1) % 3;
+    let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: back as u16, peers, data_dir: Some(dir.join(format!("n{back}"))), quiet: true, ..Default::default() }).unwrap();
+    let config = DbConfig { path: dir.join(format!("n{back}.redb")), ..DbConfig::default() };
+    let other = Arc::new(Database::open(node, haplak_mail::models(Models::new()).unwrap(), config).unwrap());
+    assert!(eventually(|| state(&db) == State::Sent), "{:?}", state(&db));
+    assert!(sends.try_recv().is_err(), "sent once");
+    stop(dir, workers.into_iter().flatten().collect(), vec![db, other]);
 }

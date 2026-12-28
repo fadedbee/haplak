@@ -5,9 +5,9 @@
 
 use crate::App;
 use crate::baskets;
-use crate::core::basket::SESSION_KEY;
-use crate::core::paths;
-use crate::core::picture::Kind;
+use crate::pure::basket::SESSION_KEY;
+use crate::pure::paths;
+use crate::pure::picture::Kind;
 use haplak::axum::Router;
 use haplak::axum::extract::{Form, Path, State};
 use haplak::axum::http::{HeaderMap, StatusCode, header};
@@ -88,7 +88,7 @@ async fn picture(
     Path((id, version)): Path<(u64, String)>,
 ) -> Response {
     let read = app.db.read_async(Freshness::Local, move |tx| {
-        tx.get::<crate::models::Product, _>(&id)
+        tx.get::<crate::pure::models::Product, _>(&id)
     });
     let Ok(Some(product)) = read.await else {
         return StatusCode::NOT_FOUND.into_response();

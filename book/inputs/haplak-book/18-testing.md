@@ -10,7 +10,7 @@ The tests come in four kinds, from cheapest to dearest:
 
 | Kind | Where | How many | Each takes |
 |---|---|---|---|
-| Pure code | `src/core/`, `#[cfg(test)]` | 16 | microseconds |
+| Pure code | `src/pure/`, `#[cfg(test)]` | 16 | microseconds |
 | One node, in the test's process | `tests/*.rs` | most of 50 | a fraction of a second |
 | Three nodes, in the test's process | `tests/*.rs` | a dozen | about a second (more if they wait for a majority on purpose) |
 | A real cluster, from outside | `check.sh` | 19 checks | half a minute, building included |
@@ -20,10 +20,10 @@ the pieces work together.
 
 ## Pure Code, Pure Tests
 
-Since Chapter 3 the shop has kept its rules in `src/core/`: code that reads no files, clocks
+Since Chapter 3 the shop has kept its rules in `src/pure/`: code that reads no files, clocks
 or network, and whose results depend only on its arguments. Its tests need nothing started:
 
-```{.rust include="ch18/src/core/daily.rs" anchor="tests"}
+```{.rust include="ch18/src/pure/daily.rs" anchor="tests"}
 ```
 
 They're where the shop's subtle logic is tested hardest, because they're cheap enough to test
@@ -176,7 +176,7 @@ WebDriver protocol) once the framework can start one from a test.
 
 ## Summary
 
-The shop is tested at four levels: pure rules in `core`, tested in microseconds at every edge;
+The shop is tested at four levels: pure rules in `pure`, tested in microseconds at every edge;
 pages, driven over real sockets by a client that speaks LiveView; clusters of three nodes in
 the test's own process, raced, stopped and upgraded; and a real cluster from outside, by a
 script that uses the shop as its customers do and checks every node agrees at the end. A table

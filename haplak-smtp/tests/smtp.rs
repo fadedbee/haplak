@@ -1,9 +1,9 @@
 //! Our client and server over real sockets, and clients that don't keep to the rules.
 
 use haplak_smtp::client::{Client, Credentials as Login, Envelope, Host, Security, deliver, relay};
-use haplak_smtp::core::address::Address;
-use haplak_smtp::core::mta_sts::Policy;
-use haplak_smtp::core::reply::Reply;
+use haplak_smtp::pure::address::Address;
+use haplak_smtp::pure::mta_sts::Policy;
+use haplak_smtp::pure::reply::Reply;
 use haplak_smtp::server::{Answer, Config, Credentials, Handler, Kind, Mailbox, Recipient, Sender, Timeouts, Tls, serve};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -284,7 +284,7 @@ async fn nothing_crosses_from_plain_text_into_tls() {
 /// Random commands, whole and in pieces: the server never panics, and takes nothing.
 #[tokio::test]
 async fn nonsense() {
-    use haplak_smtp::core::server::{Action, Session};
+    use haplak_smtp::pure::server::{Action, Session};
     let words: [&[u8]; 22] = [
         b"EHLO x", b"MAIL FROM:<a@b.c>", b"RCPT TO:<a@b.c>", b"DATA", b"BDAT 5", b"BDAT 0 LAST", b"BDAT 99999999999999999999", b".", b"RSET", b"AUTH PLAIN", b"AUTH LOGIN", b"AGEAYg==", b"STARTTLS",
         b"\r\n", b"\r\n", b"\r\n", b"\n", b"\r", b"\xff\x00", b"<", b" ", b"RCPT TO:<postmaster>",

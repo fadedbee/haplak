@@ -1,7 +1,7 @@
 //! The first catalogue, written into an empty database.
 
-use crate::core::catalogue::first_products;
-use crate::models::Product;
+use crate::pure::catalogue::first_products;
+use crate::pure::models::Product;
 use haplak::db::Database;
 
 // ANCHOR: seed

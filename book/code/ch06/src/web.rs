@@ -4,8 +4,8 @@
 
 use crate::App;
 use crate::baskets;
-use crate::core::basket::SESSION_KEY;
-use crate::core::paths;
+use crate::pure::basket::SESSION_KEY;
+use crate::pure::paths;
 use haplak::axum::Router;
 use haplak::axum::extract::{Form, State};
 use haplak::axum::http::{HeaderMap, StatusCode};

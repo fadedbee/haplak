@@ -1,7 +1,7 @@
 //! The about page: who runs the shop.
 
 use crate::App;
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::prelude::*;
 
 // ANCHOR: about

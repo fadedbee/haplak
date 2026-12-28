@@ -1,12 +1,12 @@
 //! The methods (RFC 8620 §5, RFC 8621, RFC 9425), called on a [`Store`] that the server's
 //! application writes: what it keeps, and how, is its own affair.
 
-use crate::core::email::{self, BodyOptions, Meta, Searchable};
-use crate::core::error::{MethodError, SetError};
-use crate::core::query::{self, Comparator, Filter, Window};
-use crate::core::request::{self, Invocation, MAIL, QUOTA, Request, Response, SUBMISSION, VACATION};
-use crate::core::session::{Limits, Who};
-use crate::core::{build, date, patch, snippet};
+use crate::pure::email::{self, BodyOptions, Meta, Searchable};
+use crate::pure::error::{MethodError, SetError};
+use crate::pure::query::{self, Comparator, Filter, Window};
+use crate::pure::request::{self, Invocation, MAIL, QUOTA, Request, Response, SUBMISSION, VACATION};
+use crate::pure::session::{Limits, Who};
+use crate::pure::{build, date, patch, snippet};
 use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -186,7 +186,7 @@ const VACATION_PROPERTIES: [&str; 7] = ["id", "isEnabled", "fromDate", "toDate",
 const VACATION_ID: &str = "singleton";
 
 fn vacation_json(v: &Vacation) -> Map<String, Value> {
-    let date = |d: Option<i64>| d.map(crate::core::date::utc);
+    let date = |d: Option<i64>| d.map(crate::pure::date::utc);
     obj(json!({ "id": VACATION_ID, "isEnabled": v.is_enabled, "fromDate": date(v.from_date), "toDate": date(v.to_date), "subject": v.subject, "textBody": v.text_body, "htmlBody": v.html_body }))
 }
 
@@ -198,7 +198,7 @@ fn vacation_of(o: &Map<String, Value>) -> Result<Vacation, SetError> {
         Some(Value::String(s)) => Ok(Some(s.clone())),
         _ => Err(bad(p)),
     };
-    let date = |p: &str| text(p)?.map(|d| crate::core::date::parse(&d).ok_or_else(|| bad(p))).transpose();
+    let date = |p: &str| text(p)?.map(|d| crate::pure::date::parse(&d).ok_or_else(|| bad(p))).transpose();
     if o.get("id").and_then(Value::as_str) != Some(VACATION_ID) || o.keys().any(|k| !VACATION_PROPERTIES.contains(&k.as_str())) {
         return Err(bad("id"));
     }
@@ -335,7 +335,7 @@ pub async fn handle<S: Store>(store: &mut S, limits: &Limits, request: Request) 
             Err(e) => responses.push(Invocation::error(&e, &call.call_id)),
         }
     }
-    Response { method_responses: responses, created_ids: given.then_some(calls.created), session_state: crate::core::session::state(&who, limits) }
+    Response { method_responses: responses, created_ids: given.then_some(calls.created), session_state: crate::pure::session::state(&who, limits) }
 }
 
 type Answers = Result<Vec<(String, Map<String, Value>)>, MethodError>;
@@ -1067,7 +1067,7 @@ impl<S: Store> Calls<'_, S> {
                 continue;
             }
             let mut now = vacation_json(&self.store.vacation().await?);
-            let done = match crate::core::patch::apply(&mut now, &update).and_then(|_| vacation_of(&now)) {
+            let done = match crate::pure::patch::apply(&mut now, &update).and_then(|_| vacation_of(&now)) {
                 Ok(v) => self.store.set_vacation(v).await,
                 Err(e) => Err(e),
             };

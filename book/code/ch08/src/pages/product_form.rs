@@ -3,9 +3,9 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::core::product_form::ProductFields;
-use crate::models::{Product, ProductIndex};
+use crate::pure::models::{Product, ProductIndex};
+use crate::pure::paths;
+use crate::pure::product_form::ProductFields;
 use haplak::db::Error;
 use haplak::prelude::*;
 use haplak::view::Form;

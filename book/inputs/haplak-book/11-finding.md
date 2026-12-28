@@ -42,18 +42,18 @@ whatever a function makes of the row, and a row for which the function returns `
 out. `on_sale` replaces the index of every price with one of the prices of products still
 sold:
 
-```{.rust include="ch11/src/models/product.rs" anchor="on_sale"}
+```{.rust include="ch11/src/pure/models/product.rs" anchor="on_sale"}
 ```
 
-```{.rust include="ch11/src/models/product.rs" anchor="on_sale_key"}
+```{.rust include="ch11/src/pure/models/product.rs" anchor="on_sale_key"}
 ```
 
 `by` is the function, `key` the type of what it returns, and `optional` says that it may
 return `None`. The index gets a `name`, as there's no field to name it after, so code
 finds it at `ProductIndex::on_sale`. Every write to a product keeps it: discontinuing one takes
 it out of the index, in the same transaction, and nothing else in the shop has to remember to.
-Like everything in `core`, the function must be pure, since every node makes the same
-entries from the same row.
+The function must be pure, like everything in `pure`, since every node makes the same entries
+from the same row.
 
 Now the catalogue's page reads one more row than it shows, to know whether there's another
 page:
@@ -76,7 +76,7 @@ so the price alone doesn't say where it ended. But rows with equal keys are in p
 order, so the price and the id together do, and `after` takes both. They're the page's
 *cursor*:
 
-```{.rust include="ch11/src/core/pages.rs" anchor="cursor"}
+```{.rust include="ch11/src/pure/pages.rs" anchor="cursor"}
 ```
 
 A cursor is a place in the index, not a row. If that product's price has changed since, or
@@ -255,13 +255,13 @@ taken. But this is the question Chapter 6 asked of the baskets, how many of each
 their lines hold, and it has the same answer: the database keeps the total. `OrderLine` asks
 for it, as `BasketLine` does:
 
-```{.rust include="ch11/src/models/order.rs" anchor="order"}
+```{.rust include="ch11/src/pure/models/order.rs" anchor="order"}
 ```
 
 `#[sum(by = product)]`\index{sum} on a line's `quantity` keeps one total for each product, and
 the view of a product takes it as one more field:
 
-```{.rust include="ch11/src/models/stock.rs" anchor="stock"}
+```{.rust include="ch11/src/pure/models/stock.rs" anchor="stock"}
 ```
 
 1. The new total: how many of this product the order lines hold. It's a `u64`, wider than
@@ -303,14 +303,14 @@ Each sum gets a constant in `OrderSum`, named after its field and its index:
 2. The totals from `from` on, the earliest first, seven at most. A day without orders has no
    total, so it isn't in the list.
 
-A total is of the next wider type than its field, of the same signedness: `total_pence` is a
-`u64`, so its totals are `u128`s, which no number of orders could fill. A `u32`'s totals are
-`u64`s, and an `i16`'s are `i32`s. A `u128` or an `i128` has nothing wider, so its totals
-are of its own type. Where a total could pass what its type holds (a `u16` total of `u8`s
-fills after a few hundred rows), the database refuses the write that would take it there, on
-every node, so a total is always right: the write fails with `Error::SumOverflow`, naming
-the sum. Floats can't be summed: their total would depend on the order they were added in,
-which differs between nodes (keep money in whole pence, as the shop does).
+A total is of a wider type than its field, of the same signedness: `total_pence` is a `u64`,
+so its totals are `u128`s. A `u32`'s totals are `u128`s too, and those of a `u8` or a `u16` are
+`u64`s (an `i16`'s are `i64`s). So at least 2^48^ rows, 281 million million of them, add up
+without overflowing, whatever their values. If a total ever would pass what its type holds,
+every node refuses the write that would take it there, with `Error::SumOverflow`, naming the
+sum, so a total is always right. A `u128` or an `i128` can't be summed, as no type is wider for
+its total. Nor can floats: their total would depend on the order they were added in, which
+differs between nodes (keep money in whole pence, as the shop does).
 
 Reading a sum costs the same however many orders there are, and orders placed at once on
 different nodes don't conflict over the total they all add to: the database adds each in as
@@ -355,7 +355,7 @@ A search box should find "Brown Betty teapot" from "tea", or from "brown tea". T
 builds its own index for that: a table with a row for each word of each product, whose key
 is the word and then the product:
 
-```{.rust include="ch11/src/models/word.rs" anchor="word"}
+```{.rust include="ch11/src/pure/models/word.rs" anchor="word"}
 ```
 
 The key is in two parts, like a basket line's, with no id of its own. These rows are only ever
@@ -371,7 +371,7 @@ Because keys are in order, the rows for every word beginning "tea" (`tea`, `teap
 `teaspoon`) are side by side, from `("tea", 0)` up to, but not including, `("teb", 0)`.
 Finding the words and the range is pure:
 
-```{.rust include="ch11/src/core/search.rs" anchor="words"}
+```{.rust include="ch11/src/pure/search.rs" anchor="words"}
 ```
 
 An index you build yourself must never disagree with what it indexes. So it's kept in the

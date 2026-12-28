@@ -151,5 +151,5 @@ pub async fn post_with(addr: SocketAddr, cookie: &str, path: &str, form: &[(&str
 /// User `name`'s id, as node `app` has them (linearisably).
 pub fn id_of(app: &App, name: &str) -> u64 {
     let name = name.to_string();
-    app.auth.db.read(haplak_db::Freshness::Latest, move |tx| tx.get_by(haplak_auth::core::models::UserIndex::username, &name)).unwrap().map(|u: haplak_auth::User| u.id).expect("such a user")
+    app.auth.db.read(haplak_db::Freshness::Latest, move |tx| tx.get_by(haplak_auth::pure::models::UserIndex::username, &name)).unwrap().map(|u: haplak_auth::User| u.id).expect("such a user")
 }

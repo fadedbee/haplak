@@ -3,8 +3,8 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::pure::models::{Product, ProductIndex};
+use crate::pure::paths;
 use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;

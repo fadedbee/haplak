@@ -132,7 +132,7 @@ pub(crate) fn start(db: Arc<Database>, from: u64, opts: ExportOptions) -> Result
 fn start_text(opts: &ExportOptions, source: &Source, from: u64) -> String {
     #[cfg(any(feature = "mariadb", feature = "postgres"))]
     {
-        use crate::core::sql::Dialect;
+        use crate::pure::sql::Dialect;
         let d = match opts.format {
             #[cfg(feature = "mariadb")]
             crate::Format::Mariadb => Some(Dialect::MariaDb),
@@ -142,12 +142,12 @@ fn start_text(opts: &ExportOptions, source: &Source, from: u64) -> String {
             _ => None,
         };
         if let Some(d) = d {
-            return format!("-- haplak-db export ({}): a live stream of cluster {:?}'s changes from slot {from}.\n{}", d.name(), source.cluster, d.preamble()) + crate::core::sql::changes_start(d);
+            return format!("-- haplak-db export ({}): a live stream of cluster {:?}'s changes from slot {from}.\n{}", d.name(), source.cluster, d.preamble()) + crate::pure::sql::changes_start(d);
         }
     }
     let _ = (opts, from);
     let header = serde_json::json!({
-        "haplak_export": crate::core::jsonl::FORMAT,
+        "haplak_export": crate::pure::jsonl::FORMAT,
         "kind": "stream",
         "cluster": source.cluster,
         "since": from,

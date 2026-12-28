@@ -14,3 +14,9 @@ haplak = { path = "../../../haplak", default-features = false, features = ["mima
 [dev-dependencies]
 haplak = { path = "../../../haplak", default-features = false, features = ["testing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# Only src/pure switches these on: clippy.toml lists what it may not use.
+[lints.clippy]
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"

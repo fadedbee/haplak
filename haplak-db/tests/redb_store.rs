@@ -4,7 +4,7 @@
 
 mod common;
 
-use haplak_db::core::store::{Snapshot, Store};
+use haplak_db::pure::store::{Snapshot, Store};
 use haplak_db::store_redb::{RedbSnapshot, RedbStore};
 use haplak_db::{apply, ToKey, RawTx};
 use common::*;

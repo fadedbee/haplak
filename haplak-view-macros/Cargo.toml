@@ -1,6 +1,6 @@
 [package]
 name = "haplak-view-macros"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 description = "#[derive(Template)] for haplak-view: compiles HEEx-like template files"
 license = "MIT OR Apache-2.0"
@@ -16,3 +16,6 @@ proc-macro2 = "1.0.107"
 quote = "1.0.47"
 sha2 = "0.10"
 syn = { version = "2.0.119", features = ["full", "visit-mut"] }
+
+[lints]
+workspace = true

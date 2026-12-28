@@ -12,7 +12,7 @@ A basket\index{basket}\index{cart|see{basket}} is a row in a table of its own, t
 table, found by an id. What's in it is a table of its own too, the basket lines table: a
 row for each product in each basket.
 
-```{.rust include="ch06/src/models/basket.rs" anchor="basket"}
+```{.rust include="ch06/src/pure/models/basket.rs" anchor="basket"}
 ```
 
 1. A line's primary key is two fields: its basket and its product. The key is the pair, so a
@@ -50,7 +50,7 @@ anything, so the two were the same, and Chapters 4 and 5 stand as they are.
 One rule keeps it honest: baskets may never hold more than the shop has. It's declared on
 the field it bounds:
 
-```{.rust include="ch06/src/models/product.rs" anchor="stock"}
+```{.rust include="ch06/src/pure/models/product.rs" anchor="stock"}
 ```
 
 `#[at_least]`\index{bound} names the total kept with the basket lines for each product. Every
@@ -65,7 +65,7 @@ it.
 Pages want both numbers: the stock, and what's left to buy. A *view*\index{view} puts them
 together:
 
-```{.rust include="ch06/src/models/stock.rs" anchor="stock"}
+```{.rust include="ch06/src/pure/models/stock.rs" anchor="stock"}
 ```
 
 1. A view of the products table: read and watched by a product's id, as a product is, but
@@ -139,7 +139,7 @@ are plain to see in review: `r.key()` gives the bare key (for an address, say), 
 
 The rules for a line are pure:
 
-```{.rust include="ch06/src/core/basket.rs" anchor="lines"}
+```{.rust include="ch06/src/pure/basket.rs" anchor="lines"}
 ```
 
 Who owns a basket? The shop has no accounts until Chapter 7, so a basket belongs to a

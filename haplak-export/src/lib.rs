@@ -19,7 +19,7 @@
 //! Features: `json` (the default), `mariadb`, `postgres`, `cli` (subcommands for an app's
 //! command line) and `haplak-view` (an admin download route).
 
-pub mod core;
+pub mod pure;
 mod export;
 #[cfg(feature = "json")]
 mod import;
@@ -31,7 +31,7 @@ pub mod cli;
 #[cfg(feature = "view")]
 pub mod web;
 
-pub use crate::core::stop::Stop;
+pub use crate::pure::stop::Stop;
 pub use export::Summary;
 #[cfg(feature = "json")]
 pub use import::Imported;

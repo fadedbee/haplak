@@ -116,7 +116,7 @@ render:
 - list entries that moved are sent as their old index;
 - a changed title is sent as `"t"`.
 
-`haplak_view::core::client` is a port of the client's merge code, and the tests
+`haplak_view::pure::client` is a port of the client's merge code, and the tests
 check that every diff, merged as the browser merges it, gives the same HTML as
 rendering on the server.
 
@@ -159,7 +159,7 @@ rendering on the server.
 - **Named routes.** An app names each route once, in a pure module:
 
   ```rust
-  // src/core/paths.rs
+  // src/pure/paths.rs
   haplak_view::routes! {
       accounts = "/accounts",
       account = "/accounts/{number}",
@@ -186,7 +186,7 @@ rendering on the server.
 ### 4a. Uploads
 
 LiveView uploads work as Phoenix's do, with the unmodified client
-(`src/core/upload.rs`, `src/upload.rs`):
+(`src/pure/upload.rs`, `src/upload.rs`):
 
 ```rust
 // in mount
@@ -226,7 +226,7 @@ self.doc = ctx.allow_upload("doc", UploadConfig { accept: vec![".pdf".into(), "i
 
 ### 4b. Languages and time zones
 
-Every page is rendered in its viewer's language and time zone (`src/core/i18n.rs`,
+Every page is rendered in its viewer's language and time zone (`src/pure/i18n.rs`,
 with Project Fluent for messages and ICU4X for numbers, amounts and dates):
 
 - **Catalogues.** Each crate keeps its messages in `locales/{locale}/*.ftl`, and
@@ -376,7 +376,7 @@ cookie, `haplak::App` for one, needs nothing else from the app) is the node's `O
 - `pages.leave(Leave::Stopping)` (or `Leave::CannotServe`) sends each open page
   `[null, null, "haplak", "leave", {"reason": "stopping"}]`, on a topic no channel has, then
   closes its socket. The pages are told over two seconds, each at its own moment (a spread from
-  the golden ratio's sequence, `core::leave::delay`), so that the nodes taking them aren't sent
+  the golden ratio's sequence, `pure::leave::delay`), so that the nodes taking them aren't sent
   them all at once. The client connects again, as after any close; a browser holding more than
   one address for the name goes to the next if this node's is refused.
 - Until `pages.stay()`, a new socket is refused with `503`.
@@ -467,7 +467,7 @@ a form sends an event per change, so a session's limit should allow for that.
 Leave assets and pictures out of an HTTP limit, since every page loads them.
 A request with neither a user nor an address (a server started without
 connect info) isn't limited. The table is bounded (100,000 pairs), dropping
-those owing nothing first. The rules are pure, in `core/rate.rs`.
+those owing nothing first. The rules are pure, in `pure/rate.rs`.
 
 ## Templates
 
@@ -578,24 +578,24 @@ haplak calls as it starts).
 
 | File | What it holds |
 |---|---|
-| `src/core/rendered.rs` | `Rendered`, `Dynamic`, `Comprehension`, the wire format and `diff` |
-| `src/core/client.rs` | the client's merge code, ported, for tests |
-| `src/core/html.rs` | escaping, `ToDynamic` and `AttrValue` |
-| `src/core/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `Input`, `FormProblem`, `FlashGroup`) |
-| `src/core/protocol.rs` | Phoenix Channel messages |
-| `src/core/upload.rs` | uploads: limits, entries, preflight, progress, binary frames |
-| `src/core/i18n.rs` | `I18n`, `Lang` and `Catalogue`: messages (Fluent), numbers, amounts and dates (ICU4X), choosing a locale |
+| `src/pure/rendered.rs` | `Rendered`, `Dynamic`, `Comprehension`, the wire format and `diff` |
+| `src/pure/client.rs` | the client's merge code, ported, for tests |
+| `src/pure/html.rs` | escaping, `ToDynamic` and `AttrValue` |
+| `src/pure/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `Input`, `FormProblem`, `FlashGroup`) |
+| `src/pure/protocol.rs` | Phoenix Channel messages |
+| `src/pure/upload.rs` | uploads: limits, entries, preflight, progress, binary frames |
+| `src/pure/i18n.rs` | `I18n`, `Lang` and `Catalogue`: messages (Fluent), numbers, amounts and dates (ICU4X), choosing a locale |
 | `locales/` | haplak-view's own messages, in British English, French and Arabic |
 | `src/upload.rs` | `UploadWriter`, `MakeWriter`, `TempFiles`, `UploadRef`, and the `LiveFileInput` and `LiveImgPreview` components |
-| `src/core/token.rs` | signed tokens (session, CSRF, flash) |
-| `src/core/params.rs`, `route.rs`, `form.rs`, `flash.rs`, `cookie.rs` | parameters, path patterns, live forms (`Form`, `Forms`), flash, cookies |
-| `src/core/rate.rs`, `src/rate.rs` | rate limits: the pure rules (`Rate`, `Who`, `Network`, `RateLimiter`), and the shared counts, the HTTP layer and the refusal |
-| `src/core/asset.rs`, `src/asset.rs` | assets: fingerprints, types, choosing an encoding; `Assets`, serving and compressing |
-| `src/core/error.rs`, `src/error.rs`, `src/panic.rs` | errors: which replies get a page, what it says, `Report`; `ErrorReporter`, `JournalReporter`, `MemoryReporter`; catching panics with a backtrace |
+| `src/pure/token.rs` | signed tokens (session, CSRF, flash) |
+| `src/pure/params.rs`, `route.rs`, `form.rs`, `flash.rs`, `cookie.rs` | parameters, path patterns, live forms (`Form`, `Forms`), flash, cookies |
+| `src/pure/rate.rs`, `src/rate.rs` | rate limits: the pure rules (`Rate`, `Who`, `Network`, `RateLimiter`), and the shared counts, the HTTP layer and the refusal |
+| `src/pure/asset.rs`, `src/asset.rs` | assets: fingerprints, types, choosing an encoding; `Assets`, serving and compressing |
+| `src/pure/error.rs`, `src/error.rs`, `src/panic.rs` | errors: which replies get a page, what it says, `Report`; `ErrorReporter`, `JournalReporter`, `MemoryReporter`; catching panics with a backtrace |
 | `src/session_cookie.rs` | `SessionCookie`, the signed session cookie |
-| `src/core/leave.rs`, `src/pages.rs` | telling pages to leave: the message and its spread; `OpenPages` |
-| `src/core/rehome.rs` | moving to another node: `Rehome`, the names a socket may arrive from and at, tickets |
-| `src/core/figures.rs` | the pages' figures for `/metrics`: round trips, and sockets that came back, by why and by name |
+| `src/pure/leave.rs`, `src/pages.rs` | telling pages to leave: the message and its spread; `OpenPages` |
+| `src/pure/rehome.rs` | moving to another node: `Rehome`, the names a socket may arrive from and at, tickets |
+| `src/pure/figures.rs` | the pages' figures for `/metrics`: round trips, and sockets that came back, by why and by name |
 | `src/app.js`, `tests/js/` | the start script (probes, moving), and its tests under Node.js |
 | `src/live_view.rs` | `LiveView`, `LiveContext`, `Mailbox`, `Refusal` |
 | `src/server.rs` | `Live` and `LiveSession`: HTTP render, layouts, socket, navigation, scripts |

@@ -35,7 +35,7 @@ code that opens a database with a different `Product` under the same version is 
 
 Here is version 2:
 
-```{.rust include="ch14/src/models/product.rs" anchor="product"}
+```{.rust include="ch14/src/pure/models/product.rs" anchor="product"}
 ```
 
 1. Version 2.
@@ -50,11 +50,11 @@ refused, since every reference to the row would be left naming nothing. It's one
 for a key that means nothing, like a product's `id` (Chapter 3), which you'll never want to
 change.
 
-Version 1 isn't thrown away: it's kept, under another name, in `src/models/old/`, so the code
+Version 1 isn't thrown away: it's kept, under another name, in `src/pure/models/old/`, so the code
 can still read rows that version 1 wrote. It keeps its indexes too, with the function that
 `on_sale` is made by (Chapter 11):
 
-```{.rust include="ch14/src/models/old/product_v1.rs" anchor="v1"}
+```{.rust include="ch14/src/pure/models/old/product_v1.rs" anchor="v1"}
 ```
 
 Every row records the version that wrote it. Until the migration below has rewritten them all,
@@ -107,7 +107,7 @@ doesn't clear it. That's the safe side, and it lasts only until they're upgraded
 A *migration*\index{migration} rewrites every row older than the current version. How a
 version 1 product becomes a version 2 one is a function, and a pure one:
 
-```{.rust include="ch14/src/models/product.rs" anchor="upgrade"}
+```{.rust include="ch14/src/pure/models/product.rs" anchor="upgrade"}
 ```
 
 Products that existed before version 2 get `added_at: None`, since nobody knows when they were

@@ -19,11 +19,11 @@
 //!
 //! The data console and its pages know a view once [`crate::Models::view`] has named it.
 
-use crate::core::amount::Amount;
-use crate::core::envelope::{KeyRange, TableId};
-use crate::core::fields::{FieldDef, FieldsDef};
-use crate::core::key::{Key, ToKey};
-use crate::core::schema::ModelDef;
+use crate::pure::amount::Amount;
+use crate::pure::envelope::{KeyRange, TableId};
+use crate::pure::fields::{FieldDef, FieldsDef};
+use crate::pure::key::{Key, ToKey};
+use crate::pure::schema::ModelDef;
 use crate::database::Database;
 use crate::model::{Model, Sum};
 use crate::tx::Tx;
@@ -129,7 +129,7 @@ pub type ViewJson = serde_json::Value;
 
 #[doc(hidden)]
 pub fn view_json<T: serde::Serialize>(value: &T) -> Result<ViewJson, Error> {
-    serde_json::to_value(value).map_err(|e| Error::Encode(format!("a view's field: {e}")))
+    crate::pure::json::to_json(value).map_err(|e| Error::Encode(format!("a view's field: {e}")))
 }
 
 /// A total, as sum `sum`'s type, then as the view's field's (`what`).

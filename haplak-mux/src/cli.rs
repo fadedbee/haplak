@@ -3,7 +3,7 @@
 //! needs only to call it.
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use crate::core::table::Table;
+use crate::pure::table::Table;
 use crate::listeners::Listeners;
 use crate::{Mux, MuxConfig, routes, serve};
 use std::path::PathBuf;
@@ -101,18 +101,18 @@ fn run() -> Result<(), String> {
         }
         Some(Cmd::Ports { apply }) => {
             let table = Table::build(routes::load(&config.routes_dir)?)?;
-            let unit = crate::core::ports::socket_unit(&table.claimed_ports());
+            let unit = crate::pure::ports::socket_unit(&table.claimed_ports());
             if apply {
-                return apply_ports(std::path::Path::new(crate::core::ports::PATH), unit.as_deref());
+                return apply_ports(std::path::Path::new(crate::pure::ports::PATH), unit.as_deref());
             }
             match unit {
                 Some(unit) => print!("{unit}"),
-                None => eprintln!("haplak-mux: no app here claims a port, so there's no {}", crate::core::ports::UNIT),
+                None => eprintln!("haplak-mux: no app here claims a port, so there's no {}", crate::pure::ports::UNIT),
             }
             Ok(())
         }
         Some(Cmd::Firewall { apply }) => {
-            let ruleset = haplak_config::core::firewall::ruleset(&routes::load(&config.routes_dir)?, config.ssh_port);
+            let ruleset = haplak_config::pure::firewall::ruleset(&routes::load(&config.routes_dir)?, config.ssh_port);
             if !apply {
                 print!("{ruleset}");
                 return Ok(());
@@ -131,7 +131,7 @@ fn show(a: Option<std::net::SocketAddr>) -> String {
 /// take its sockets (systemd passes sockets only to a starting service). Nothing is done if
 /// the unit is as it was, so installing a web app doesn't restart the mux.
 fn apply_ports(path: &std::path::Path, unit: Option<&str>) -> Result<(), String> {
-    use crate::core::ports::UNIT;
+    use crate::pure::ports::UNIT;
     let before = std::fs::read_to_string(path).ok();
     if before.as_deref() == unit {
         return Ok(());
@@ -163,7 +163,7 @@ fn apply_ports(path: &std::path::Path, unit: Option<&str>) -> Result<(), String>
 /// every boot). Keeps the ruleset at `path`, which tells later installs the firewall is on.
 /// Removes the nftables table earlier versions used instead, if it's there.
 fn apply_firewall(path: &std::path::Path, ruleset: &str) -> Result<(), String> {
-    use haplak_config::core::firewall;
+    use haplak_config::pure::firewall;
     let run = |args: &[&str]| -> Result<String, String> {
         let out = std::process::Command::new("ufw").args(args).output().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => "ufw isn't installed: apt install ufw".to_string(),

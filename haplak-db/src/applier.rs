@@ -1,5 +1,5 @@
 //! The applier: one thread per database, the only writer to it. It follows haplak-consensus's
-//! decided log (`NodeHandle::subscribe`) and applies every command with the core's rules,
+//! decided log (`NodeHandle::subscribe`) and applies every command by the pure rules,
 //! in order.
 //!
 //! - **Batches.** It takes every slot already waiting (up to [`MAX_BATCH`]) into one redb
@@ -30,8 +30,8 @@
 //!   the applier carries on from the snapshot's slot. Watchers are told they lagged, and
 //!   waiting writers find their outcomes in the imported `outcomes` table.
 
-use crate::core::apply::{apply_command_with, skip, Change, Outcome};
-use crate::core::digest::{self, DIGEST_EVERY};
+use crate::pure::apply::{apply_command_with, skip, Change, Outcome};
+use crate::pure::digest::{self, DIGEST_EVERY};
 use crate::store_redb::{RedbStore, ABORTED, LAST_TIME, NEXT_INDEX, NEXT_SLOT, OUTCOMES, OUTCOME_ORDER};
 use haplak_consensus::{Feed, LogEvent};
 use redb::{Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata};

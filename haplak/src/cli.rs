@@ -19,9 +19,9 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand}
 use haplak_config::DevConfig;
 use haplak_db::Models;
 use haplak_db::console::{Console, File, file_holds};
-use haplak_db::core::console::{Command as Ask, parse};
-use haplak_db::core::store::Snapshot;
-use haplak_db::core::upgrade::{Holds, Verdict, judge, verdict};
+use haplak_db::pure::console::{Command as Ask, parse};
+use haplak_db::pure::store::Snapshot;
+use haplak_db::pure::upgrade::{Holds, Verdict, judge, verdict};
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -512,7 +512,7 @@ fn get(addr: SocketAddr, path: &str, proxy: bool) -> std::io::Result<(u16, Strin
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     if proxy {
-        stream.write_all(&haplak_config::core::proxy::encode_local())?;
+        stream.write_all(&haplak_config::pure::proxy::encode_local())?;
     }
     write!(stream, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
     let mut response = String::new();
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(typed(&[query.into()]), query, "a query quoted whole is as written");
         assert_eq!(typed(&["SELECT".into(), "COUNT(*) FROM Order".into()]), "SELECT COUNT(*) FROM Order");
 
-        let (models, store) = (haplak_db::Models::new(), haplak_db::core::memstore::MemStore::default());
+        let (models, store) = (haplak_db::Models::new(), haplak_db::pure::memstore::MemStore::default());
         let console = Console::new(&models, &store);
         let run = |input: &str, prompt: Option<&str>| {
             let mut out = Vec::new();

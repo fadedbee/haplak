@@ -231,7 +231,7 @@ fn reopening_follows_the_schema_rules() {
     assert_eq!(refused, Some(Error::NoUpgrade { model: "Account".into(), from: 1, to: 2 }));
     let db = open(&dir, port, Models::new().define::<AccountV2>().unwrap().reads_older::<AccountV2>()).unwrap();
     let recorded = db.snapshot().unwrap();
-    assert_eq!(haplak_db::core::store::Snapshot::schema(&recorded).models[&1].version, 2);
+    assert_eq!(haplak_db::pure::store::Snapshot::schema(&recorded).models[&1].version, 2);
     drop(recorded);
     let old = db.read(Freshness::Local, |tx| tx.get::<AccountV2, _>(&1)).unwrap().unwrap();
     assert_eq!((old.email.as_str(), old.nickname), ("ann@x", None));

@@ -11,9 +11,9 @@
 //! ```
 
 use crate::config::Config;
-use crate::core::security::Security;
+use crate::pure::security::Security;
 use crate::up;
-use crate::core::code::{KnownModel, KnownModelIndex, every_node_knows, to_say};
+use crate::pure::code::{KnownModel, KnownModelIndex, every_node_knows, to_say};
 use haplak_db::{ClusterTime, Database, Index, Migrated, Model, TableId, Models, Tx};
 use haplak_view::{Catalogue, ClientAddr, I18n, Leave, SessionCookie};
 use std::net::SocketAddr;
@@ -408,8 +408,13 @@ impl App {
                     if !wait_for_every_node(&db, id, name, model, version) {
                         return;
                     }
-                    if let Err(e) = migrate(&db) {
-                        eprintln!("n{id}: migrating {name}: {e}");
+                    // It goes on from where it was, once a majority is back.
+                    while let Err(e) = migrate(&db) {
+                        if !matches!(e, haplak_db::Error::NoMajority | haplak_db::Error::OutcomeUnknown { .. }) {
+                            eprintln!("n{id}: migrating {name}: {e}");
+                            break;
+                        }
+                        std::thread::sleep(MIGRATION_WAIT);
                     }
                 }
             });
@@ -455,14 +460,14 @@ impl App {
 
         let (shutdown, stopped) = tokio::sync::watch::channel(false);
         // Whether a live page whose node has gone may move to another, and where.
-        let rehome = crate::core::rehome::rehome(&config.rehome.clone().unwrap_or_default(), cluster_names(&config).as_ref())?;
+        let rehome = crate::pure::rehome::rehome(&config.rehome.clone().unwrap_or_default(), cluster_names(&config).as_ref())?;
         // With `tls`, the certificate: ordered in the background, if the node has none yet.
         // Pages that may move use fresh names under `live.<zone>`, so it carries those too.
         #[cfg(feature = "tls")]
         let tls = match &config.tls {
             Some(tls_config) => {
                 let mut tls_config = tls_config.clone();
-                if let Some(name) = rehome.as_ref().and_then(crate::core::rehome::certificate_name)
+                if let Some(name) = rehome.as_ref().and_then(crate::pure::rehome::certificate_name)
                     && !tls_config.names.contains(&name)
                 {
                     tls_config.names.push(name);
@@ -483,7 +488,7 @@ impl App {
             sessions,
             secret,
             node: id,
-            node_name: crate::core::naming::node_name(
+            node_name: crate::pure::naming::node_name(
                 id,
                 config.node.peers.iter().find(|p| p.id == id).and_then(|p| p.name.as_deref()),
                 dns_node_name(&config),
@@ -513,7 +518,7 @@ impl App {
         }
         // A page moving to another node connects to names that aren't its own.
         let mut security = self.security;
-        for source in rehome.iter().flat_map(|r| crate::core::rehome::connect_sources(r, https)) {
+        for source in rehome.iter().flat_map(|r| crate::pure::rehome::connect_sources(r, https)) {
             security = security.allow("connect-src", &source);
         }
         let security = Arc::new(security);
@@ -620,7 +625,7 @@ impl App {
 }
 
 /// The cluster's names, from its DNS config (with `dns`), for pages moving between nodes.
-fn cluster_names(config: &Config) -> Option<crate::core::rehome::Names> {
+fn cluster_names(config: &Config) -> Option<crate::pure::rehome::Names> {
     #[cfg(feature = "dns")]
     {
         let dns = config.node.dns.as_ref()?;
@@ -635,10 +640,10 @@ fn cluster_names(config: &Config) -> Option<crate::core::rehome::Names> {
         let tls = config.tls.as_ref().map(|t| (t.names.iter().map(|n| n.trim_end_matches('.').to_ascii_lowercase()).collect(), t.node_name));
         #[cfg(not(feature = "tls"))]
         let tls = None;
-        Some(crate::core::rehome::Names {
+        Some(crate::pure::rehome::Names {
             aliases: dns.aliases.iter().map(|a| whole(a)).collect(),
             nodes,
-            live: whole(haplak_consensus::core::dns::zone::LIVE),
+            live: whole(haplak_consensus::pure::dns::zone::LIVE),
             tls,
             zone,
         })
@@ -744,7 +749,7 @@ impl Running {
                 let names = cluster_names(&self.context.config).map(|n| n.nodes).unwrap_or_default();
                 let status = self.context.db.node().status().snapshot();
                 let nodes: Vec<(u16, bool, Option<u64>)> = status.nodes.iter().map(|n| (n.id, n.functioning, n.rtt_min_us)).collect();
-                crate::core::rehome::go(self.context.node, &nodes, &names, r)
+                crate::pure::rehome::go(self.context.node, &nodes, &names, r)
             }
             None => Vec::new(),
         };

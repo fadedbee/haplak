@@ -10,11 +10,11 @@
 //! never shown: for the first, use the app's console on a stopped node (`shop console
 //! --show-hidden`). See [`haplak_db::console`].
 
-use crate::core::data::Asked;
-pub use crate::core::data::PATH;
+use crate::pure::data::Asked;
+pub use crate::pure::data::PATH;
 use haplak_auth::HasAuth;
 use haplak_db::console::{Console, ShownRow, ShownSum, TableLine};
-use haplak_db::core::console::{ShownValue, cell};
+use haplak_db::pure::console::{ShownValue, cell};
 use haplak_db::{Database, Error};
 use haplak_view::{LiveContext, LiveSession, LiveView, Params, Refusal, Rendered, Template, msg};
 use std::sync::Arc;

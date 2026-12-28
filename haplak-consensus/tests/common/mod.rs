@@ -1,21 +1,35 @@
 //! Helpers shared by the integration tests.
 
 use std::net::{TcpListener, UdpSocket};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// `n` different ports, each free for both UDP and TCP on 127.0.0.1 right
-/// now, so that parallel test runs, or anything else on the machine, cannot
-/// collide with a fixed choice.
+/// The ports the tests choose from. They are below those the system hands out by itself (from
+/// 32768 on Linux, 49152 on macOS), to outgoing connections and to sockets bound to port 0: one
+/// of those could otherwise take a port between `free_ports` finding it and its node binding it.
+const PORTS: std::ops::Range<u32> = 10_000..32_768;
+
+/// `n` different ports, each free for both UDP and TCP on 127.0.0.1 right now. No two calls in
+/// one test program give the same port, and each program starts at a different place, so that
+/// parallel runs, or anything else on the machine, are unlikely to collide.
 pub fn free_ports(n: usize) -> Vec<u16> {
-    let mut held = Vec::new();
-    while held.len() < n {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)) {
-            held.push((udp, tcp, port));
+    static START: OnceLock<u32> = OnceLock::new();
+    static TRIED: AtomicU32 = AtomicU32::new(0);
+    let start = *START.get_or_init(|| {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        nanos.wrapping_add(std::process::id().wrapping_mul(7919)) % PORTS.len() as u32
+    });
+    let mut free = Vec::new();
+    while free.len() < n {
+        let tried = TRIED.fetch_add(1, Ordering::Relaxed);
+        assert!(tried < PORTS.len() as u32, "no free ports left in {PORTS:?}");
+        let port = (PORTS.start + (start + tried) % PORTS.len() as u32) as u16;
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            free.push(port);
         }
     }
-    held.into_iter().map(|(_, _, p)| p).collect()
+    free
 }
 
 /// Waits up to `secs` seconds for `cond`, polling.

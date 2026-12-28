@@ -1,7 +1,7 @@
 //! The page where a customer asks to be forgotten.
 
 use crate::App;
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::prelude::*;
 
 #[derive(haplak::Template)]

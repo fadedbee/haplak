@@ -1,8 +1,8 @@
 //! One node's config: a JSON file (`--config n0.json`), and the same fields as flags. Each
 //! flag given on the command line overrides its field in the file; defaults never do.
 
-use crate::core::places;
-use crate::core::rehome::RehomeSetting;
+use crate::pure::places;
+use crate::pure::rehome::RehomeSetting;
 use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use serde::{Deserialize, Serialize};

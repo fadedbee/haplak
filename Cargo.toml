@@ -10,6 +10,12 @@ members = ["haplak-consensus", "haplak-tls", "haplak-message", "haplak-view", "h
 edition = "2024"
 repository = "https://github.com/fadedbee/haplak"
 
+# Only each crate's src/pure switches these on: clippy.toml lists what it may not use.
+[workspace.lints.clippy]
+disallowed_macros = "allow"
+disallowed_methods = "allow"
+disallowed_types = "allow"
+
 # A clap_builder whose `exclusive` errors name the other arguments given: 4.6.10
 # plus one commit, on a branch of a fork of clap (the upstream pull request's).
 # Cargo.lock pins the commit. Remove this once clap releases the change.

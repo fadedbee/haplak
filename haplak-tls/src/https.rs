@@ -1,7 +1,7 @@
 //! HTTPS requests, to the ACME server and for an app's own use: one connection per request,
 //! checked against the Mozilla roots (and any extra roots configured, for a test server).
 
-use crate::core::http::{self, Response, Url, MAX_RESPONSE};
+use crate::pure::http::{self, Response, Url, MAX_RESPONSE};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};

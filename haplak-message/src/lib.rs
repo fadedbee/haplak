@@ -5,8 +5,8 @@
 //! shown on a page as it is.  It holds no text: haplak-view's `Lang` turns it
 //! into a sentence in the viewer's language.
 //!
-//! All of it is pure, in [`core`].
+//! All of it is in [`pure`]: no IO, clocks or state.
 
-pub mod core;
+pub mod pure;
 
-pub use crate::core::message::{Arg, Currency, Message, MinorUnits, Money};
+pub use crate::pure::message::{Arg, Currency, Message, MinorUnits, Money};

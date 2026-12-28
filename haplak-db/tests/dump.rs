@@ -5,9 +5,9 @@
 
 mod common;
 
-use haplak_db::core::dump::Header;
+use haplak_db::pure::dump::Header;
 use haplak_db::dump::{import_dump, state_hash, write_dump};
-use haplak_db::core::store::Store;
+use haplak_db::pure::store::Store;
 use haplak_db::store_redb::{RedbStore, DB_FORMAT, FORMAT_KEY};
 use haplak_db::apply;
 use common::*;

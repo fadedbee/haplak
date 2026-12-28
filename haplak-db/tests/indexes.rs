@@ -137,7 +137,7 @@ fn each_index_is_described_and_recorded() {
     assert_eq!(of("shop_number").key, Shape::Tuple(vec![Shape::String, Shape::U32]));
     assert_eq!(of("large").by.as_deref(), Some("Order::if_large"));
     assert_eq!(of("customer").fields, ["customer"]);
-    let over = |m: &haplak_db::core::schema::ModelDef, i: &str| m.indexes[i].over.clone();
+    let over = |m: &haplak_db::pure::schema::ModelDef, i: &str| m.indexes[i].over.clone();
     assert_eq!(over(&Order::definition(), "by_agent").as_deref(), Some("agent, pence"));
     assert_eq!(over(&Order::definition(), "large").as_deref(), Some("by(row)"));
     assert_eq!(over(&Order::definition(), "customer"), None);

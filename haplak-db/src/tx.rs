@@ -37,18 +37,18 @@
 //! Blob fields (see [`crate::Blob`]): writing a row names its new uploads in the transaction,
 //! so every node keeps them; a blob no row names any more is deleted by the background sweep.
 
-use crate::core::amount::Amount;
-use crate::core::envelope::{End, EntryRange, KeyRange, Read, TableId};
+use crate::pure::amount::Amount;
+use crate::pure::envelope::{End, EntryRange, KeyRange, Read, TableId};
 use crate::query::Source;
-use crate::core::key::{Key, ToKey};
-use crate::core::schema::Schema;
-use crate::core::txn::{RowView, RawTx, RawTxError};
+use crate::pure::key::{Key, ToKey};
+use crate::pure::schema::Schema;
+use crate::pure::txn::{RowView, RawTx, RawTxError};
 use crate::reference::{counting, Follow, Owner};
 use crate::view::{Readable, View};
-use crate::core::envelope::IndexKey;
-use crate::core::key::Key as RowKey;
-use crate::core::schema::OnDelete;
-use crate::core::time::ClusterTime;
+use crate::pure::envelope::IndexKey;
+use crate::pure::key::Key as RowKey;
+use crate::pure::schema::OnDelete;
+use crate::pure::time::ClusterTime;
 use crate::model::{decode, encode, encode_row, Encoded, Index, IndexOn, Model, Models, Sum};
 use serde::de::DeserializeOwned;
 use crate::store_redb::RedbSnapshot;
@@ -83,8 +83,8 @@ pub(crate) fn total<M: Model, G: ?Sized, T: TryFrom<Amount>>(sum: &Sum<M, G, T>,
 pub(crate) fn key_of<M: Model, K: DeserializeOwned>(index: &str, key: &Key) -> Result<K, Error> {
     let info = M::index_infos().into_iter().find(|i| i.name == index);
     let info = info.ok_or_else(|| Error::Invalid(format!("{} doesn't describe its index {index}", M::NAME)))?;
-    let json = crate::core::key::decode_key(key, &info.key).map_err(Error::Invalid)?;
-    serde_json::from_value(json).map_err(|e| Error::Invalid(format!("{}'s index {index}: {e}", M::NAME)))
+    let json = crate::pure::key::decode_key(key, &info.key).map_err(Error::Invalid)?;
+    crate::pure::json::from_json(json).map_err(|e| Error::Invalid(format!("{}'s index {index}: {e}", M::NAME)))
 }
 
 pub(crate) fn key_range<K: ToKey>(range: &impl RangeBounds<K>) -> KeyRange {
@@ -122,7 +122,7 @@ fn txn_error(schema: &Schema, e: RawTxError) -> Error {
 
 impl<'s> Tx<'s> {
     pub(crate) fn new(snap: &'s RedbSnapshot, models: &'s Models, writable: bool, began: ClusterTime) -> Tx<'s> {
-        use crate::core::store::Snapshot;
+        use crate::pure::store::Snapshot;
         Tx { txn: RawTx::new(snap), models, schema: models.schema(), recorded: snap.schema(), writable, items: Vec::new(), began }
     }
 
@@ -201,7 +201,7 @@ impl<'s> Tx<'s> {
     /// holds); one that refuses is looked at again on a fresh snapshot, as every refusal is.
     pub(crate) fn check_bounds(&mut self) -> Result<(), Error> {
         // Each bound in force: (bounded model, its sum, the other model's sum, that sum's index).
-        let mut bounds: Vec<(TableId, String, crate::core::schema::SumRef, String)> = Vec::new();
+        let mut bounds: Vec<(TableId, String, crate::pure::schema::SumRef, String)> = Vec::new();
         for (model, def) in &self.schema.models {
             for (name, sum) in &def.sums {
                 let Some(r) = &sum.at_least else { continue };
@@ -242,7 +242,7 @@ impl<'s> Tx<'s> {
     }
 
     /// The error for a row of `model` left `short` below its bound on sum `sum`.
-    pub(crate) fn below(&self, model: TableId, sum: &str, r: &crate::core::schema::SumRef, short: Amount) -> Error {
+    pub(crate) fn below(&self, model: TableId, sum: &str, r: &crate::pure::schema::SumRef, short: Amount) -> Error {
         Error::BelowSum { model: self.name(model), field: sum.to_string(), by: self.name(r.model), sum: r.sum.clone(), short_by: short.to_string() }
     }
 
@@ -501,7 +501,7 @@ impl<'s> Tx<'s> {
     /// Every row whose index `index` has key `key`, by primary key. (Rails's `find_by` returns
     /// one record: this returns them all.) In a `write`, it conflicts only if one of them
     /// changes, or another row comes to have the key, unless there are
-    /// [`crate::core::envelope::EDGE_LIMIT`] or more: then with any write to the model.
+    /// [`crate::pure::envelope::EDGE_LIMIT`] or more: then with any write to the model.
     pub fn all_by<I: IndexOn, Q: ToKey + ?Sized>(&mut self, index: I, key: &Q) -> Result<Vec<I::Model>, Error>
     where
         I::Key: Borrow<Q>,
@@ -523,7 +523,7 @@ impl<'s> Tx<'s> {
 
     /// The first `limit` rows whose primary key lies in `range`, in key order: a page.
     /// Only those rows are read. In a `write`, a page of at most
-    /// [`crate::core::envelope::EDGE_LIMIT`] rows conflicts only if what it returned would
+    /// [`crate::pure::envelope::EDGE_LIMIT`] rows conflicts only if what it returned would
     /// change (a row before or among them added, removed or changed); a longer one, or one
     /// beside the transaction's own writes to the model, conflicts with any write to the model.
     pub fn first_n<R: Readable>(&mut self, range: impl RangeBounds<R::Key>, limit: usize) -> Result<Vec<R>, Error> {
@@ -755,7 +755,7 @@ impl<'s> Tx<'s> {
     /// to fill in is declared. Refused if it serialises more `Ref`s than its fields' walk
     /// found: one is inside a struct that isn't `#[haplak_db::embedded]`, so it couldn't be
     /// checked.
-    fn parts<M: Model>(&mut self, m: &M) -> Result<(RowKey, crate::core::envelope::Value, Vec<IndexKey>), Error> {
+    fn parts<M: Model>(&mut self, m: &M) -> Result<(RowKey, crate::pure::envelope::Value, Vec<IndexKey>), Error> {
         let (value, serialised) = counting(|| encode(m));
         value?;
         let found = m.reference_keys().len();

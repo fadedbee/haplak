@@ -1,7 +1,7 @@
 //! Forgetting a customer, when they ask: one transaction that deletes
 //! their personal data on every node at once.
 
-use crate::models::{Delivery, OrderIndex};
+use crate::pure::models::{Delivery, OrderIndex};
 use haplak::auth::User;
 use haplak::db::{Database, Error, Id};
 use haplak::msg;

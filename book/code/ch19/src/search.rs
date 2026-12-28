@@ -1,8 +1,8 @@
 //! The search index, kept in step with the products in the same
 //! transactions that write them, and finding products by it.
 
-use crate::core::search::{prefix_range, words};
-use crate::models::{Product, Word};
+use crate::pure::models::{Product, Word};
+use crate::pure::search::{prefix_range, words};
 use haplak::db::{Error, Id, Ref, Tx};
 use std::collections::BTreeSet;
 

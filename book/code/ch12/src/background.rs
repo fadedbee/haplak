@@ -3,9 +3,9 @@
 //! hands to its function here once the deadline passes, on one node of
 //! the cluster, in a transaction.
 
-use crate::core::daily::next_morning;
-use crate::core::stock::LOW;
-use crate::models::{Basket, Product, Task, TaskIndex};
+use crate::pure::daily::next_morning;
+use crate::pure::models::{Basket, Product, Task, TaskIndex};
+use crate::pure::stock::LOW;
 use haplak::auth::User;
 use haplak::db::{ClusterTime, Error, Tx};
 use haplak::mail::Mail;

@@ -1,0 +1,5 @@
+{
+  "allow": {
+    "clap::Command": "in a test, which gives it the arguments to parse"
+  }
+}

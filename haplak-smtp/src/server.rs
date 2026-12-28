@@ -1,8 +1,8 @@
 //! Serving SMTP connections: [`serve`] runs a [`Session`] over a stream, asking a
 //! [`Handler`] what it thinks of each sender, recipient and message.
 
-pub use crate::core::server::{Answer, Config, Credentials, Kind, Mailbox, Notify, Recipient, Return, Sender};
-use crate::core::server::{Action, Ask, Session};
+pub use crate::pure::server::{Answer, Config, Credentials, Kind, Mailbox, Notify, Recipient, Return, Sender};
+use crate::pure::server::{Action, Ask, Session};
 use crate::stream::Stream;
 use std::future::{Future, ready};
 use std::io;
@@ -13,7 +13,7 @@ use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 
 /// What a mail server decides. One handler serves one connection, so it can keep what it
-/// learns on the way. Each method may refuse, with any [`Reply`](crate::core::reply::Reply).
+/// learns on the way. Each method may refuse, with any [`Reply`](crate::pure::reply::Reply).
 pub trait Handler: Send {
     /// A client has connected.
     fn connect(&mut self) -> impl Future<Output = Answer> + Send {

@@ -121,10 +121,10 @@
 //! Pure: no IO, clocks or threads (a thread-local counts the references a row serialises, so
 //! a write can tell when one is hidden from the index; see [`counting`]).
 
-use crate::core::envelope::{IndexKey, TableId};
-use crate::core::fields::{Describe, Shape};
-use crate::core::key::ToKey;
-use crate::core::schema::OnDelete;
+use crate::pure::envelope::{IndexKey, TableId};
+use crate::pure::fields::{Describe, Shape};
+use crate::pure::key::ToKey;
+use crate::pure::schema::OnDelete;
 use crate::id::Id;
 use crate::model::Model;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -429,7 +429,7 @@ map!(BTreeMap, HashMap);
 #[doc(hidden)]
 pub mod probe {
     use super::{RefDef, References};
-    use crate::core::envelope::IndexKey;
+    use crate::pure::envelope::IndexKey;
     use std::marker::PhantomData;
 
     pub struct RefProbe<T: ?Sized>(PhantomData<fn() -> Box<T>>);

@@ -19,13 +19,13 @@
 //! forgetting them clears the emails too), in the language of the page that asked.
 
 use crate::auth::{Auth, LoginWith, Refused, hash};
-use crate::core::checks::{check_password, parse_email};
-use crate::core::models::User;
-use crate::core::paths;
-use crate::core::tokens::{address_tag, confirm_token, hash_tag, read_confirm, read_password_link, read_recovery, read_reset, reset_token};
+use crate::pure::checks::{check_password, parse_email};
+use crate::pure::models::User;
+use crate::pure::paths;
+use crate::pure::tokens::{address_tag, confirm_token, hash_tag, read_confirm, read_password_link, read_recovery, read_reset, reset_token};
 use haplak_db::{AgreedTime, Committed, Error, Freshness, Tx};
 use haplak_mail::Mail;
-use haplak_view::core::token::Signer;
+use haplak_view::pure::token::Signer;
 use haplak_view::{Lang, Message, TextTemplate, msg};
 
 #[derive(TextTemplate)]

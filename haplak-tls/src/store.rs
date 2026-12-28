@@ -16,7 +16,7 @@
 //! last, so a crash before it leaves a certificate from an unknown server,
 //! which is also ordered again (while it is still served).
 
-use crate::core::der::{cert_info, CertInfo};
+use crate::pure::der::{cert_info, CertInfo};
 use rcgen::{KeyPair, PublicKeyData, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};

@@ -4,7 +4,7 @@
 //! they held; two writers reaching for the last one can't both have it; and a view
 //! (`#[haplak_db::db_view]`) of a product and what baskets hold of it reads and watches as the
 //! model does. (The applier's own check, for code that skips the transaction's, is tested in
-//! `core::apply`.)
+//! `pure::apply`.)
 
 mod common;
 
@@ -88,7 +88,7 @@ fn set_stock(db: &Database, product: u64, stock: u32) -> Result<(), Error> {
 fn held_and_available(db: &Database, product: u64) -> (u32, u32) {
     db.read(Freshness::Local, |tx| {
         let p = tx.get::<Product, _>(&product)?.expect("the product");
-        let held: u64 = tx.sum_by(BasketLineSum::quantity_by_product, &Id::<Product>::new(product))?;
+        let held: u128 = tx.sum_by(BasketLineSum::quantity_by_product, &Id::<Product>::new(product))?;
         let held = u32::try_from(held).unwrap();
         Ok((held, p.stock - held))
     })

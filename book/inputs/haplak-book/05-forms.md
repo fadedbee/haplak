@@ -18,7 +18,7 @@ A form asks for values, and the code wants a struct. `#[derive(haplak::FormData)
 the two: it reads each field of a live form into a struct field, checking it on the way,
 much as an Ecto changeset or a Django form does. The product form asks for five things:
 
-```{.rust include="ch05/src/core/product_form.rs" anchor="fields"}
+```{.rust include="ch05/src/pure/product_form.rs" anchor="fields"}
 ```
 
 1. `check` runs a function on the field's trimmed text: `Ok(())`, or a message saying
@@ -30,14 +30,14 @@ much as an Ecto changeset or a Django form does. The product form asks for five 
 The derive gives the struct `ProductFields::from_form(&mut form, lang)`. It reads every
 field, records each failing field's message in the form, and returns `Some(fields)` only
 if all of them passed. The checks are ordinary functions, and pure, so they live in
-`src/core/`:
+`src/pure/`:
 
-```{.rust include="ch05/src/core/product_form.rs" anchor="checks"}
+```{.rust include="ch05/src/pure/product_form.rs" anchor="checks"}
 ```
 
 Being pure, they're tested in microseconds, without a page or a database:
 
-```{.rust include="ch05/src/core/product_form.rs" anchor="tests"}
+```{.rust include="ch05/src/pure/product_form.rs" anchor="tests"}
 ```
 
 ::: {.sidebar .webdevs title="Result<u64, Message>"}
@@ -144,7 +144,7 @@ Chapter 6 meets that with the basket.
 One page serves both a new product and a changed one. Its URLs are listed with the
 others:
 
-```{.rust include="ch05/src/core/paths.rs" anchor="admin"}
+```{.rust include="ch05/src/pure/paths.rs" anchor="admin"}
 ```
 
 and its `mount` fills the form in when it's changing a product:
@@ -194,7 +194,7 @@ The last opens the form, and changes the stock elsewhere before saving it:
 ## Summary
 
 The product form reads its fields into a struct with `#[derive(FormData)]`, whose rules
-are pure functions in `core`. The live page runs them as the admin types and shows each
+are pure functions in `pure`. The live page runs them as the admin types and shows each
 problem beside its field. A form with no problems is saved by the page itself, in
 `handle_event`, after the same rules have checked every field again, and the code's
 unique index makes the one rule that needs the whole cluster, a free code, hold even when two

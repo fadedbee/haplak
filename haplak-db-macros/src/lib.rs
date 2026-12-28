@@ -32,7 +32,7 @@
 //! `mariadb_type = ".."` and `postgres_type = ".."` (a column type). The `#[sql(..)]`
 //! attributes are removed from the struct.
 //!
-//! Times are typed (see `haplak_db::core::time`): a field of another crate's time type, or an
+//! Times are typed (see `haplak_db::pure::time`): a field of another crate's time type, or an
 //! integer named like a time (`opened_at`, `changed_ms`), is refused, with the type to use
 //! instead. An integer that isn't a time, whatever its name, says `#[not_a_time]`.
 //!
@@ -70,7 +70,7 @@
 //! too. A top-level reference gets a key constant
 //! (`AccountIndex::branch`) whether or not it is also a `#[index]`.
 //!
-//! A **sum** keeps the total of a whole-number field (`u8` to `u128`, `i8` to `i128`, or an
+//! A **sum** keeps the total of a whole-number field (`u8` to `u64`, `i8` to `i64`, or an
 //! `Option` of one, `None` adding nothing) over the whole table, or for each key of one of the
 //! model's indexes (`by`), as rows are written: SQL's `SUM`, without reading the rows. It goes on
 //! the field, or on the model's line, where it may add up what a pure function makes of the row:
@@ -90,12 +90,23 @@
 //! }
 //! ```
 //!
-//! A total is of the next wider type than the field, of the same signedness (a `u128` for a
-//! `u64`'s, an `i16` for an `i8`'s; an `i128` for a function's, which returns an `i64`), or of
-//! the same type for a `u128` or an `i128`. Every node refuses a write that would take a total
-//! past its type. Floats are refused (a total would depend on the order of adding), as are
-//! `usize` and `isize` (whose size depends on the machine). It generates `OrderSum`, with one
-//! constant per sum, for `tx.sum(..)` and `tx.sum_by(.., &day)`. As for an index, a new version can't change what a sum adds up or how
+//! A total has the field's signedness, and is wide enough for at least 2^48 rows (281 million
+//! million) to add up without overflowing, whatever their values:
+//!
+//! | the field | its total | rows that can't overflow it |
+//! |---|---|---|
+//! | `u8`, `i8` | `u64`, `i64` | 2^56 |
+//! | `u16`, `i16` | `u64`, `i64` | 2^48 |
+//! | `u32`, `i32` | `u128`, `i128` | 2^96 |
+//! | `u64`, `i64` (and a function, which returns an `i64`) | `u128`, `i128` | 2^64 |
+//!
+//! Every node refuses a write that would take a total past its type. A `u128` or an `i128` is
+//! refused (nothing is wider, so two rows could overflow its total), and so are floats (a total
+//! would depend on the order of adding), and `usize` and `isize` (whose size depends on the
+//! machine). A field with a bound (`#[at_least(..)]`) is a sum too, so the same goes for it.
+//!
+//! It generates `OrderSum`, with one constant per sum, for `tx.sum(..)` and
+//! `tx.sum_by(.., &day)`. As for an index, a new version can't change what a sum adds up or how
 //! it groups: give it a new `name`, and migrate.
 //!
 //! It implements `haplak_db::Model` and generates `AccountIndex`, with one constant per
@@ -487,8 +498,9 @@ impl SumArgs {
     }
 }
 
-/// What a sum's type is, and its total's: the next wider of the same signedness, if any.
-const SUMMABLE: [(&str, &str); 10] = [("u8", "u16"), ("u16", "u32"), ("u32", "u64"), ("u64", "u128"), ("u128", "u128"), ("i8", "i16"), ("i16", "i32"), ("i32", "i64"), ("i64", "i128"), ("i128", "i128")];
+/// What a sum's type is, and its total's, of the same signedness: wide enough for at least 2^48
+/// rows. (As `IntType::total` in haplak-db, which every node checks a total against.)
+const SUMMABLE: [(&str, &str); 8] = [("u8", "u64"), ("u16", "u64"), ("u32", "u128"), ("u64", "u128"), ("i8", "i64"), ("i16", "i64"), ("i32", "i128"), ("i64", "i128")];
 
 /// Whether a sum may add up a field of type `ty`: whether it is an `Option`, and its type and
 /// its total's, or why not.
@@ -501,12 +513,16 @@ fn summable(ty: &Type) -> Result<(bool, &'static str, &'static str), String> {
         return Ok((optional, of, total));
     }
     if let Some(n) = ["usize", "isize"].iter().find(|n| is_named(&inner, n)) {
-        return Err(format!("a sum adds up u8 to u128, or i8 to i128: not a {n}, whose size depends on the machine"));
+        return Err(format!("a sum adds up u8 to u64, or i8 to i64: not a {n}, whose size depends on the machine"));
+    }
+    if let Some(n) = ["u128", "i128"].iter().find(|n| is_named(&inner, n)) {
+        let a = if *n == "i128" { "an" } else { "a" };
+        return Err(format!("a sum adds up u8 to u64, or i8 to i64: not {a} {n}, as no type is wider for its total, which two rows could overflow"));
     }
     if ["f32", "f64"].iter().any(|n| is_named(&inner, n)) {
         return Err("a sum can't add up floats: its total would depend on the order rows were added in (keep money in whole pence)".into());
     }
-    Err("a sum adds up a whole number: u8 to u128, or i8 to i128, or an Option of one".into())
+    Err("a sum adds up a whole number: u8 to u64, or i8 to i64, or an Option of one".into())
 }
 
 /// A sum of field `field` (of type `ty`), named after it unless `name` says otherwise.
@@ -792,7 +808,7 @@ fn is_named(ty: &Type, name: &str) -> bool {
 /// The shape of a type, found through `Describe` (JSON if it has none).
 fn probe(ty: &Type) -> proc_macro2::TokenStream {
     let db = db_path();
-    quote!((&&#db::core::fields::probe::Probe::<#ty>::new()).shape())
+    quote!((&&#db::pure::fields::probe::Probe::<#ty>::new()).shape())
 }
 
 /// The shape of a `#[blob]` field: `Blob`, or an `Option` of it; anything else (a `Vec` of
@@ -1493,7 +1509,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             #[allow(clippy::needless_borrow)]
             fn index_infos() -> ::std::vec::Vec<#db::IndexInfo> {
                 #[allow(unused_imports)]
-                use #db::core::fields::probe::{Described as _, Undescribed as _};
+                use #db::pure::fields::probe::{Described as _, Undescribed as _};
                 ::std::vec![#(#index_infos),*]
             }
 
@@ -1505,7 +1521,7 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             #[allow(clippy::needless_borrow)]
             fn fields() -> #db::FieldsDef {
                 #[allow(unused_imports)]
-                use #db::core::fields::probe::{Described as _, Undescribed as _};
+                use #db::pure::fields::probe::{Described as _, Undescribed as _};
                 #db::FieldsDef { fields: ::std::vec![#(#field_defs),*] }
             }
 
@@ -1649,7 +1665,7 @@ mod tests {
             assert!(e.contains(why), "{e}");
         };
         let none = || quote!();
-        for ty in ["i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128", "Option<i64>", "Option<u16>"] {
+        for ty in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "Option<i64>", "Option<u16>"] {
             let ty: Type = syn::parse_str(ty).unwrap();
             assert!(model(none(), quote!(#[sum] n: #ty)).is_ok(), "{}", quote!(#ty));
         }
@@ -1659,14 +1675,18 @@ mod tests {
         assert!(out.contains("spent : haplak_db :: Sum < T , Ref < U > , i128 >"), "{out}");
         assert!(out.contains("net : haplak_db :: Sum < T , () , i128 >"), "{out}");
         assert!(out.contains("of : haplak_db :: IntType :: I64"), "{out}");
-        // The next wider type of the same signedness, or the same for 128 bits.
-        for (field, total) in [("Option<u8>", "u16"), ("i16", "i32"), ("u64", "u128"), ("u128", "u128"), ("i128", "i128")] {
+        // 64 bits for 8 and 16, and 128 for 32 and 64, of the same signedness.
+        for (field, total) in [("Option<u8>", "u64"), ("u16", "u64"), ("u32", "u128"), ("u64", "u128"), ("i8", "i64"), ("i16", "i64"), ("i32", "i128"), ("i64", "i128")] {
             let field: Type = syn::parse_str(field).unwrap();
             let out = model(none(), quote!(#[sum] n: #field)).unwrap();
             assert!(out.contains(&format!("n : haplak_db :: Sum < T , () , {total} >")), "{out}");
         }
 
         refused(none(), quote!(#[sum] n: usize), "not a usize");
+        // Nothing is wider than 128 bits, for a total to be. A bounded field is a sum too.
+        refused(none(), quote!(#[sum] n: u128), "not a u128");
+        refused(none(), quote!(#[sum] n: Option<i128>), "not an i128");
+        refused(none(), quote!(#[at_least(LineSum::n_by_t)] n: u128), "not a u128");
         refused(none(), quote!(#[sum] n: f64), "floats");
         refused(none(), quote!(#[sum] n: String), "whole number");
         refused(none(), quote!(#[sum(by = colour)] n: i64), "none called \"colour\"");

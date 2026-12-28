@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | `meta` | `"format"`, `"next_slot"`, `"next_index"`, `"last_time"` (the last applied slot's effective time), `"aborted_from"` (the first slot `aborted` covers) | `u64` |
 //! | `table_versions` | `rows:<model>` or `index:<model>:<name>` | the highest version written |
-//! | `rows:<model>` | encoded primary key | the row ([`crate::core::rowcodec`]) |
+//! | `rows:<model>` | encoded primary key | the row ([`crate::pure::rowcodec`]) |
 //! | `index:<model>:<name>` (multimap) | encoded secondary key | primary keys |
 //! | `schema` | model id | its definition (JSON) |
 //! | `schema_history` | (model id, version) | every definition recorded (JSON), for tools |
@@ -17,17 +17,17 @@
 //! | `outcome_order` | global index | the command's key (to forget the oldest) |
 //! | `sums` | model id (`u32`, big-endian), sum name (`u16` length, then the name), group key (none for a sum without `by`) | its total (24 bytes: see `Amount::to_bytes`; never 0) |
 //!
-//! The core's traits cannot fail, so a redb error is kept (the first one) and reads return
+//! The pure code's traits cannot fail, so a redb error is kept (the first one) and reads return
 //! nothing after it. Whoever uses the store must check [`RedbStore::error`] before
 //! committing, and abandon the transaction if there is one: decisions taken after an error
 //! are never committed.
 
-use crate::core::amount::Amount;
-use crate::core::envelope::{End, EntryRange, KeyRange, TableId};
-use crate::core::key::Key;
-use crate::core::rowcodec;
-use crate::core::schema::{ModelDef, Schema};
-use crate::core::store::{Row, Snapshot, Store, Table};
+use crate::pure::amount::Amount;
+use crate::pure::envelope::{End, EntryRange, KeyRange, TableId};
+use crate::pure::key::Key;
+use crate::pure::rowcodec;
+use crate::pure::schema::{ModelDef, Schema};
+use crate::pure::store::{Row, Snapshot, Store, Table};
 use redb::{
     MultimapTableDefinition, ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable, ReadableTableMetadata, TableDefinition, TableError,
     WriteTransaction,
@@ -53,7 +53,7 @@ pub(crate) const ROW_ITEMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new
 pub(crate) const SUMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("haplak_db:sums");
 
 pub const FORMAT_KEY: &str = "format";
-/// The log's format ([`crate::core::envelope::FORMAT`]), as the code that made the file writes
+/// The log's format ([`crate::pure::envelope::FORMAT`]), as the code that made the file writes
 /// it: code that writes another must not join the nodes that read this one.
 pub const LOG_FORMAT_KEY: &str = "log_format";
 pub(crate) const NEXT_SLOT: &str = "next_slot";
@@ -61,9 +61,7 @@ pub(crate) const NEXT_INDEX: &str = "next_index";
 pub(crate) const LAST_TIME: &str = "last_time";
 pub(crate) const ABORTED_FROM: &str = "aborted_from";
 
-/// The on-disk format of the database file (its tables and row layout). Earlier formats
-/// were earlier versions' (see [`crate::STARTS_AFRESH`]).
-pub const DB_FORMAT: u64 = 6;
+pub use crate::pure::upgrade::DB_FORMAT;
 
 /// A commitment's 32 bytes, from its hex (which `apply` has checked).
 fn commitment_bytes(hex: &str) -> [u8; 32] {

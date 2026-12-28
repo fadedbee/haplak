@@ -3,8 +3,8 @@
 //! an hour. The product's row isn't written: its stock counts what baskets
 //! hold, and the database refuses a line that would hold more than is left.
 
-use crate::core::basket::{one_fewer, one_more};
-use crate::models::{Basket, BasketLine, Product};
+use crate::pure::basket::{one_fewer, one_more};
+use crate::pure::models::{Basket, BasketLine, Product};
 use haplak::db::{Database, Error, Id, Ref};
 use haplak::msg;
 use std::io::Read;

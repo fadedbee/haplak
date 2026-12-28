@@ -3,14 +3,13 @@
 //! `main.rs` runs it with `haplak::App`; [`app`] and [`router`] are here,
 //! in the library, so the tests in `tests/` can start it too.
 
-pub mod core;
-pub mod models;
 mod pages;
+pub mod pure;
 mod seed;
 
 pub use seed::seed;
 
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered,
@@ -27,7 +26,7 @@ static ASSETS: LazyLock<Assets> = LazyLock::new(|| haplak::assets!());
 /// The app's models: the tables its database holds.
 // ANCHOR: models
 pub fn models() -> Result<Models, haplak::db::Error> {
-    let models = Models::new().define::<models::Product>()?;
+    let models = Models::new().define::<pure::models::Product>()?;
     // haplak: models
     Ok(models)
 }

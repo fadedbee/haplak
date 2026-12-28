@@ -238,8 +238,8 @@ a query, and below it, as Chapter 22 reads them:
 ```
 
 1. `SUM(total_pence)`, for each `placed_on`: the totals of the sum `#[sum(by = placed_on)]`
-   keeps, so no order is read. The rows are `(Date, u128)` tuples, a total being of the next
-   wider type than its field.
+   keeps, so no order is read. The rows are `(Date, u128)` tuples, a total being of a
+   wider type than its field (Chapter 11).
 2. The days from `from` on, the earliest first, seven at most. A day without orders has no
    total, so it isn't a row.
 

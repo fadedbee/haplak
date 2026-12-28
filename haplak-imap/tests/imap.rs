@@ -1,6 +1,6 @@
 //! The server against an account kept in memory, driven by a client that writes IMAP by hand.
 
-use haplak_imap::core::types::{Changes, Flags, MailboxInfo, Meta, Special};
+use haplak_imap::pure::types::{Changes, Flags, MailboxInfo, Meta, Special};
 use haplak_imap::{Config, Copied, Problem, Quota, Refused, Server, Store, Stored, Timeouts, Tls, serve};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,15 +1,15 @@
 //! LiveView uploads: where a file's chunks go ([`UploadWriter`], made per
 //! file by a [`MakeWriter`]), the upload's shared state ([`UploadRef`],
 //! which a view keeps to render), and the components that show it.  The
-//! protocol and the checks are in [`crate::core::upload`]; the socket's side
+//! protocol and the checks are in [`crate::pure::upload`]; the socket's side
 //! is in [`crate::server`].
 
-use crate::core::html::escape;
-use crate::core::i18n::Lang;
+use crate::pure::html::escape;
+use crate::pure::i18n::Lang;
 use haplak_message::Message;
-use crate::core::rendered::{Dynamic, Rendered};
-use crate::core::template::Template;
-use crate::core::upload::{Entry, EntryMeta, EntryState, Upload, UploadConfig};
+use crate::pure::rendered::{Dynamic, Rendered};
+use crate::pure::template::Template;
+use crate::pure::upload::{Entry, EntryMeta, EntryState, Upload, UploadConfig};
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;

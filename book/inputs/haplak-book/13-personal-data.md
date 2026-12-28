@@ -18,7 +18,7 @@ shop runs, without losing anything.
 Orders now have a delivery address. Its parts are ordinary fields, read and written like any
 other, in a table of their own:
 
-```{.rust include="ch13/src/models/order.rs" anchor="order"}
+```{.rust include="ch13/src/pure/models/order.rs" anchor="order"}
 ```
 
 An address is four values, so it can't be one field of an order (Chapter 6). It could be four
@@ -39,7 +39,7 @@ instead, in the same transaction, with no attribute to say so.
 
 The checkout form asks for the address beside the email address and the card:
 
-```{.rust include="ch13/src/core/checkout.rs" anchor="fields"}
+```{.rust include="ch13/src/pure/checkout.rs" anchor="fields"}
 ```
 
 and the transaction that places the order adds its `Delivery`, as it adds its lines.

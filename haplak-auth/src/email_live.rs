@@ -8,8 +8,8 @@
 //! The address itself is set and removed on the account page ([`crate::live::AccountLive`]).
 
 use crate::auth::HasAuth;
-use crate::core::checks::check_password;
-use crate::core::paths;
+use crate::pure::checks::check_password;
+use crate::pure::paths;
 use crate::live::{form_with_problem, problem_message};
 use haplak_view::{Form, LiveContext, LiveView, Params, Refusal, Rendered, Template, msg};
 

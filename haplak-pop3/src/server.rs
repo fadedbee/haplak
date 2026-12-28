@@ -1,9 +1,9 @@
 //! Serving POP3 connections: [`serve`] reads commands, keeps the session's listing, and asks a
 //! [`Server`] to log people in and a [`Maildrop`] for their messages.
 
-use crate::core::command::{Command, LONGEST, Wrong, parse};
-use crate::core::listing::Listing;
-use crate::core::reply::{self, err, multiline, ok};
+use crate::pure::command::{Command, LONGEST, Wrong, parse};
+use crate::pure::listing::Listing;
+use crate::pure::reply::{self, err, multiline, ok};
 use crate::stream::Stream;
 use base64::Engine;
 use std::future::Future;
@@ -15,7 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 
-pub use crate::core::listing::Item;
+pub use crate::pure::listing::Item;
 
 /// Why a login was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

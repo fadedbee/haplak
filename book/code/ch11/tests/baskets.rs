@@ -6,7 +6,7 @@
 use haplak::db::Ref;
 use haplak::db::{Error, Freshness};
 use haplak::testing::{LiveClient, http};
-use shop::models::{Basket, BasketLine, Product, Stock};
+use shop::pure::models::{Basket, BasketLine, Product, Stock};
 use std::net::SocketAddr;
 
 fn app() -> haplak::App {
@@ -158,7 +158,7 @@ async fn every_node_checks_a_baskets_references() {
     assert_eq!(removed.unwrap_err(), refused); // <1>
 
     // A line naming a product that was never written: a bug, refused.
-    let mut ghost = shop::core::catalogue::first_products().remove(0);
+    let mut ghost = shop::pure::catalogue::first_products().remove(0);
     ghost.id = 99; // <2>
     let written = db.write(|tx| {
         let basket = tx.get::<Basket, _>("ann")?.unwrap();

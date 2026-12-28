@@ -23,21 +23,21 @@
 //! itself); haplak-db's simulation is another.
 
 use super::{Action, SimConfig, SimReport, CRASH_WAIT_MS, END_MS, EPOCH_MS, NODES, SECRET};
-use crate::core::dedupe::{self, Dup};
-use crate::core::digest::{Digests, Verdict};
-use crate::core::base::Base;
-use crate::core::compaction::{choose_base, Keep};
-use crate::core::durable::{self, LogLoader, Wal, WalLine, WalWrite};
-use crate::core::floor::Promise;
-use crate::core::frame;
-use crate::core::isr::Isr;
-use crate::core::link::{Inbound, Link, LinkParams, Out};
-use crate::core::log::Log;
-use crate::core::msg::Msg;
-use crate::core::node::{CoreParams, NodeCore, Note, Output};
-use crate::core::rng::Rng;
-use crate::core::blob::Commitment;
-use crate::core::types::{CmdId, Entry, NodeId, Slot, LEADER_PRIORITY};
+use crate::pure::dedupe::{self, Dup};
+use crate::pure::digest::{Digests, Verdict};
+use crate::pure::base::Base;
+use crate::pure::compaction::{choose_base, Keep};
+use crate::pure::durable::{self, LogLoader, Wal, WalLine, WalWrite};
+use crate::pure::floor::Promise;
+use crate::pure::frame;
+use crate::pure::isr::Isr;
+use crate::pure::link::{Inbound, Link, LinkParams, Out};
+use crate::pure::log::Log;
+use crate::pure::msg::Msg;
+use crate::pure::node::{CoreParams, NodeCore, Note, Output};
+use crate::pure::rng::Rng;
+use crate::pure::blob::Commitment;
+use crate::pure::types::{CmdId, Entry, NodeId, Slot, LEADER_PRIORITY};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::SocketAddr;
@@ -183,7 +183,7 @@ pub struct Disk {
     /// the last register and the lead marks that reached the WAL file.
     must_keep: BTreeMap<Slot, Isr>,
     must_lead: BTreeSet<Slot>,
-    /// The highest floor promise written (see `core::floor`), which no
+    /// The highest floor promise written (see `pure::floor`), which no
     /// restart or rewrite may lose.
     must_promise: Option<Promise>,
     /// Broken rules found while writing, for the simulation to report.
@@ -377,7 +377,7 @@ impl Disk {
             loader.line(line).expect("the log can be read");
         }
         let log = loader.finish();
-        if let Err(e) = crate::core::learner::check_dups(&log) {
+        if let Err(e) = crate::pure::learner::check_dups(&log) {
             problems.push(e);
         }
         let wal_lines = read(&mut self.wal_file);
@@ -626,7 +626,7 @@ impl<E> Harness<E> {
         self.nodes[i].disk.inc
     }
 
-    /// Publishes node `i`'s application state digest (see `core::digest`): every frame it
+    /// Publishes node `i`'s application state digest (see `pure::digest`): every frame it
     /// sends from now on carries it.
     pub fn publish_digest(&mut self, i: usize, digest: (Slot, u64)) {
         let n = &mut self.nodes[i];
@@ -770,7 +770,7 @@ impl<E> Harness<E> {
             }
         }
         let live: Vec<usize> = self.alive().into_iter().filter(|&i| self.nodes[i].crashing.is_none()).collect();
-        let q = crate::core::types::quorum(NODES);
+        let q = crate::pure::types::quorum(NODES);
         self.note(format!("live: {:?} ({})", live, if live.len() >= q { "quorum" } else { "BELOW QUORUM" }));
     }
 
@@ -970,7 +970,7 @@ impl<E> Harness<E> {
                     if let Some((first, hot)) = range.filter(|&(first, _)| start >= first) {
                         let _ = first;
                         let end = hot.min(start.saturating_add(max));
-                        let entries = crate::core::node::fetch_reply(self.decided.range(start..end).map(|(_, (e, _))| e.clone()));
+                        let entries = crate::pure::node::fetch_reply(self.decided.range(start..end).map(|(_, (e, _))| e.clone()));
                         if !entries.is_empty() {
                             self.report.cold_fetches += 1;
                             self.route(i, to as usize, Msg::Entries { start, entries });

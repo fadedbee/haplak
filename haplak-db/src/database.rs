@@ -2,16 +2,16 @@
 //! typed API on it (`read`, `write`, `Freshness`).
 
 use crate::applier::{stored_outcome, Applied, Applier, DumpSource, Shared};
-use crate::core::apply::Outcome;
-use crate::core::envelope::{Envelope, KeyRange, TableId, Read, Write};
-use crate::core::key::Key;
-use crate::core::schema::{ModelDef, OnDelete, Schema};
-use crate::core::store::Snapshot;
-use crate::core::time::{AgreedTime, ClusterTime};
-use crate::core::upgrade::{rows_to_upgrade, Formats, Holds};
+use crate::pure::apply::Outcome;
+use crate::pure::envelope::{Envelope, KeyRange, TableId, Read, Write, OLDEST_FORMAT};
+use crate::pure::key::Key;
+use crate::pure::schema::{ModelDef, OnDelete, Schema};
+use crate::pure::store::Snapshot;
+use crate::pure::time::{AgreedTime, ClusterTime};
+use crate::pure::upgrade::{rows_to_upgrade, Formats, Holds};
 use crate::model::Models;
 use crate::store_redb::{RedbSnapshot, RedbStore, ABORTED_FROM, DB_FORMAT, FORMAT_KEY, LAST_TIME, LOG_FORMAT_KEY, NEXT_INDEX, NEXT_SLOT};
-use crate::core::key::ToKey;
+use crate::pure::key::ToKey;
 use crate::model::{IndexOn, Model};
 use crate::blob::Blob;
 use crate::deadline::Deadlines;
@@ -47,8 +47,8 @@ pub struct DbConfig {
     /// cheaper, and after a crash are replayed from haplak-consensus's log.
     #[cfg_attr(feature = "cli", arg(long = "db-durable-every-ms", default_value_t = 1_000))]
     pub durable_every_ms: u64,
-    /// How long, in ms, a write may take (including its retries) before its outcome is
-    /// reported as unknown.
+    /// How long, in ms, a write may take (including its retries). It isn't saved if it's
+    /// decided later, and if no answer has come by then its outcome is reported as unknown.
     #[cfg_attr(feature = "cli", arg(long = "db-write-timeout-ms", default_value_t = 5_000))]
     pub write_timeout_ms: u64,
     /// How many times a write is run again after a conflict before it gives up.
@@ -125,8 +125,16 @@ pub enum Error {
     /// The transaction conflicted `max_retries + 1` times; `read` is the last read that
     /// failed. (PostgreSQL calls this a `serialization_failure`, SQLSTATE 40001.)
     Conflict { read: Box<Read> },
-    /// No outcome within the time allowed: the transaction may still commit. Ask again
-    /// with [`Database::outcome`].
+    /// Too few of the cluster's nodes can be reached, so the write couldn't be decided.
+    /// **Nothing was saved,** nor will be: try again later.
+    NoMajority,
+    /// The write was sent, but no answer came in time, as when the majority is lost just then:
+    /// **it may have been saved, or not,** and nobody can tell until the majority is back.
+    /// Then what is there is what was saved: look, before trying again. It is settled by then,
+    /// as a write is only saved if it's decided within its time ([`Database::write`]).
+    ///
+    /// It's the only error of `write` that leaves this open: any other means that nothing was
+    /// saved. (`key` is the command's, for [`Database::outcome`]: most apps don't need it.)
     OutcomeUnknown { key: String },
     /// A model this database was not opened with.
     UnknownModel { model: String },
@@ -216,7 +224,8 @@ impl std::fmt::Display for Error {
             Error::ForeignKeyViolation { model, index, references } => write!(f, "{model}'s {index} names a {references} that doesn't exist"),
             Error::Referenced { model, by, count } => write!(f, "{model}: {count} {by} rows refer to it"),
             Error::Conflict { read } => write!(f, "too many conflicts (last: {read:?})"),
-            Error::OutcomeUnknown { key } => write!(f, "no outcome yet for {key}: it may still commit"),
+            Error::NoMajority => write!(f, "too few of the cluster's nodes can be reached: nothing was saved"),
+            Error::OutcomeUnknown { key } => write!(f, "no answer in time, so it isn't known whether this was saved ({key})"),
             Error::UnknownModel { model } => write!(f, "{model} is not one of this database's models"),
             Error::TableIdClash { id, names } => write!(f, "models {} and {} both have id {id}", names.0, names.1),
             Error::Unresolved { model, key } => write!(f, "a Ref names {model} {key}, which doesn't exist"),
@@ -224,7 +233,7 @@ impl std::fmt::Display for Error {
             Error::AmbiguousReference { model, to, fields } => write!(f, "{model} refers to {to} through {}: use all_by with the one you mean", fields.join(" and ")),
             Error::UndefinedReference { model, references } => write!(f, "{model} refers to {references}, which isn't one of this database's models"),
             Error::SchemaMismatch { model } => write!(f, "{model} is defined differently in the log, at the same version"),
-            Error::NoUpgrade { model, from, to } => f.write_str(&crate::core::upgrade::no_upgrade(model, *from, *to)),
+            Error::NoUpgrade { model, from, to } => f.write_str(&crate::pure::upgrade::no_upgrade(model, *from, *to)),
             Error::ReadOnly => write!(f, "a read cannot write"),
             Error::IndexBuilding { model, index } => write!(f, "{model}'s index {index} is still being built: migrate {model}"),
             Error::SumBuilding { model, sum } => write!(f, "{model}'s sum {sum} is still being built: migrate {model}"),
@@ -393,7 +402,7 @@ impl Database {
     }
 
     /// Writes a dump of the database as this node has applied it (see
-    /// [`crate::core::dump`]), from one read transaction: applying carries on meanwhile.
+    /// [`crate::pure::dump`]), from one read transaction: applying carries on meanwhile.
     pub fn dump(&self, out: impl std::io::Write) -> Result<crate::dump::Dumped, Error> {
         crate::dump::write_dump(&*self.shared.db(), out).map_err(storage)
     }
@@ -401,7 +410,7 @@ impl Database {
     /// How much of the database file is free: deleted rows leave free pages, which the file
     /// keeps until `haplak-db compact-file` rewrites it (on a stopped node; see
     /// [`crate::file`]).
-    pub fn file_space(&self) -> Result<crate::core::file::Space, Error> {
+    pub fn file_space(&self) -> Result<crate::pure::file::Space, Error> {
         crate::file::space(&self.shared.db(), &self.config.path).map_err(Error::Storage)
     }
 
@@ -420,9 +429,11 @@ impl Database {
                 Some(DB_FORMAT) => {}
                 Some(other) => return Err(Error::Format(other)),
             }
-            // The nodes this one would write to the log with read only the log's own format:
-            // anything else would stop them all.
+            // The nodes this one would write to the log with must read what it writes: code too
+            // old to would stop. (So an upgrade that raises the format is of every node together.)
             match store.meta(LOG_FORMAT_KEY) {
+                // This code reads it, and writes its own from now on.
+                Some(v) if (u64::from(OLDEST_FORMAT)..Formats::OURS.log).contains(&v) => store.set_meta(LOG_FORMAT_KEY, Formats::OURS.log),
                 Some(v) if v != Formats::OURS.log => return Err(Error::LogFormat(v)),
                 _ => {}
             }
@@ -520,7 +531,7 @@ impl Database {
         ClusterTime::from_unix_ms(self.node().status().cluster_ms())
     }
 
-    /// What this node holds, for other code to judge ([`crate::core::upgrade`]): the formats,
+    /// What this node holds, for other code to judge ([`crate::pure::upgrade`]): the formats,
     /// and each model's recorded definition and number of rows. Nothing from any row.
     pub fn holds(&self) -> Result<Holds, Error> {
         crate::console::holds(&self.snapshot()?, Some(&self.schema)).map_err(Error::Storage)
@@ -567,7 +578,7 @@ impl Database {
     /// and another pass follows. Every node must run code that knows `M` before this can
     /// finish; afterwards, older code can no longer write `M`.
     pub fn migrate_from<Old: Model, M: Model>(&self, upgrade: impl Fn(Old) -> M) -> Result<Migrated, Error> {
-        use crate::core::store::Snapshot;
+        use crate::pure::store::Snapshot;
         if Old::TABLE_ID != M::TABLE_ID {
             return Err(Error::Invalid(format!("{} and {} are not versions of one model", Old::NAME, M::NAME)));
         }
@@ -657,13 +668,13 @@ impl Database {
     }
 
     /// `watch` of a model's rows, by encoded keys.
-    pub(crate) fn watch_rows<M: Model>(&self, range: crate::core::envelope::KeyRange) -> Result<Watch<M>, Error> {
+    pub(crate) fn watch_rows<M: Model>(&self, range: crate::pure::envelope::KeyRange) -> Result<Watch<M>, Error> {
         self.known::<M>()?;
         Ok(crate::watch::watch(&self.shared.watchers, Filter::Rows(range)))
     }
 
     /// `watch` of a view, by its model's encoded keys.
-    pub(crate) fn watch_view<V: crate::view::View>(&self, range: crate::core::envelope::KeyRange) -> Result<crate::ViewWatch<V>, Error> {
+    pub(crate) fn watch_view<V: crate::view::View>(&self, range: crate::pure::envelope::KeyRange) -> Result<crate::ViewWatch<V>, Error> {
         self.known::<V::Of>()?;
         Ok(crate::watch::watch_view::<V>(&self.shared.watchers, range))
     }
@@ -684,7 +695,7 @@ impl Database {
         }
         self.known::<B>()?;
         let index = crate::tx::referring_index_like::<B, _>(model_of(to))?;
-        let entries = crate::core::envelope::KeyRange::only(&to.owner_key()).into();
+        let entries = crate::pure::envelope::KeyRange::only(&to.owner_key()).into();
         Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index, entries)))
     }
 
@@ -806,6 +817,16 @@ impl Database {
     /// `max_retries` times), and once more on a linearisable snapshot before a refusal is
     /// reported, so a lagging node never refuses on old data. So **`f` must have no side
     /// effects**: send the email after `write` returns. An `Err` from `f` submits nothing.
+    ///
+    /// **An error means that nothing was saved,** but for [`Error::OutcomeUnknown`]: then the
+    /// majority was lost while the write was being decided, and it can't be known until it's
+    /// back. While this node can't reach a majority, `write` fails at once with
+    /// [`Error::NoMajority`], and sends nothing.
+    ///
+    /// **A write is only saved if it's decided within `write_timeout_ms`,** by the cluster's
+    /// time. One left waiting on a node that was cut off changes nothing when the node returns.
+    /// (One already being decided when the majority was lost keeps its time: it may be saved
+    /// as soon as the majority is back, before anything newer.)
     pub fn write<T>(&self, mut f: impl FnMut(&mut Tx) -> Result<T, Error>) -> Result<Committed<T>, Error> {
         let call = call_id(self.node().id());
         self.write_attempts(&call, &mut f)
@@ -840,6 +861,33 @@ impl Database {
         Error::ForeignKeyViolation { model: self.model_name(model), index, references: self.model_name(target) }
     }
 
+    /// Whether a write could be decided now, as far as this node can tell: if not, it isn't
+    /// sent, so that the caller knows it wasn't saved.
+    fn may_write(&self, deadline: Instant) -> Result<(), Error> {
+        loop {
+            if let Some(why) = self.stopped() {
+                return Err(Error::Stopped(why));
+            }
+            let status = self.node().status().snapshot();
+            if status.quorum() {
+                return Ok(());
+            }
+            // A node that has just started may not have heard from the others yet.
+            if status.uptime_ms >= status.alive_ms || Instant::now() >= deadline {
+                return Err(Error::NoMajority);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The cluster's time at `deadline`, in ms since 1970: until when a write counts. It's
+    /// reckoned from the latest time agreed, if this node's clock is behind that.
+    fn counts_until(&self, deadline: Instant) -> u64 {
+        let agreed_ms = self.shared.state.lock().unwrap().agreed_ms;
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+        self.now().unix_ms().max(agreed_ms).saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
+    }
+
     fn write_attempts<T>(&self, call: &str, f: &mut impl FnMut(&mut Tx) -> Result<T, Error>) -> Result<Committed<T>, Error> {
         let deadline = Instant::now() + Duration::from_millis(self.config.write_timeout_ms);
         let (mut attempt, mut conflicts, mut fresh) = (0u32, 0u32, false);
@@ -856,6 +904,7 @@ impl Database {
                     // Perhaps the snapshot was old: look once more at a linearisable one.
                     drop(tx);
                     drop(snap);
+                    self.may_write(deadline)?;
                     self.catch_up(Freshness::Latest)?;
                     fresh = true;
                     continue;
@@ -868,6 +917,8 @@ impl Database {
                 return Ok(Committed { value, slot: snap.next_slot().saturating_sub(1), index: None, time: None });
             };
             drop(snap);
+            self.may_write(deadline)?;
+            let envelope = envelope.until(self.counts_until(deadline));
             attempt += 1;
             let applied = self.submit_until(&envelope, &format!("{call}.{attempt}"), items, deadline)?;
             let name = |m: TableId| self.model_name(m);
@@ -882,6 +933,9 @@ impl Database {
                         return Err(Error::Conflict { read: Box::new(read) });
                     }
                 }
+                // Decided too late, so it changed nothing: again, if there's time.
+                Outcome::Expired if Instant::now() < deadline => {}
+                Outcome::Expired => return Err(Error::NoMajority),
                 Outcome::UniqueViolation { model, index } => {
                     return Err(Error::UniqueViolation { model: name(model), index });
                 }
@@ -950,12 +1004,16 @@ impl Database {
     /// Submits a transaction under `key` (unique to this attempt: haplak-consensus never applies a
     /// key twice), and waits until it is decided and applied here. Submitting the same key
     /// again, with the same envelope, learns the first copy's outcome.
+    ///
+    /// Unlike [`Database::write`], it's sent whether or not a majority can be reached, and it
+    /// counts whenever it's decided, unless the envelope says until when ([`Envelope::until`]).
     pub fn submit(&self, envelope: &Envelope, key: &str) -> Result<Applied, Error> {
         self.submit_until(envelope, key, Vec::new(), Instant::now() + Duration::from_millis(self.config.write_timeout_ms))
     }
 
     /// As [`Database::submit`], resubmitting the same attempt until `deadline` if haplak-consensus
-    /// times out (its outcome is then learnt from the first copy).
+    /// times out (its outcome is then learnt from the first copy). Once it has been sent, every
+    /// failure to learn its outcome is [`Error::OutcomeUnknown`], and before then none is.
     fn submit_until(&self, envelope: &Envelope, key: &str, items: Vec<haplak_consensus::Item>, deadline: Instant) -> Result<Applied, Error> {
         let text = envelope.try_encode().map_err(Error::Invalid)?;
         // As haplak-consensus counts a command: an allowance for each blob it names.
@@ -963,22 +1021,25 @@ impl Database {
         if bytes > MAX_COMMAND_BYTES {
             return Err(Error::TooLarge(bytes));
         }
+        let unknown = || Error::OutcomeUnknown { key: key.to_string() };
+        let mut sent = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(Error::OutcomeUnknown { key: key.to_string() });
+                return Err(if sent { unknown() } else { Error::NoMajority });
             }
             let slot = match self.node().submit_wait_with_keyed(text.clone(), Some(key.to_string()), items.clone(), left) {
                 Ok((slot, _id)) => slot,
-                Err(e) if e.contains("timed out") => continue,
+                Err(e) if e.contains("timed out") => {
+                    sent = true;
+                    continue;
+                }
+                Err(e) if sent || e.contains("node has stopped") => return Err(unknown()),
+                // Not queued, so not sent: it was refused.
                 Err(e) => return Err(Error::Node(e)),
             };
-            match self.wait_applied(slot + 1, deadline.saturating_duration_since(Instant::now())) {
-                Ok(()) => {}
-                Err(Error::Node(_)) => return Err(Error::OutcomeUnknown { key: key.to_string() }),
-                Err(e) => return Err(e),
-            }
-            return self.outcome(key)?.ok_or_else(|| Error::OutcomeUnknown { key: key.to_string() });
+            self.wait_applied(slot + 1, deadline.saturating_duration_since(Instant::now())).map_err(|_| unknown())?;
+            return self.outcome(key).ok().flatten().ok_or_else(unknown);
         }
     }
 
@@ -1019,7 +1080,8 @@ impl Database {
     }
 
     /// The outcome of the command submitted under `key`, if it has been applied here (and
-    /// is among the last [`crate::applier::OUTCOMES_KEPT`]).
+    /// is among the last [`crate::applier::OUTCOMES_KEPT`]). For tools, and for commands given
+    /// to [`Database::submit`] with a key of their own.
     pub fn outcome(&self, key: &str) -> Result<Option<Applied>, Error> {
         if let Some(a) = self.shared.state.lock().unwrap().outcome(key) {
             return Ok(Some(a));

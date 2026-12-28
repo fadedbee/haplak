@@ -5,7 +5,7 @@ mod common;
 
 use haplak::db::Freshness;
 use haplak::testing::{LiveClient, Outcome, http};
-use shop::models::Product;
+use shop::pure::models::Product;
 
 fn app() -> haplak::App {
     shop::app().expect("the shop's models")

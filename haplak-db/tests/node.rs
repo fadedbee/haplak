@@ -3,7 +3,7 @@
 
 mod common;
 
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{Database, DbConfig, Envelope, Outcome, ToKey, RawTx};
 use common::*;
 use std::path::Path;

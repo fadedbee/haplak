@@ -67,7 +67,7 @@ fn the_hosts_firewall_is_made_from_the_routes() {
         RouteConfig::of_config(&json).unwrap()
     };
     let routes = [route("production"), route("staging")];
-    let made = haplak::cluster_config::core::firewall::ruleset(&routes, 22);
+    let made = haplak::cluster_config::pure::firewall::ruleset(&routes, 22);
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/firewall.ufw");
     if std::env::var_os("BLESS").is_some() {
         std::fs::write(path, &made).unwrap();

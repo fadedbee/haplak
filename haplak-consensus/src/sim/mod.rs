@@ -3,7 +3,7 @@
 //! Time is simulated with a min-heap of events: packets in flight, node tick
 //! alarms, client submissions and scripted faults.  The simulation repeatedly
 //! pops the root (the earliest event), sets the clock to its time and handles
-//! it.  The same [`NodeCore`](crate::core::node::NodeCore) as the real runtime is used; only the network,
+//! it.  The same [`NodeCore`](crate::pure::node::NodeCore) as the real runtime is used; only the network,
 //! disks and clock are simulated.
 //!
 //! Faults, all of them seeded and reproducible:
@@ -21,18 +21,18 @@
 //!   when its next incarnation starts.
 //!
 //! Messages travel as real signed frames, or with `--encrypt` real encrypted
-//! ones after real handshakes, through each node's real [`Link`](crate::core::link::Link), so repeats
+//! ones after real handshakes, through each node's real [`Link`](crate::pure::link::Link), so repeats
 //! and frames from an earlier incarnation are dropped as the runtime drops
 //! them.  Handshakes draw their randomness from the seed, so runs stay
 //! reproducible.
 //!
-//! Some commands name a blob (see [`crate::core::blob`]), uploaded
+//! Some commands name a blob (see [`crate::pure::blob`]), uploaded
 //! to the live nodes first, as the runtime's uploads are to a quorum; the
 //! simulation checks that every decided item is held somewhere.  With
 //! encryption, the simulation also checks that no
 //! (key, nonce) pair is ever used twice.  Each node's data
 //! directory is modelled as the bytes of its files, written by the policy
-//! the runtime's storage uses ([`durable::Wal`](crate::core::durable::Wal)) and read back on restart by
+//! the runtime's storage uses ([`durable::Wal`](crate::pure::durable::Wal)) and read back on restart by
 //! the same recovery code; a restart that has lost a register or lead mark
 //! for a slot that is not durably decided is reported as a problem.  (TCP is
 //! modelled as reliable unless the peer is dead or the link cut: the
@@ -44,13 +44,13 @@
 
 pub mod harness;
 
-use crate::core::dedupe::Dup;
-use crate::core::digest::Verdict;
-use crate::core::node::Submitted;
-use crate::core::params::Timing;
-use crate::core::rng::Rng;
-use crate::core::blob::{Item as BlobItem, Manifest, NONCE_LEN};
-use crate::core::types::{CmdId, Entry, Slot};
+use crate::pure::dedupe::Dup;
+use crate::pure::digest::Verdict;
+use crate::pure::node::Submitted;
+use crate::pure::params::Timing;
+use crate::pure::rng::Rng;
+use crate::pure::blob::{Item as BlobItem, Manifest, NONCE_LEN};
+use crate::pure::types::{CmdId, Entry, Slot};
 use clap::{Args, ValueEnum};
 use harness::{App, Harness};
 use std::collections::BTreeMap;
@@ -296,7 +296,7 @@ fn chained(chain: [u8; 32], slot: Slot, e: &Entry) -> [u8; 32] {
         bytes.extend(c.id.inc.to_le_bytes());
         bytes.extend(c.id.seq.to_le_bytes());
     }
-    crate::core::mac::sha256(&bytes)
+    crate::pure::mac::sha256(&bytes)
 }
 
 /// True time when the simulation starts, in ms since the Unix epoch.

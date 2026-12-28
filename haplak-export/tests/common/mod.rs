@@ -384,3 +384,62 @@ pub mod baskets {
         Ok(())
     }
 }
+
+/// Integers of 128 bits: as keys, in options, lists, maps and an app's own struct, in rows
+/// stored as JSON and as postcard.
+pub mod wide {
+    use haplak_db::Models;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Reading {
+        pub high: u128,
+        pub low: i128,
+    }
+
+    #[haplak_db::model(table_id = 1, version = 1)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Meter {
+        #[primary_key]
+        pub id: u128,
+        #[index]
+        pub owed: i128,
+        pub spare: Option<u128>,
+        pub list: Vec<i128>,
+        pub map: BTreeMap<String, u128>,
+        pub reading: Reading,
+    }
+
+    #[haplak_db::model(table_id = 2, version = 1, encoding = "postcard")]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Packed {
+        #[primary_key]
+        pub id: i128,
+        pub size: u128,
+        pub reading: Reading,
+    }
+
+    pub fn models() -> Models {
+        Models::new().define::<Meter>().unwrap().define::<Packed>().unwrap()
+    }
+
+    pub fn meter(id: u128, owed: i128) -> Meter {
+        Meter { id, owed, spare: (id > 1).then_some(id), list: vec![owed, 0], map: [("most".into(), id)].into(), reading: Reading { high: id, low: owed } }
+    }
+
+    pub fn packed(id: i128, size: u128) -> Packed {
+        Packed { id, size, reading: Reading { high: size, low: id } }
+    }
+
+    /// The least and the greatest of each type, and small ones.
+    pub fn fill(tx: &mut haplak_db::Tx<'_>) -> Result<(), haplak_db::Error> {
+        for (id, owed) in [(1, -5), (u128::from(u64::MAX) + 1, i128::from(i64::MIN) - 1), (u128::MAX - 1, i128::MAX), (u128::MAX, i128::MIN)] {
+            tx.insert(meter(id, owed))?;
+        }
+        for (id, size) in [(i128::MIN, u128::MAX), (7, 7), (i128::MAX, 0)] {
+            tx.insert(packed(id, size))?;
+        }
+        Ok(())
+    }
+}

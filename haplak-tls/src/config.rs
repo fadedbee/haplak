@@ -9,7 +9,7 @@
 //! }
 //! ```
 
-use crate::core::names;
+use crate::pure::names;
 use haplak_consensus::NodeConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

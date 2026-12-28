@@ -5,7 +5,7 @@
 mod common;
 
 use haplak::testing::{LiveClient, http};
-use shop::models::Product;
+use shop::pure::models::Product;
 use std::net::SocketAddr;
 
 fn app() -> haplak::App {

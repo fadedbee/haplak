@@ -6,7 +6,7 @@ mod common;
 
 use haplak::db::Freshness;
 use haplak::testing::{Cluster, LiveClient, Outcome, http};
-use shop::models::Stock;
+use shop::pure::models::Stock;
 use std::time::Duration;
 
 fn app() -> haplak::App {

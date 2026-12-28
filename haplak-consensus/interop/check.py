@@ -3,7 +3,7 @@ Noise_NNpsk0_25519_AESGCM_SHA256 (from the Noise specification, revision 34),
 built on the `cryptography` package, and decrypts a data frame with it.
 
 Usage (from haplak-consensus/):
-    cargo test --lib interop_vector -- --ignored --nocapture 2>/dev/null | grep "^{" > /tmp/vector.json
+    cargo test --test interop_vector -- --ignored --nocapture 2>/dev/null | grep "^{" > /tmp/vector.json
     python3 -I interop/check.py /tmp/vector.json
 """
 import hashlib, hmac, json, struct, subprocess, sys

@@ -1,12 +1,12 @@
 //! Sending a message: to a domain's own servers ([`deliver`]), or through a relay
 //! ([`relay`]).
 
-use crate::core::client::{Action, Config, Session, Tls};
-pub use crate::core::client::{Envelope, Outcome, To};
-use crate::core::data::DataEncoder;
-use crate::core::mta_sts::{Mode, Policy};
-use crate::core::reply::Reply;
-pub use crate::core::server::Credentials;
+use crate::pure::client::{Action, Config, Session, Tls};
+pub use crate::pure::client::{Envelope, Outcome, To};
+use crate::pure::data::DataEncoder;
+use crate::pure::mta_sts::{Mode, Policy};
+use crate::pure::reply::Reply;
+pub use crate::pure::server::Credentials;
 use crate::stream::Stream;
 use std::io;
 use std::net::{IpAddr, SocketAddr};

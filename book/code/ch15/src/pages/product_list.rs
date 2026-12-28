@@ -5,9 +5,9 @@
 use super::unavailable;
 use crate::App;
 use crate::admin::is_admin;
-use crate::core::pages::{Cursor, PAGE};
-use crate::core::paths;
-use crate::models::{ProductIndex, Stock};
+use crate::pure::models::{ProductIndex, Stock};
+use crate::pure::pages::{Cursor, PAGE};
+use crate::pure::paths;
 use haplak::db::Database;
 use haplak::prelude::*;
 use std::any::Any;

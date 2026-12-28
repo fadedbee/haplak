@@ -4,9 +4,9 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::core::stock::{self, LOW, fewest_first};
-use crate::models::{Product, Stock};
+use crate::pure::models::{Product, Stock};
+use crate::pure::paths;
+use crate::pure::stock::{self, LOW, fewest_first};
 use haplak::db::{Database, Error};
 use haplak::prelude::*;
 use std::any::Any;

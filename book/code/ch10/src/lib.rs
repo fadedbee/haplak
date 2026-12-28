@@ -6,16 +6,15 @@
 mod admin;
 pub mod background;
 pub mod baskets;
-pub mod core;
-pub mod models;
 pub mod orders;
 mod pages;
+pub mod pure;
 mod seed;
 mod web;
 
 pub use seed::seed;
 
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
@@ -34,13 +33,13 @@ static ASSETS: LazyLock<Assets> = LazyLock::new(|| haplak::assets!());
 // ANCHOR: models
 pub fn models() -> Result<Models, haplak::db::Error> {
     let models = Models::new()
-        .define::<models::Product>()?
-        .define::<models::Basket>()?
-        .define::<models::BasketLine>()?
-        .define::<models::Order>()?
-        .define::<models::OrderLine>()?
-        .define::<models::Task>()?
-        .view::<models::Stock>()?;
+        .define::<pure::models::Product>()?
+        .define::<pure::models::Basket>()?
+        .define::<pure::models::BasketLine>()?
+        .define::<pure::models::Order>()?
+        .define::<pure::models::OrderLine>()?
+        .define::<pure::models::Task>()?
+        .view::<pure::models::Stock>()?;
     // haplak: models
     Ok(models)
 }
@@ -62,7 +61,7 @@ pub fn app() -> haplak::Result<haplak::App> {
     let app = haplak::App::new(models()?).name(NAME).auth(users);
     // ANCHOR: deadline
     let app = app.on_deadline(
-        models::BasketIndex::empty_at,
+        pure::models::BasketIndex::empty_at,
         background::empty_basket,
     );
     // ANCHOR_END: deadline

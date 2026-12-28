@@ -3,11 +3,11 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::basket::SESSION_KEY;
-use crate::core::card;
-use crate::core::checkout::{CheckoutFields, Item, total};
-use crate::core::paths;
 use crate::orders::{self, OrderMail, Placing};
+use crate::pure::basket::SESSION_KEY;
+use crate::pure::card;
+use crate::pure::checkout::{CheckoutFields, Item, total};
+use crate::pure::paths;
 use haplak::db::Error;
 use haplak::mail::Mail;
 use haplak::prelude::*;

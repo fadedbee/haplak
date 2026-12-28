@@ -16,18 +16,18 @@
 //! let deliverer = haplak_mail::deliver(db.clone(), cfg.mail.transport("n0")?, cfg.mail.from_address("Shop"));
 //! ```
 //!
-//! See [`core::outbox`] for how nodes share the work, [`transport`] for where emails go,
+//! See [`pure::outbox`] for how nodes share the work, [`transport`] for where emails go,
 //! and [`config`] for the `"mail"` config object.
 
 pub mod config;
-pub mod core;
+pub mod pure;
 mod mail;
 pub mod transport;
 mod worker;
 
 pub use crate::config::{MailConfig, Security};
-pub use crate::core::message::Outgoing;
-pub use crate::core::outbox::{Dead, Email, EmailContent, EmailIndex, State};
+pub use crate::pure::message::Outgoing;
+pub use crate::pure::outbox::{Dead, Email, EmailContent, EmailIndex, State};
 pub use crate::mail::{Mail, forget};
 pub use crate::transport::{Journal, Memory, SendError, Smtp, Transport};
 pub use crate::worker::{Deliverer, deliver};

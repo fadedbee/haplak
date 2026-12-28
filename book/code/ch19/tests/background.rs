@@ -7,8 +7,8 @@ use haplak::auth::{User, UserIndex};
 use haplak::db::{Database, Freshness};
 use haplak::testing::run_deadlines;
 use shop::baskets::IDLE;
-use shop::core::daily::next_at;
-use shop::models::{Basket, Stock};
+use shop::pure::daily::next_at;
+use shop::pure::models::{Basket, Stock};
 use std::time::Duration;
 
 fn app() -> haplak::App {

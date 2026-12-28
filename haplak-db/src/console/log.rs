@@ -16,13 +16,13 @@
 //! ```
 
 use super::{summed_field, Console};
-use crate::core::console::{may_look_up, table, withheld, LogAsk, ShownValue, LOG_LATEST};
-use crate::core::envelope::{DecodeError, End, Envelope, IndexKey, KeyRange, Read, TableId, Value, Write};
-use crate::core::fields::Shape;
-use crate::core::key::{decode_key, Key};
-use crate::core::store::Snapshot;
+use crate::pure::console::{may_look_up, table, withheld, LogAsk, ShownValue, LOG_LATEST};
+use crate::pure::envelope::{DecodeError, End, Envelope, IndexKey, KeyRange, Read, TableId, Value, Write};
+use crate::pure::fields::Shape;
+use crate::pure::key::{decode_key, Key};
+use crate::pure::store::Snapshot;
 use crate::model::ModelCodec;
-use haplak_consensus::core::types::Command as Cmd;
+use haplak_consensus::pure::types::Command as Cmd;
 use haplak_consensus::{Entry, Log};
 use serde_json::{json, Map, Value as J};
 
@@ -60,7 +60,7 @@ impl<S: Snapshot> Console<'_, S> {
         let from = end.saturating_sub(LOG_LATEST as u64).max(first);
         let slots: Vec<(u64, &Entry)> = (from..end).filter_map(|slot| Some((slot, log.get(slot)?))).collect();
         if json {
-            let line = |(slot, e): &(u64, &Entry)| json!({"slot": slot, "by": e.by, "at": at(Self::time(log, *slot, e)), "summary": self.summary(e)}).to_string();
+            let line = |(slot, e): &(u64, &Entry)| json!({"slot": slot, "by": e.by, "at": at(Self::time(log, *slot, e)), "summary": self.summary(log, *slot, e)}).to_string();
             return slots.iter().map(line).collect::<Vec<_>>().join("\n");
         }
         if slots.is_empty() {
@@ -72,8 +72,8 @@ impl<S: Snapshot> Console<'_, S> {
         let lines = table(&["slot".into(), "by".into(), "at".into()], &rows);
         let width = lines.lines().map(|l| l.chars().count()).max().unwrap_or(0);
         let pad = |l: &str| format!("{l}{}", " ".repeat(width - l.chars().count()));
-        let last = ["commands".to_string(), "-".repeat(slots.iter().map(|(_, e)| self.summary(e).chars().count()).max().unwrap_or(0).max(8))];
-        let last = last.into_iter().chain(slots.iter().map(|(_, e)| self.summary(e)));
+        let last = ["commands".to_string(), "-".repeat(slots.iter().map(|(slot, e)| self.summary(log, *slot, e).chars().count()).max().unwrap_or(0).max(8))];
+        let last = last.into_iter().chain(slots.iter().map(|(slot, e)| self.summary(log, *slot, e)));
         let body = lines.lines().zip(last).map(|(l, c)| format!("{}  {c}", pad(l))).collect::<Vec<_>>().join("\n");
         let earlier = match from - first {
             0 => String::new(),
@@ -83,10 +83,12 @@ impl<S: Snapshot> Console<'_, S> {
     }
 
     /// What a slot's commands do, in a few words.
-    fn summary(&self, e: &Entry) -> String {
+    fn summary(&self, log: &Log, slot: u64, e: &Entry) -> String {
+        let time = Self::time(log, slot, e);
         let one = |c: &Cmd| match Envelope::decode(&c.text) {
             Err(DecodeError::UnknownFormat(n)) => format!("format {n}"),
             Err(DecodeError::Malformed(_)) => "not a transaction".to_string(),
+            Ok(env) if env.expired(time) => "expired".into(),
             Ok(env) if !env.define.is_empty() => format!("define {}", env.define.values().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ")),
             Ok(env) if !env.finish.is_empty() => format!("finish {}", env.finish.iter().map(|m| self.model_name(*m)).collect::<Vec<_>>().join(", ")),
             Ok(env) if env.writes.is_empty() => "no writes".into(),
@@ -157,6 +159,9 @@ impl<S: Snapshot> Console<'_, S> {
             Err(why) => return format!("\n  {why}"),
         };
         let mut out = String::new();
+        if let Some(until) = env.until.filter(|_| env.expired(time)) {
+            out += &format!("\n  expired, so not applied: it counted until {}", at(until));
+        }
         for (id, def) in &env.define {
             out += &format!("\n  define {} (table {id}, version {})", def.name, def.version);
         }
@@ -198,6 +203,12 @@ impl<S: Snapshot> Console<'_, S> {
                 }
                 Ok(env) => {
                     o.insert("format".into(), json!(env.format));
+                    if let Some(until) = env.until {
+                        o.insert("until".into(), json!(at(until)));
+                    }
+                    if env.expired(time) {
+                        o.insert("expired".into(), json!(true));
+                    }
                     if !env.define.is_empty() {
                         o.insert("define".into(), env.define.iter().map(|(id, d)| json!({"table": id, "model": d.name, "version": d.version})).collect());
                     }

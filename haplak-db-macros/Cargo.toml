@@ -1,6 +1,6 @@
 [package]
 name = "haplak-db-macros"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 description = "#[haplak_db::model] for haplak-db"
 license = "MIT OR Apache-2.0"
@@ -10,8 +10,11 @@ repository.workspace = true
 proc-macro = true
 
 [dependencies]
-haplak-db-query = { path = "../haplak-db-query", version = "0.1.0" }
+haplak-db-query = { path = "../haplak-db-query", version = "0.2.0" }
 proc-macro-crate = "3"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"
 syn = { version = "2.0.119", features = ["full"] }
+
+[lints]
+workspace = true

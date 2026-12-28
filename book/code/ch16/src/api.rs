@@ -2,9 +2,9 @@
 //! at a time, and each product.
 
 use crate::App;
-use crate::core::pages::PAGE;
-use crate::core::paths;
-use crate::models::{ProductIndex, Stock};
+use crate::pure::models::{ProductIndex, Stock};
+use crate::pure::pages::PAGE;
+use crate::pure::paths;
 use haplak::axum::Router;
 use haplak::axum::extract::{Path, Query, State};
 use haplak::axum::http::StatusCode;

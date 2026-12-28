@@ -37,12 +37,12 @@
 //! batch of outputs, before anything that depends on those writes leaves
 //! the node.
 
-use crate::core::base::Base;
-use crate::core::durable::{self, IdxRow, LogLoader, Wal, WalWrite};
-use crate::core::isr::Isr;
-use crate::core::log::Log;
-use crate::core::blob::Commitment;
-use crate::core::types::{Entry, Slot};
+use crate::pure::base::Base;
+use crate::pure::durable::{self, IdxRow, LogLoader, Wal, WalWrite};
+use crate::pure::isr::Isr;
+use crate::pure::log::Log;
+use crate::pure::blob::Commitment;
+use crate::pure::types::{Entry, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -86,7 +86,7 @@ pub struct Recovered {
     /// Slots an earlier incarnation proposed at leader priority and that are
     /// still undecided.
     pub led: BTreeSet<Slot>,
-    /// This node's floor promises still in force (see `core::floor`).
+    /// This node's floor promises still in force (see `pure::floor`).
     pub promises: Vec<(u64, Slot)>,
 }
 
@@ -697,7 +697,7 @@ impl Storage {
         self.write_wal(w)
     }
 
-    /// A floor promise (see `core::floor`; the prototype, which only the
+    /// A floor promise (see `pure::floor`; the prototype, which only the
     /// simulator switches on).
     pub fn save_promise(&mut self, promise: (u64, Slot)) -> io::Result<()> {
         let w = self.policy.save_promise(promise);
@@ -774,8 +774,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], fsync: bool) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::types::{CmdId, Command, Proposal};
-    use crate::core::base::Base;
+    use crate::pure::types::{CmdId, Command, Proposal};
+    use crate::pure::base::Base;
 
     fn entry(seq: u64) -> Entry {
         Entry { at: 0, by: 0, cmds: vec![Command { id: CmdId { node: 0, inc: 1, seq }, key: None, text: format!("e{seq}"), items: Vec::new() }] }

@@ -1,10 +1,10 @@
 //! JMAP over HTTP: the session (RFC 8620 §2), the API (§3), uploads and downloads (§6),
 //! push by EventSource (§7.3), and JMAP over WebSocket (RFC 8887).
 
-use crate::core::email;
-use crate::core::error::RequestError;
-use crate::core::request::{self, Request};
-use crate::core::session::{self, Limits};
+use crate::pure::email;
+use crate::pure::error::RequestError;
+use crate::pure::request::{self, Request};
+use crate::pure::session::{self, Limits};
 use crate::server::{self, Refused, Server, Store};
 use axum::Router;
 use axum::body::{Body, Bytes};

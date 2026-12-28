@@ -30,7 +30,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod app;
 mod cli;
 pub mod config;
-pub mod core;
+pub mod pure;
 pub mod metrics;
 mod serving;
 #[cfg(feature = "auth")]
@@ -43,7 +43,7 @@ pub mod testing;
 pub mod up;
 
 pub use crate::app::{App, Context, Error, Result, Running, STOP_GRACE, Settings};
-pub use crate::core::security::Security;
+pub use crate::pure::security::Security;
 pub use crate::tcp::TcpLimits;
 
 /// haplak's own messages (the status and data pages'), from `locales/` (every key starts `haplak-`).

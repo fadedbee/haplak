@@ -135,9 +135,9 @@ models, pages and router), and `src/main.rs` a five-line program running it, so 
 from `Cargo.toml`, where *features* turn optional parts on (`tls`, `export`; Chapters 15 and
 20).
 
-The shop keeps its pure rules in `src/core/` (Chapter 3): functions of their arguments,
-tested in microseconds. Rust doesn't enforce that; the book's habit does, because it's what
-makes a transaction safe to run twice and a rule cheap to test.
+The shop keeps its pure rules in `src/pure/` (Chapter 3): functions of their arguments,
+tested in microseconds. The compiler doesn't enforce that, but Clippy and `haplak check-pure`
+do, because it's what makes a transaction safe to run twice and a rule cheap to test.
 
 ## Where Each First Matters
 

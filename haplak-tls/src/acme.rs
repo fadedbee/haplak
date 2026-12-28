@@ -1,10 +1,10 @@
-//! Carries out an [`Order`](crate::core::order::Order)'s requests: signs each POST with the account
+//! Carries out an [`Order`](crate::pure::order::Order)'s requests: signs each POST with the account
 //! key (ES256), keeps a nonce at hand, and retries a request the server
 //! refuses for a stale nonce.
 
-use crate::core::http::Response;
-use crate::core::jose;
-use crate::core::order::Request;
+use crate::pure::http::Response;
+use crate::pure::jose;
+use crate::pure::order::Request;
 use crate::https::Https;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};

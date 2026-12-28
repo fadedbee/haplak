@@ -1,8 +1,8 @@
 //! The home page: a welcome, and the brewing guide.
 
 use crate::App;
-use crate::core::brewing::Tea;
-use crate::core::paths;
+use crate::pure::brewing::Tea;
+use crate::pure::paths;
 use haplak::prelude::*;
 use haplak::view::Message;
 

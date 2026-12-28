@@ -28,7 +28,7 @@
 //! let n = db.read(Freshness::AtLeast(done.slot), |tx| tx.count::<Account>())?;
 //! ```
 //!
-//! It has a pure [`core`] (key encoding, the envelope, transactions, the apply rules and
+//! It has [`pure`] code (key encoding, the envelope, transactions, the apply rules and
 //! schema transactions), a redb store, the [`applier`], the typed API ([`Database::write`],
 //! [`Database::read`], [`Tx`], [`Model`]), watches,
 //! migrations, and blob fields ([`Blob`]: files, kept beside the log).
@@ -53,8 +53,7 @@
 //! definition carries a fingerprint of them, for tools such as haplak-export, which reach
 //! rows without knowing their types through [`Models`] ([`ModelCodec`], [`Models::upgrade`]).
 
-/// What a node says when it finds data an earlier, incompatible version wrote.
-pub const STARTS_AFRESH: &str = "it was written by an earlier version of haplak, which this one can't read: stop every node, delete every node's data (its log and its database), and start again";
+pub use crate::pure::upgrade::STARTS_AFRESH;
 
 // So that `#[haplak_db::model]`'s `::haplak_db::` paths work inside this crate too.
 extern crate self as haplak_db;
@@ -63,7 +62,7 @@ pub mod applier;
 pub mod dump;
 pub mod file;
 pub mod console;
-pub mod core;
+pub mod pure;
 mod database;
 mod deadline;
 mod id;
@@ -80,16 +79,16 @@ pub mod verify;
 pub mod watch;
 
 pub use crate::applier::Applied;
-pub use crate::core::apply::{apply, apply_command, skip, Halt, Outcome};
-pub use crate::core::envelope::{EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write};
-pub use crate::core::key::{Key, ToKey};
-pub use crate::core::amount::{Amount, IntType};
-pub use crate::core::schema::{Encoding, OnDelete, Reference, Schema, SumDef, SumRef};
-pub use crate::core::txn::{RowView, RawTx, RawTxError};
+pub use crate::pure::apply::{apply, apply_command, skip, Halt, Outcome};
+pub use crate::pure::envelope::{EntryRange, Envelope, IndexKey, KeyRange, Stamps, TableId, Read, Value, Write};
+pub use crate::pure::key::{Key, ToKey};
+pub use crate::pure::amount::{Amount, IntType};
+pub use crate::pure::schema::{Encoding, OnDelete, Reference, Schema, SumDef, SumRef};
+pub use crate::pure::txn::{RowView, RawTx, RawTxError};
 pub use crate::database::{refused, Committed, Database, DbConfig, Error, Freshness, Migrated, DEFAULT_CACHE_BYTES, DEFAULT_COMPACT_EVERY_BYTES, MAX_COMMAND_BYTES, BLOB_WAIT};
 pub use crate::deadline::{FailingDeadline, Held as DeadlinesHeld};
-pub use crate::core::fields::{Describe, FieldDef, FieldsDef, IndexInfo, Shape, TimeSource};
-pub use crate::core::time::{AgreedTime, ClusterTime, Date, ExternalTime, NotADate};
+pub use crate::pure::fields::{Describe, FieldDef, FieldsDef, IndexInfo, Shape, TimeSource};
+pub use crate::pure::time::{AgreedTime, ClusterTime, Date, ExternalTime, NotADate};
 pub use crate::local_time::LocalTime;
 pub use crate::id::Id;
 pub use crate::reference::{probe as reference_probe, Follow, Owner, RefDef, RefTarget, References, Ref};
@@ -117,6 +116,6 @@ pub use haplak_consensus;
 /// For tests (the `testing` feature).
 #[cfg(feature = "testing")]
 pub mod testing {
-    pub use crate::core::time::agreed_time;
+    pub use crate::pure::time::agreed_time;
     pub use crate::deadline::run_deadlines;
 }

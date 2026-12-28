@@ -1,17 +1,17 @@
 //! Running deadlines: [`Database::on_deadline`] gives what to do once a `#[deadline]` field's
 //! time has passed, and one thread per database runs it, as an ordinary transaction, on one
-//! node (see [`crate::core::deadline`] for which, and what if that one dies).
+//! node (see [`crate::pure::deadline`] for which, and what if that one dies).
 //!
 //! A deadline is due once the cluster's *agreed time* has reached it: everything agreed before
 //! then has been applied here, and nothing later can be written before it. While the cluster
 //! is idle that is a second or two after the deadline.
 
 use crate::applier::Shared;
-use crate::core::deadline::{turn, Due};
-use crate::core::envelope::{IndexKey, TableId};
-use crate::core::key::{decode_key, Key, ToKey};
-use crate::core::store::Snapshot;
-use crate::core::time::ClusterTime;
+use crate::pure::deadline::{turn, Due};
+use crate::pure::envelope::{IndexKey, TableId};
+use crate::pure::key::{decode_key, Key, ToKey};
+use crate::pure::store::Snapshot;
+use crate::pure::time::ClusterTime;
 use crate::database::Database;
 use crate::model::{decode, Index, Model};
 use crate::tx::Tx;
@@ -247,7 +247,7 @@ impl Database {
             match result {
                 Ok(()) => due.done(&key),
                 Err(Error::Conflict { .. }) => due.undecided(&key, ms()),
-                Err(e @ (Error::OutcomeUnknown { .. } | Error::Node(_) | Error::Stopped(_) | Error::Storage(_))) => {
+                Err(e @ (Error::NoMajority | Error::OutcomeUnknown { .. } | Error::Node(_) | Error::Stopped(_) | Error::Storage(_))) => {
                     due.undecided(&key, ms());
                     return Err(e);
                 }

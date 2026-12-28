@@ -88,8 +88,8 @@ fn open<O: haplak_db::Model>(dir: &std::path::Path, port: u16) -> Database {
     Database::open(single_node(dir, port), models::<O>(), DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap()
 }
 
-/// The whole table's totals (the tips', of a `u16`, a `u32`), each day's and each customer's.
-fn totals(db: &Database) -> (i128, u32, i128, i128, i128, i128) {
+/// The whole table's totals (the tips', of a `u16`, a `u64`), each day's and each customer's.
+fn totals(db: &Database) -> (i128, u64, i128, i128, i128, i128) {
     db.read(Freshness::Local, |tx| {
         Ok((
             tx.sum(OrderSum::total_pence)?,
@@ -316,7 +316,7 @@ fn three_nodes_adding_to_one_total_agree_and_none_conflicts() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Counted in `u8`s, so its total is a `u16`.
+/// Counted in `u8`s, so its total is a `u64`.
 #[haplak_db::model(table_id = 3, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Tally {
@@ -324,24 +324,75 @@ struct Tally {
     id: u32,
     #[sum]
     n: u8,
+    #[sum]
+    change: i16,
+}
+
+#[test]
+fn totals_are_wider_than_their_fields() {
+    let dir = temp_dir("sums-wider");
+    let models = Models::new().define::<Tally>().unwrap();
+    let db = Database::open(single_node(&dir, free_port()), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap();
+    db.write(|tx| (1..=300).try_for_each(|id| tx.insert(Tally { id, n: 255, change: i16::MIN }).map(drop))).unwrap();
+    let (n, change): (u64, i64) = db.read(Freshness::Local, |tx| Ok((tx.sum(TallySum::n)?, tx.sum(TallySum::change)?))).unwrap();
+    assert_eq!((n, change), (76_500, -9_830_400));
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A model implemented by hand, with a sum of `u128`s. `#[haplak_db::model]` refuses one, as
+/// its total is a `u128` too, but only such a total can be overflowed by few enough rows to
+/// test what then happens.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Huge {
+    id: u32,
+    n: u128,
+}
+
+impl haplak_db::Model for Huge {
+    const TABLE_ID: u32 = 4;
+    const NAME: &'static str = "Huge";
+    const VERSION: u32 = 1;
+    const ENCODING: haplak_db::Encoding = haplak_db::Encoding::Json;
+    type Key = u32;
+    fn primary_key(&self) -> u32 {
+        self.id
+    }
+    fn index_keys(&self) -> Vec<haplak_db::IndexKey> {
+        Vec::new()
+    }
+    fn indexes() -> &'static [(&'static str, bool)] {
+        &[]
+    }
+    fn sum_defs() -> Vec<(String, haplak_db::SumDef)> {
+        vec![("n".into(), haplak_db::SumDef { by: None, over: None, building: false, of: haplak_db::IntType::U128, at_least: None })]
+    }
+    fn sum_values(&self) -> std::collections::BTreeMap<String, haplak_db::Amount> {
+        [("n".to_string(), self.n.into())].into()
+    }
 }
 
 #[test]
 fn a_write_that_would_overflow_a_total_is_refused_with_its_own_error() {
+    const N: haplak_db::Sum<Huge, (), u128> = haplak_db::Sum::new("n", None);
     let dir = temp_dir("sums-overflow");
-    let models = Models::new().define::<Tally>().unwrap();
+    let models = Models::new().define::<Huge>().unwrap();
     let db = Database::open(single_node(&dir, free_port()), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).unwrap();
-    let total = |db: &Database| db.read(Freshness::Local, |tx| tx.sum(TallySum::n)).unwrap();
-    db.write(|tx| (1..=257).try_for_each(|id| tx.insert(Tally { id, n: 255 }).map(drop))).unwrap();
-    assert_eq!(total(&db), u16::MAX);
-    let over = db.write(|tx| tx.insert(Tally { id: 258, n: 1 })).err();
-    assert!(matches!(&over, Some(Error::SumOverflow { model, sum }) if model == "Tally" && sum == "n"), "{over:?}");
-    assert_eq!(total(&db), u16::MAX, "nothing written");
-    // Room made in the same write is room.
+    let total = |db: &Database| db.read(Freshness::Local, |tx| tx.sum(N)).unwrap();
     db.write(|tx| {
-        tx.insert(Tally { id: 258, n: 1 })?;
-        tx.update(Tally { id: 1, n: 254 })
+        tx.insert(Huge { id: 1, n: u128::MAX - 5 })?;
+        tx.insert(Huge { id: 2, n: 5 })
     })
     .unwrap();
-    assert_eq!(total(&db), u16::MAX);
+    assert_eq!(total(&db), u128::MAX);
+    let over = db.write(|tx| tx.insert(Huge { id: 3, n: 1 })).err();
+    assert!(matches!(&over, Some(Error::SumOverflow { model, sum }) if model == "Huge" && sum == "n"), "{over:?}");
+    assert_eq!(total(&db), u128::MAX, "nothing written");
+    // Room made in the same write is room.
+    db.write(|tx| {
+        tx.insert(Huge { id: 3, n: 1 })?;
+        tx.update(Huge { id: 1, n: u128::MAX - 6 })
+    })
+    .unwrap();
+    assert_eq!(total(&db), u128::MAX);
 }

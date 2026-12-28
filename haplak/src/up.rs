@@ -4,10 +4,10 @@
 //! machine (a loopback address) also gets the figures, as JSON, for `shop status`; others
 //! get only the code.
 //!
-//! `/up/holds` says what the node's database holds ([`haplak_db::core::upgrade::Holds`]: its
+//! `/up/holds` says what the node's database holds ([`haplak_db::pure::upgrade::Holds`]: its
 //! formats and models, no rows), to this machine only: `shop check-upgrade` judges it.
 
-use crate::core::health::Health;
+use crate::pure::health::Health;
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};

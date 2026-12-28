@@ -2,7 +2,7 @@
 
 SMTP for Rust servers and clients: receiving mail from other servers and from mail apps, and sending it to a domain's own servers or through a relay.
 
-The protocol is in `core/`, as state machines that do no IO and read no clock. Thin drivers run them over tokio. What to accept, where to keep it, how to look up DNS and when to try again are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
+The protocol is in `pure/`, as state machines that do no IO and read no clock. Thin drivers run them over tokio. What to accept, where to keep it, how to look up DNS and when to try again are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
 
 ## Receiving
 
@@ -31,11 +31,11 @@ let client = Client::new("node1.mail.example.com");
 let sent = client::deliver(&client, &hosts, policy.as_ref(), &Envelope::new(from, to, &message), &[&message]).await;
 ```
 
-- **`deliver`** tries each of a domain's servers in turn. `core::route::servers` puts MX records in order, and knows about domains that have none and those that refuse all mail. TLS is used if offered. With an MTA-STS policy to enforce, it's required, with a good certificate from a server the policy names.
+- **`deliver`** tries each of a domain's servers in turn. `pure::route::servers` puts MX records in order, and knows about domains that have none and those that refuse all mail. TLS is used if offered. With an MTA-STS policy to enforce, it's required, with a good certificate from a server the policy names.
 - **`relay`** sends through a mail provider, checking its certificate and logging in.
 - Both give a reply for each recipient. `Reply::is_permanent` says whether trying again could help.
 
-## Also in `core/`
+## Also in `pure/`
 
 | Module | What |
 |---|---|

@@ -7,8 +7,8 @@
 //! of each row. Each read is the one the [`Tx`] method it stands for makes, so a query
 //! conflicts as those calls do.
 
-use crate::core::envelope::{EntryRange, IndexKey, KeyRange, EDGE_LIMIT};
-use crate::core::key::{Key, ToKey};
+use crate::pure::envelope::{EntryRange, IndexKey, KeyRange, EDGE_LIMIT};
+use crate::pure::key::{Key, ToKey};
 use crate::model::Model;
 use crate::tx::{key_range, Tx};
 use crate::watch::{Filter, Watched};
@@ -572,7 +572,7 @@ pub(crate) fn key_range_of_keys((from, to): (Bound<Key>, Bound<Key>)) -> KeyRang
 #[doc(hidden)]
 pub mod hidden {
     pub use super::{Position, Source};
-    use crate::core::envelope::IndexKey;
+    use crate::pure::envelope::IndexKey;
 
     /// Rows that say where they are, so [`super::Query::after`] can take one.
     #[diagnostic::on_unimplemented(
@@ -669,7 +669,7 @@ pub mod hidden {
     impl Pages for Selected {}
 
     /// A row's entry in index `index`, with key `key`.
-    pub fn entry(index: &str, key: crate::core::key::Key) -> IndexKey {
+    pub fn entry(index: &str, key: crate::pure::key::Key) -> IndexKey {
         IndexKey { index: index.to_string(), key }
     }
 
@@ -677,8 +677,8 @@ pub mod hidden {
     pub fn cmp<R>(f: impl Fn(&R) -> std::cmp::Ordering + Send + Sync + 'static) -> Option<super::Against<R>> {
         Some(Box::new(f))
     }
-    use crate::core::envelope::KeyRange;
-    use crate::core::key::{Key, ToKey};
+    use crate::pure::envelope::KeyRange;
+    use crate::pure::key::{Key, ToKey};
     use crate::model::{Index, Model};
     use crate::id::Id;
     use crate::reference::{Follow, Ref};

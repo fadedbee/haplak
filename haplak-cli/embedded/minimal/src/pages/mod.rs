@@ -3,7 +3,7 @@
 mod home;
 
 use crate::App;
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::view::LiveSession;
 
 // haplak: pages

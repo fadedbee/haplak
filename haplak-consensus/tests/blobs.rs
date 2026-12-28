@@ -1,7 +1,7 @@
 //! Blobs over real sockets: uploads held by a quorum before their
 //! command, kept beside the log on every node, and missing items fetched.
 
-use haplak_consensus::core::blob::{Commitment, Item, PIECE};
+use haplak_consensus::pure::blob::{Commitment, Item, PIECE};
 use haplak_consensus::{Content, ItemState, NodeConfig, NodeHandle, NodeId, Peer};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

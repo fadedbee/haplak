@@ -13,7 +13,7 @@ mod search;
 mod stock;
 
 use crate::App;
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::prelude::*;
 use haplak::view::LiveSession;
 

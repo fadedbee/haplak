@@ -127,7 +127,7 @@ open until the page next connects.
 Stock taking moves off the product pages, where customers could see it, to the stock page.
 It lists every product, the fewest in the shop first, so what needs ordering is at the top:
 
-```{.rust include="ch08/src/core/stock.rs" anchor="low"}
+```{.rust include="ch08/src/pure/stock.rs" anchor="low"}
 ```
 
 The order, and what counts as low, go by `stock`: all the shop has, those in baskets
@@ -181,7 +181,7 @@ baskets, and every node keeps it from falling below what they hold (Chapter 6), 
 0, no basket holds one. Nor can anyone put one in a basket after that, so a discontinued
 product stays at none until it's brought back. The rule is pure:
 
-```{.rust include="ch08/src/core/stock.rs" anchor="discontinue"}
+```{.rust include="ch08/src/pure/stock.rs" anchor="discontinue"}
 ```
 
 and the stock page applies it in one transaction:

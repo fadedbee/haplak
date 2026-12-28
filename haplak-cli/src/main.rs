@@ -7,22 +7,23 @@
 //!                                        deploy/production/ (or staging/): configs, secrets
 //!                                        and the script that deploys to real hosts
 //! haplak package [--staging] [--mux]     target/haplak/*.deb, for each kind of host
+//! haplak check-pure                      whether src/pure is pure
 //! ```
 
-mod core;
+mod check_pure;
+mod pure;
 mod deploy;
 mod new;
 mod package;
 
-use crate::core::names::Names;
-use crate::core::rename::Haplak;
+use crate::pure::names::Names;
+use crate::pure::rename::Haplak;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-/// The haplak a new app depends on: the version the starters are written for. Crates are
-/// versioned apart (plans/crate-versioning-policy.md), so it isn't this creator's own; raise it
-/// with haplak (`tests/new.rs` fails while it differs from the workspace's haplak).
-const HAPLAK_VERSION: &str = "0.4.0";
+/// The haplak a new app depends on: this creator's own version, as the two are always the same
+/// (plans/crate-versioning-policy.md; `tests/new.rs` fails while they differ).
+const HAPLAK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]
 #[command(name = "haplak", version, about = "Haplak's creator: writes new apps")]
@@ -76,6 +77,15 @@ enum Cmd {
         /// The app's directory.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+    },
+    /// Check that src/pure/ names nothing impure: only itself, libraries that just work things
+    /// out, and other Haplak crates' pure code. (Clippy checks what it calls in the standard
+    /// library: see clippy.toml.) Says too which files outside it could move in: a hint, which
+    /// fails nothing.
+    CheckPure {
+        /// The app's directory; or several.
+        #[arg(default_value = ".")]
+        path: Vec<PathBuf>,
     },
 }
 
@@ -143,10 +153,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 for path in &written {
                     println!("wrote {path}");
                 }
-                let kind = crate::core::deploy::dir_name(config.staging);
+                let kind = crate::pure::deploy::dir_name(config.staging);
                 println!("\nNext: read deploy/{kind}/README.md, then run\n    deploy/{kind}/deploy.sh --dry-run");
             }
             Ok(())
+        }
+        Cmd::CheckPure { path } => {
+            let mut wrong = 0;
+            for dir in &path {
+                let report = check_pure::check_pure(dir)?;
+                // Which app, where there are several.
+                let of = if path.len() > 1 { format!("{}: ", dir.display()) } else { String::new() };
+                for e in &report.errors {
+                    eprintln!("error: {of}{e}");
+                }
+                for h in &report.hints {
+                    println!("hint: {of}{h}");
+                }
+                wrong += report.errors.len();
+            }
+            match wrong {
+                0 => Ok(()),
+                1 => Err("src/pure names something that isn't pure".into()),
+                n => Err(format!("src/pure names {n} things that aren't pure")),
+            }
         }
         Cmd::Package { staging, mux, target, binary, app, dir } => {
             let req = package::Request { dir: &dir, app: app.as_deref(), staging, mux, targets: target, binary };

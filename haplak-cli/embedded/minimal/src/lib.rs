@@ -3,10 +3,10 @@
 //! `main.rs` runs it with `haplak::App`; [`app`] and [`router`] are here,
 //! in the library, so the tests in `tests/` can start it too.
 
-pub mod core;
 mod pages;
+pub mod pure;
 
-use crate::core::paths;
+use crate::pure::paths;
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered,

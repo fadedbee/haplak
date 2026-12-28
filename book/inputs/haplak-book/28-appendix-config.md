@@ -117,7 +117,7 @@ the command line has `--dns`.
 |---|---|---|---|
 | `path` | `--db-path` | `db.redb` | The database file |
 | `durable_every_ms` | `--db-durable-every-ms` | `1000` | The longest between durable commits; after a crash, the rest is replayed from the log |
-| `write_timeout_ms` | `--db-write-timeout-ms` | `5000` | How long a write may take, retries included, before its outcome is unknown |
+| `write_timeout_ms` | `--db-write-timeout-ms` | `5000` | How long a write may take, retries included, before it gives up (Chapter 4) |
 | `max_retries` | `--db-max-retries` | `5` | How often a write is run again after a conflict (Chapter 6) |
 | `open_timeout_ms` | `--db-open-timeout-ms` | `30000` | How long starting may wait for a majority and to catch up (without progress) |
 | `compact_every_slots` | `--db-compact-every-slots` | `100000` | Compact the log after this many changes (Chapter 20); 0 by bytes only |
@@ -207,6 +207,28 @@ from these (Chapter 20), and keeps them in its `deploy.json`.
 `--dir` (the app's directory). `haplak package` reads `deploy.json` (`--staging` for
 staging's), and takes `--mux` (haplak-mux's package), `--target`, `--binary` (a binary
 already built, to package as it is), `--app` and `--dir`.
+
+## `pure.json`: What `haplak check-pure` Lets Pass
+
+`haplak check-pure` (Chapter 3) knows which common libraries are pure. An app that needs more
+than that has this file beside its `Cargo.toml`. The shop has none.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `allow` | none | Libraries, or paths in them, that code in `src/pure/` may name |
+| `outside` | none | Files outside `src/pure/` that could move in, but are to stay, with no hint |
+
+Each entry has a reason, for whoever reads it next:
+
+```json
+{
+  "allow": { "some-parser": "takes text apart; no files" },
+  "outside": { "src/seeds.rs": "beside the code that writes them" }
+}
+```
+
+`clippy.toml`, from `haplak new`, lists what the standard library and Haplak have that pure code
+may not use. `src/pure/mod.rs` switches those checks on, for itself and everything below it.
 
 ## `/etc/haplak/haplak-mux/config.json`: haplak-mux
 

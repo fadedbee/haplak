@@ -3,12 +3,12 @@
 //! the plan, and `rust` prints the `Tx` calls that do the query.
 
 use super::{Console, ShownRows};
-use crate::core::console::{json_key, literal_key, passes, rows_text, shown, table, value_text, withheld};
-use crate::core::envelope::{EntryRange, KeyRange};
-use crate::core::fields::{FieldDef, IndexInfo, Shape};
-use crate::core::key::{decode_key, Key};
-use crate::core::query_rust::{rust, RustModel};
-use crate::core::store::{Row, Snapshot};
+use crate::pure::console::{json_key, literal_key, passes, rows_text, shown, table, value_text, withheld};
+use crate::pure::envelope::{EntryRange, KeyRange};
+use crate::pure::fields::{FieldDef, IndexInfo, Shape};
+use crate::pure::key::{decode_key, Key};
+use crate::pure::query_rust::{rust, RustModel};
+use crate::pure::store::{Row, Snapshot};
 use crate::model::ModelCodec;
 use crate::query::{index_keys, key_range_of_keys};
 use haplak_db_query::{self as q, Access, Count, Dialect, Expr, FieldRef, JoinBy, KeyRef, OrderPlan, Plan, Projection, QueryError, Value as QValue};
@@ -376,7 +376,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
             (Shape::Option(inner), v) => (*inner, v),
             other => other,
         };
-        let key = json_key(&shape, &value).map(Key).ok_or_else(|| format!("{} can't be joined on: it is a {}", join.from.text(), crate::core::console::shape_text(&shape)))?;
+        let key = json_key(&shape, &value).map(Key).ok_or_else(|| format!("{} can't be joined on: it is a {}", join.from.text(), crate::pure::console::shape_text(&shape)))?;
         let pks = match &join.by {
             JoinBy::Get => vec![key],
             JoinBy::AllBy(index) => self.snapshot.index_scan_first(target.id, index, &KeyRange::only(&key).into(), usize::MAX).into_iter().map(|(_, pk)| pk).collect(),
@@ -478,7 +478,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
                         let mut keys = Vec::new();
                         for item in items {
                             let (shape, value) = self.field(planned, &row, &item.field)?;
-                            keys.push(json_key(&shape, &value).ok_or_else(|| format!("{} can't be sorted by: it is a {}", item.field.text(), crate::core::console::shape_text(&shape)))?);
+                            keys.push(json_key(&shape, &value).ok_or_else(|| format!("{} can't be sorted by: it is a {}", item.field.text(), crate::pure::console::shape_text(&shape)))?);
                         }
                         keyed.push((keys, row));
                     }
@@ -818,7 +818,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
                 let mut lines: Vec<Vec<String>> = vec![Vec::new(); rows.len()];
                 for (m, d) in planned.models.iter().enumerate() {
                     let mut names: Vec<String> = Vec::new();
-                    let each: Vec<Vec<crate::core::console::Shown>> = rows.iter().map(|r| shown(&d.codec.fields, &r[m].json, self.show_hidden)).collect();
+                    let each: Vec<Vec<crate::pure::console::Shown>> = rows.iter().map(|r| shown(&d.codec.fields, &r[m].json, self.show_hidden)).collect();
                     for f in each.iter().flatten() {
                         if !names.contains(&f.name) {
                             names.push(f.name.clone());

@@ -1,8 +1,8 @@
 //! Placing an order: one transaction that turns a basket into an order,
 //! and queues its confirmation email.
 
-use crate::core::checkout::Item;
-use crate::models::{Basket, BasketLine, Order};
+use crate::pure::checkout::Item;
+use crate::pure::models::{Basket, BasketLine, Order};
 use haplak::auth::User;
 use haplak::db::{AgreedTime, Database, Error, Freshness, Id, Ref, Tx};
 use haplak::mail::Mail;

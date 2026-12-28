@@ -1,8 +1,8 @@
 //! `haplak package`: builds the app (or haplak-mux) as a static Linux binary for each kind
 //! of host its `deploy.json` names, and writes a `.deb` of it into `target/haplak/` (the
-//! files from [`crate::core::package`]). It never installs anything itself.
+//! files from [`crate::pure::package`]). It never installs anything itself.
 
-use crate::core::package::{self, ZigbuildCheck, zigbuild_problem};
+use crate::pure::package::{self, ZigbuildCheck, zigbuild_problem};
 use haplak_config::{DeployConfig, debian_arch};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,9 +29,9 @@ pub fn package(req: &Request) -> Result<Vec<(String, PathBuf)>, String> {
     let cargo_toml = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e} (run this in the app's directory, or give --dir)", manifest.display()))?;
     let app = match req.app {
         Some(a) => a.to_string(),
-        None => crate::core::deploy::app_name(&cargo_toml).ok_or_else(|| format!("{}: no package or binary name (give --app)", manifest.display()))?,
+        None => crate::pure::deploy::app_name(&cargo_toml).ok_or_else(|| format!("{}: no package or binary name (give --app)", manifest.display()))?,
     };
-    let kind = crate::core::deploy::dir_name(req.staging);
+    let kind = crate::pure::deploy::dir_name(req.staging);
     let deploy_json = req.dir.join("deploy").join(kind).join("deploy.json");
     let text = std::fs::read_to_string(&deploy_json).map_err(|e| format!("{}: {e} (run haplak deploy init{} first)", deploy_json.display(), if req.staging { " --staging" } else { "" }))?;
     let deploy: DeployConfig = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", deploy_json.display()))?;
@@ -160,4 +160,131 @@ fn build_mux(dir: &Path, target: &str) -> Result<(Vec<u8>, String), String> {
     write("main.rs", "fn main() {\n    haplak_mux::cli::main()\n}\n")?;
     let binary = build(&crate_dir, target, &[])?;
     Ok((read(&binary)?, mux_version(dir)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pure::deb::{self, Control, Entry};
+    use crate::pure::package::{MUX_POSTINST, MUX_POSTRM, MUX_PRERM, POSTINST, POSTRM, PRERM};
+
+    #[test]
+    fn scripts_are_shell() {
+        let scripts = [POSTINST, PRERM, POSTRM, MUX_POSTINST, MUX_PRERM, MUX_POSTRM];
+        for text in scripts {
+            let filled = text
+                .replace("{{package}}", "shop")
+                .replace("{{form}}", "mux");
+            let out = std::process::Command::new("sh")
+                .args(["-n", "-c", &filled])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{filled}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// postinst's reader of the ports a route claims, run on a route as `shop route` writes it.
+    #[test]
+    fn postinst_finds_the_claimed_ports() {
+        let line = POSTINST
+            .lines()
+            .find(|l| l.starts_with("claimed() {"))
+            .expect("postinst's claimed()");
+        let dir = std::env::temp_dir().join(format!("haplak-cli-claimed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |route: &serde_json::Value| {
+            std::fs::write(
+                dir.join("route.json"),
+                serde_json::to_string_pretty(route).unwrap(),
+            )
+            .unwrap();
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("{line}\nclaimed {}", dir.join("route.json").display()),
+                ])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let route = serde_json::json!({"package": "mail", "form": "mux", "zone": "mail.example", "port_base": 30000, "http": "127.0.0.1:30001",
+            "peers": ["192.0.2.10"], "ports": {"25": "127.0.0.1:30004", "587": "127.0.0.1:30005"}});
+        assert_eq!(read(&route), "25\n587\n");
+        let mut plain = route.clone();
+        plain.as_object_mut().unwrap().remove("ports");
+        assert_eq!(read(&plain), "", "none claimed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// dpkg-deb agrees, where it's installed.
+    #[test]
+    fn dpkg_deb_reads_it() {
+        if std::process::Command::new("dpkg-deb")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: no dpkg-deb");
+            return;
+        }
+        let control = Control {
+            package: "shop".into(),
+            version: "0.1.0".into(),
+            arch: "amd64".into(),
+            maintainer: "Shop's makers <ops@shop.example>".into(),
+            description: "shop, one node of its cluster\nA Haplak app.".into(),
+            depends: vec!["haplak-mux".into()],
+        };
+        let files = [
+            Entry::new("usr/bin/shop", 0o755, b"#!/bin/sh\necho shop\n".to_vec()),
+            Entry::new(
+                "usr/lib/systemd/system/shop.service",
+                0o644,
+                b"[Unit]\n".to_vec(),
+            ),
+        ];
+        let path = std::env::temp_dir().join(format!("haplak-deb-{}.deb", std::process::id()));
+        std::fs::write(
+            &path,
+            deb::deb(
+                &control,
+                &[("postinst", "#!/bin/sh\nexit 0\n".into())],
+                &files,
+            ),
+        )
+        .unwrap();
+        let run = |arg: &str| {
+            let o = std::process::Command::new("dpkg-deb")
+                .arg(arg)
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "dpkg-deb {arg}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        };
+        let info = run("--info");
+        assert!(
+            info.contains("Package: shop")
+                && info.contains("Depends: haplak-mux")
+                && info.contains("postinst"),
+            "{info}"
+        );
+        let contents = run("--contents");
+        assert!(
+            contents.contains("-rwxr-xr-x root/root") && contents.contains("./usr/bin/shop"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("./usr/lib/systemd/system/shop.service"),
+            "{contents}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }

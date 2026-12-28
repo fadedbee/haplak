@@ -3,7 +3,7 @@
 
 mod common;
 
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{Blob, Database, DbConfig, FieldsDef, Model, Models, Shape, TimeSource};
 use common::{free_port, single_node, temp_dir};
 use serde::{Deserialize, Serialize};

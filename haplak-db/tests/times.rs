@@ -4,7 +4,7 @@
 mod common;
 
 use common::{replay_log, single_node, stop_node, temp_dir, three};
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{AgreedTime, ClusterTime, Database, DbConfig, Envelope, Error, Freshness, IndexKey, KeyRange, Models, Outcome, Stamps, ToKey, Value, Write};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -127,7 +127,7 @@ fn every_node_fills_in_the_same_times() {
     let replayed = replay_log(dbs[0].node());
     let snap = dbs[0].snapshot().unwrap();
     for m in [1, 2] {
-        let rows = |s: &dyn Fn() -> Vec<(haplak_db::Key, haplak_db::core::store::Row)>| s().into_iter().map(|(k, r)| (k, r.value)).collect::<Vec<_>>();
+        let rows = |s: &dyn Fn() -> Vec<(haplak_db::Key, haplak_db::pure::store::Row)>| s().into_iter().map(|(k, r)| (k, r.value)).collect::<Vec<_>>();
         assert_eq!(rows(&|| replayed.scan(m, &KeyRange::all())), rows(&|| snap.scan(m, &KeyRange::all())));
     }
     drop(snap);

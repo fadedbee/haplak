@@ -7,10 +7,10 @@
 //! - **A reset** goes to it once it is confirmed, and never to the login address.
 
 use crate::auth::{Auth, Refused};
-use crate::core::checks::parse_email;
-use crate::core::models::{Recovery, User};
-use crate::core::paths;
-use crate::core::tokens::{address_tag, recovery_token};
+use crate::pure::checks::parse_email;
+use crate::pure::models::{Recovery, User};
+use crate::pure::paths;
+use crate::pure::tokens::{address_tag, recovery_token};
 use crate::email::ConfirmMail;
 use haplak_db::{Committed, Error, Freshness, Id, Ref};
 use haplak_mail::Mail;

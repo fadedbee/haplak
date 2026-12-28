@@ -1,9 +1,9 @@
 //! The live pages open on a node, which it can tell to leave ("abandon ship"): as it stops, or
 //! while it can't serve, so that they carry on at another node.
 
-use crate::core::figures::{Figures, Snapshot};
-use crate::core::leave::Leave;
-use crate::core::rehome::Rehome;
+use crate::pure::figures::{Figures, Snapshot};
+use crate::pure::leave::Leave;
+use crate::pure::rehome::Rehome;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -38,7 +38,7 @@ struct Inner {
     /// The nodes pages told to leave are sent to first.
     go: Mutex<Vec<String>>,
     /// Round trips, and sockets that came back, for `/metrics`.
-    figures: Arc<Figures>,
+    figures: Arc<Mutex<Figures>>,
 }
 
 impl Default for OpenPages {
@@ -116,13 +116,13 @@ impl OpenPages {
 
     /// What has been counted about the pages' sockets, for `/metrics`: the round trips this
     /// node's pings measure, and the sockets that came back after their page lost one (see
-    /// [`crate::core::figures`]).
+    /// [`crate::pure::figures`]).
     pub fn figures(&self) -> Snapshot {
-        self.inner.figures.snapshot()
+        self.inner.figures.lock().expect("figures lock").snapshot()
     }
 
     /// Where the sockets count, for [`figures`](Self::figures).
-    pub(crate) fn counts(&self) -> &Arc<Figures> {
+    pub(crate) fn counts(&self) -> &Arc<Mutex<Figures>> {
         &self.inner.figures
     }
 

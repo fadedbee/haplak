@@ -5,7 +5,7 @@
 mod schema;
 
 use haplak_db::console::Console;
-use haplak_db::core::console::parse;
+use haplak_db::pure::console::parse;
 use haplak_db::{
     query, refused, AgreedTime, ClusterTime, Committed, Database, Date, DbConfig, Error, Event, ExternalTime, Freshness, Id, Models, Ref, Tx, ViewEvent,
 };
@@ -816,7 +816,7 @@ fn looking(db: &Database, dump_to: &std::path::Path) -> R<()> {
     // ANCHOR_END: console
 
     // ANCHOR: raw
-    use haplak_db::core::store::Snapshot;
+    use haplak_db::pure::store::Snapshot;
     use haplak_db::{IndexKey, Model, Outcome, RawTx, ToKey, Value};
     let snap = db.snapshot()?;
     let row = snap.get(Member::TABLE_ID, &1u64.to_key()).expect("Ann's row");
@@ -844,20 +844,16 @@ fn looking(db: &Database, dump_to: &std::path::Path) -> R<()> {
     Ok(())
 }
 
-/// Not run: what to do when a write's outcome isn't known in time.
+/// Not run: what to say when a write fails, the majority being gone.
 #[allow(dead_code)]
-fn unknown_outcome(db: &Database) -> R<()> {
-    // ANCHOR: outcome
-    match db.write(|tx| tx.put(Branch { code: "HUL".into(), name: "Hull Central".into(), opened_on: date("1901-01-01"), town: "Hull".into() })) {
-        Err(Error::OutcomeUnknown { key }) => {
-            // It may still commit: ask again later, rather than writing it twice.
-            let later = db.outcome(&key)?;
-            println!("{key}: {later:?}");
-        }
-        other => {
-            other?;
-        }
-    }
-    // ANCHOR_END: outcome
-    Ok(())
+fn majority_gone(db: &Database) -> Option<&'static str> {
+    // ANCHOR: majority
+    let hull = Branch { code: "HUL".into(), name: "Hull Central".into(), opened_on: date("1901-01-01"), town: "Hull".into() };
+    let problem = match db.write(|tx| tx.insert(hull.clone())) {
+        Ok(_) => None,
+        Err(Error::OutcomeUnknown { .. }) => Some("It may have been saved. Look before you try again."),
+        Err(_) => Some("It wasn't saved. Try again in a moment."),
+    };
+    // ANCHOR_END: majority
+    problem
 }

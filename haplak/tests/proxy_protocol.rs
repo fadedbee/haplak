@@ -6,7 +6,7 @@ use haplak::axum::Router;
 use haplak::axum::extract::Request;
 use haplak::axum::routing::get;
 use haplak::db::Models;
-use haplak_config::core::proxy;
+use haplak_config::pure::proxy;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;

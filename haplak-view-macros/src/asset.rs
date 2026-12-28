@@ -57,7 +57,7 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Where `name`, with `body`, is served: as haplak-view's
-/// `core::asset::fingerprinted`, which this must match.
+/// `pure::asset::fingerprinted`, which this must match.
 pub fn href(name: &str, body: &[u8]) -> String {
     let hash: String = Sha256::digest(body)[..6].iter().map(|b| format!("{b:02x}")).collect();
     let (dir, file) = match name.rfind('/') {

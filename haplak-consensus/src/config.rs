@@ -2,9 +2,9 @@
 //! built from command-line arguments (via clap), or constructed directly by a
 //! program embedding the library.
 
-use crate::core::node::CoreParams;
-use crate::core::params::Timing;
-use crate::core::types::{valid_cluster_size, NodeId};
+use crate::pure::node::CoreParams;
+use crate::pure::params::Timing;
+use crate::pure::types::{valid_cluster_size, NodeId};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -276,9 +276,9 @@ impl Default for CompactionConfig {
 }
 
 impl CompactionConfig {
-    /// The tail to keep, for [`crate::core::compaction::choose_base`].
-    pub fn keep(&self) -> crate::core::compaction::Keep {
-        crate::core::compaction::Keep {
+    /// The tail to keep, for [`crate::pure::compaction::choose_base`].
+    pub fn keep(&self) -> crate::pure::compaction::Keep {
+        crate::pure::compaction::Keep {
             slots: self.keep_slots,
             ms: self.keep_minutes.saturating_mul(60_000),
             bytes: self.keep_bytes,

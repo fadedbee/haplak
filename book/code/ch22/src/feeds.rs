@@ -2,8 +2,8 @@
 //! and an Atom feed of its newest products.
 
 use crate::App;
-use crate::core::paths;
-use crate::models::{Product, ProductIndex};
+use crate::pure::models::{Product, ProductIndex};
+use crate::pure::paths;
 use haplak::axum::Router;
 use haplak::axum::extract::State;
 use haplak::axum::http::{HeaderMap, StatusCode, header};

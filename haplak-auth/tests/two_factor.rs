@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use haplak_auth::core::totp;
+use haplak_auth::pure::totp;
 use haplak_auth::{AuthConfig, UserAction};
 use haplak_db::Freshness;
 
@@ -124,9 +124,9 @@ async fn a_password_reset_leaves_it_on() {
     let secret = apps[0].auth.begin_two_factor(None, &bob, "correct horse").await.unwrap();
     apps[0].auth.confirm_two_factor(&bob, &totp::code(&secret, now_step()), None).await.unwrap();
     // A reset link, as one emailed would be.
-    let signer = haplak_view::core::token::Signer::new(SECRET);
+    let signer = haplak_view::pure::token::Signer::new(SECRET);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-    let token = haplak_auth::core::tokens::reset_token(&signer, bob.id, &user(&apps[1], "bob").password_hash, now);
+    let token = haplak_auth::pure::tokens::reset_token(&signer, bob.id, &user(&apps[1], "bob").password_hash, now);
     let r = post(n[1], "/reset", &[("token", &token), ("password", "second horse"), ("confirm", "second horse")]).await;
     assert_eq!(r.location(), Some("/login/code"), "the new password, and still a code");
     let _ = std::fs::remove_dir_all(dir);

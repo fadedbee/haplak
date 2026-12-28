@@ -5,14 +5,14 @@
 //! and [`crate::links`]; codes from an authenticator app in `two_factor` (with the `totp`
 //! feature).
 
-use crate::core::budget::Budget;
-use crate::core::checks::{check_password, parse_email, parse_username};
-use crate::core::lockout::Lockout;
-use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, PasswordLinkIndex, Recovery, SETTINGS_ID, TwoFactor, User, UserIndex};
-use crate::core::paths;
+use crate::pure::budget::Budget;
+use crate::pure::checks::{check_password, parse_email, parse_username};
+use crate::pure::lockout::Lockout;
+use crate::pure::models::{AuthSettings, InviteUsed, PasswordLink, PasswordLinkIndex, Recovery, SETTINGS_ID, TwoFactor, User, UserIndex};
+use crate::pure::paths;
 use crate::hash::{hash_password, verify_password};
 use haplak_db::{ClusterTime, Committed, Database, Error, Freshness, Id, Model, Ref, Tx};
-use haplak_view::core::token::Signer;
+use haplak_view::pure::token::Signer;
 use haplak_view::{I18n, Message, Network, Rate, Refusal, Session, SessionCookie, msg};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};

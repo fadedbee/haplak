@@ -5,10 +5,10 @@
 //! browser would show.  It follows live navigation; a full redirect is
 //! reported, not followed.
 
-use crate::core::client::ClientTree;
+use crate::pure::client::ClientTree;
 use base64::Engine;
-use crate::core::params::encode;
-use crate::core::protocol::{ChanMsg, SERIALIZER_VSN};
+use crate::pure::params::encode;
+use crate::pure::protocol::{ChanMsg, SERIALIZER_VSN};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -191,7 +191,7 @@ impl LiveClient {
     /// socket's address, as the page's script sends them, for the node's figures
     /// ([`OpenPages::figures`](crate::OpenPages::figures)).
     pub async fn connect_back(addr: SocketAddr, path: &str, cookie: Option<&str>, moved: Option<(&str, &str, Option<&str>)>, why: &str, tries: u64) -> Result<LiveClient, String> {
-        let query = format!("&{}={}&{}={tries}", crate::core::figures::MOVED_PARAM, encode(why), crate::core::figures::TRIES_PARAM);
+        let query = format!("&{}={}&{}={tries}", crate::pure::figures::MOVED_PARAM, encode(why), crate::pure::figures::TRIES_PARAM);
         Self::open(addr, path, cookie, moved.map(|(page, here, ticket)| Moved { page, here, ticket }), &query).await
     }
 
@@ -229,7 +229,7 @@ impl LiveClient {
                 h.insert("Host", parse(m.here.to_string())?);
                 if let Some(ticket) = m.ticket {
                     let bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket);
-                    h.insert("Sec-WebSocket-Protocol", parse(format!("{}, {}{bearer}", crate::core::rehome::PROTOCOL, crate::core::rehome::BEARER_PREFIX))?);
+                    h.insert("Sec-WebSocket-Protocol", parse(format!("{}, {}{bearer}", crate::pure::rehome::PROTOCOL, crate::pure::rehome::BEARER_PREFIX))?);
                 }
             }
         }
@@ -558,7 +558,7 @@ impl LiveClient {
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let m = self.recv(left).await?;
-            if m.topic == crate::core::leave::TOPIC && m.event == crate::core::leave::EVENT {
+            if m.topic == crate::pure::leave::TOPIC && m.event == crate::pure::leave::EVENT {
                 let why = m.payload["reason"].as_str().unwrap_or("").to_string();
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 return match self.recv(left).await {
@@ -633,8 +633,8 @@ impl LiveClient {
     pub async fn send_chunk(&mut self, entry_ref: &str, join_ref: &str, data: &[u8]) -> Result<(), String> {
         let topic = format!("lvu:{entry_ref}");
         let r = self.take_ref();
-        let push = crate::core::upload::BinaryPush { join_ref: join_ref.into(), msg_ref: r.clone(), topic: topic.clone(), event: "chunk".into(), payload: data.to_vec() };
-        self.ws.send(Message::Binary(crate::core::upload::encode_binary(&push).into())).await.map_err(|e| e.to_string())?;
+        let push = crate::pure::upload::BinaryPush { join_ref: join_ref.into(), msg_ref: r.clone(), topic: topic.clone(), event: "chunk".into(), payload: data.to_vec() };
+        self.ws.send(Message::Binary(crate::pure::upload::encode_binary(&push).into())).await.map_err(|e| e.to_string())?;
         loop {
             let m = self.recv(TIMEOUT).await?;
             if m.topic == topic && m.msg_ref.as_deref() == Some(r.as_str()) {

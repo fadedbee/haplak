@@ -1,7 +1,7 @@
 //! #[derive(Template)] on real template files (templates/tests/).
 
-use haplak_view::core::client::ClientTree;
-use haplak_view::core::rendered::diff;
+use haplak_view::pure::client::ClientTree;
+use haplak_view::pure::rendered::diff;
 use haplak_view::{Flash, Forms, Lang, Message, Params, Rendered, Template};
 
 #[derive(Template)]

@@ -1,7 +1,7 @@
 //! `haplak new`: a new app, written from an embedded starter.
 
-use crate::core::names::Names;
-use crate::core::rename::{Haplak, dependency, rename, starter_names};
+use crate::pure::names::Names;
+use crate::pure::rename::{Haplak, dependency, rename, starter_names};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 

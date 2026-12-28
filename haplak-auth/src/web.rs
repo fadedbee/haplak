@@ -26,8 +26,8 @@
 
 use crate::admin::UserAction;
 use crate::auth::{Auth, HasAuth, Login, Refused, Registration};
-use crate::core::models::User;
-use crate::core::paths;
+use crate::pure::models::User;
+use crate::pure::paths;
 use axum::Router;
 use axum::extract::{Form, State};
 use axum::http::{Extensions, HeaderMap};

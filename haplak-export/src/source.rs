@@ -2,9 +2,9 @@
 //! the decided log with what committed. Either from a running [`Database`], or from a
 //! stopped node's files, read without changing anything.
 
-use crate::core::columns::Blobs;
+use crate::pure::columns::Blobs;
 use crate::Error;
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{Database, RedbSnapshot};
 use haplak_consensus::Commitment;
 use std::collections::BTreeMap;

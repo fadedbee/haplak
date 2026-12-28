@@ -14,7 +14,7 @@
 
 use crate::admin::UserAction;
 use crate::auth::HasAuth;
-use crate::core::paths;
+use crate::pure::paths;
 use crate::live::{check_new_user, check_registration, form_with_problem, problem_message};
 use crate::{Refused, Registration};
 use haplak_view::{Form, LiveContext, LiveView, Params, Refusal, Rendered, Template, msg};

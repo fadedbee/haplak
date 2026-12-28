@@ -11,12 +11,12 @@
 //! node.shutdown().unwrap();
 //! ```
 //!
-//! The protocol itself lives in [`core`], which is free of IO and time, and
+//! The protocol itself lives in [`pure`], which is free of IO and time, and
 //! is shared by the real runtime ([`runtime`]) and the simulator ([`sim`]).
 
 pub mod client;
 pub mod config;
-pub mod core;
+pub mod pure;
 pub mod disk;
 #[cfg(feature = "dns")]
 pub mod dns;
@@ -30,15 +30,15 @@ pub mod snapshots;
 pub mod storage;
 
 pub use config::{CompactionConfig, NodeConfig, Peer, BlobsConfig};
-pub use core::params::Timing;
-pub use core::types::{CmdId, Entry, NodeId, Slot};
-pub use core::base::Base;
-pub use core::log::Log;
-pub use core::blob::{Commitment, Item};
+pub use pure::params::Timing;
+pub use pure::types::{CmdId, Entry, NodeId, Slot};
+pub use pure::base::Base;
+pub use pure::log::Log;
+pub use pure::blob::{Commitment, Item};
 pub use blobs::{Content, ItemState, Blobs, BlobCounts, BlobReader};
-pub use core::txt::TxtRecord;
+pub use pure::txt::TxtRecord;
 #[cfg(feature = "dns")]
-pub use core::dns::records::{AppData, AppRecord};
-pub use core::digest::Verdict;
+pub use pure::dns::records::{AppData, AppRecord};
+pub use pure::digest::Verdict;
 pub use runtime::{spawn, DigestHandle, Feed, Incoming, LogEvent, NodeHandle, NodeStatus, PeerStatus, SnapshotProgress, SnapshotStatus, Status, SubmitResult, TxtHandle};
 pub use snapshots::SnapshotSource;

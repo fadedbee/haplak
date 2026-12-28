@@ -83,7 +83,7 @@ the others carry on serving.
 | `haplak-tls` | Let's Encrypt certificates for each node, validated through the cluster's DNS |
 | `haplak-message` | A translatable message, shared by the database and the pages |
 | `haplak-config` | Every node's config file, for a cluster on one machine or on many |
-| `haplak-cli` | The creator: `haplak new`, `haplak deploy init` and `haplak package` |
+| `haplak-cli` | The creator: `haplak new`, `haplak check-pure`, `haplak deploy init` and `haplak package` |
 | `haplak-mux` | Many apps on one host: forwards ports 443, 80 and 53 to each by name, decrypting nothing |
 | `haplak-smtp`, `haplak-imap`, `haplak-pop3`, `haplak-jmap` | Mail protocols, for apps that are mail servers, with storage left to the app |
 | `haplak-demo` | The smallest app on Haplak, and a check of a real local cluster |

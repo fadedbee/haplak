@@ -4,12 +4,12 @@
 //! is decrypted; no certificate or key is held here.
 
 use crate::config::MuxConfig;
-use crate::core::sniff::{self, Sniff};
-use crate::core::table::Table;
-use crate::core::dns;
+use crate::pure::sniff::{self, Sniff};
+use crate::pure::table::Table;
+use crate::pure::dns;
 use crate::listeners::Listeners;
 use haplak_config::RouteConfig;
-use haplak_config::core::proxy;
+use haplak_config::pure::proxy;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};

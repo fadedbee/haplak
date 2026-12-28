@@ -4,10 +4,10 @@
 mod common;
 
 use common::{free_port, single_node, temp_dir, Rng};
-use haplak_db::core::memstore::MemStore;
-use haplak_db::core::store::{Snapshot, Store};
+use haplak_db::pure::memstore::MemStore;
+use haplak_db::pure::store::{Snapshot, Store};
 use haplak_db::store_redb::{RedbSnapshot, RedbStore};
-use haplak_db::core::envelope::End;
+use haplak_db::pure::envelope::End;
 use haplak_db::{apply, Database, DbConfig, EntryRange, Error, Event, Freshness, IndexKey, Key, KeyRange, Models, RawTx, Schema, ToKey, Value};
 use redb::backends::InMemoryBackend;
 use serde::{Deserialize, Serialize};

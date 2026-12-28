@@ -9,30 +9,30 @@
 //! are pushed as `diff` messages.
 
 use crate::asset::Assets;
-use crate::core::error::{Panic, Report, status_message, wants_page};
+use crate::pure::error::{Panic, Report, status_message, wants_page};
 use crate::error::{ErrorReporter, JournalReporter};
 use crate::panic::catching;
 use axum::body::HttpBody;
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::{self, Next};
-use crate::core::flash::Flash;
-use crate::core::html::escape;
-use crate::core::params::Params;
-use crate::core::protocol::{ChanMsg, SERIALIZER_VSN};
-use crate::core::rendered::{self, Rendered};
-use crate::core::rate::Rate;
+use crate::pure::flash::Flash;
+use crate::pure::html::escape;
+use crate::pure::params::Params;
+use crate::pure::protocol::{ChanMsg, SERIALIZER_VSN};
+use crate::pure::rendered::{self, Rendered};
+use crate::pure::rate::Rate;
 use crate::rate::{Limits, RateLimit};
-use crate::core::route::{Pattern, path_and_query};
-use crate::core::token::{DEFAULT_MAX_AGE_SECS, Signer};
-use crate::core::upload::{decode_binary, EntryMeta, EntryState};
-use crate::core::i18n::{I18n, Lang};
+use crate::pure::route::{Pattern, path_and_query};
+use crate::pure::token::{DEFAULT_MAX_AGE_SECS, Signer};
+use crate::pure::upload::{decode_binary, EntryMeta, EntryState};
+use crate::pure::i18n::{I18n, Lang};
 use crate::upload::{UploadChanged, UploadRef, UploadWriter, io_problem};
 use haplak_message::Message;
 use crate::live_view::{AnyView, Factory, Letter, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
 use crate::session_cookie::SessionCookie;
-use crate::core::figures::{self, By};
-use crate::core::leave;
-use crate::core::rehome;
+use crate::pure::figures::{self, By};
+use crate::pure::leave;
+use crate::pure::rehome;
 use crate::pages::OpenPages;
 use axum::Router;
 use axum::extract::ConnectInfo;
@@ -192,7 +192,7 @@ impl<S: Send + Sync + 'static> LiveSession<S> {
 
     /// Limits every event in this session's views to `rates` (all must
     /// allow it), per logged-in user (else per network; see
-    /// [`crate::core::rate`]).  Over one, an event is dropped and the view
+    /// [`crate::pure::rate`]).  Over one, an event is dropped and the view
     /// shows an error flash saying how long to wait.  A view limits a
     /// costly action further with [`LiveContext::rate_limited`].  Typing
     /// into a form sends an event per change, so allow for that:
@@ -516,10 +516,10 @@ struct Conn {
     /// The page's host: the `Host`, or for a socket that moved here, its page's (the `Origin`'s),
     /// so that links made from it name the page's name, not the node's.
     host: Option<String>,
-    /// Whether it arrived at a name other than its page's, with a ticket (`core::rehome`).
+    /// Whether it arrived at a name other than its page's, with a ticket (`pure::rehome`).
     moved: bool,
     /// Why it came back after its page lost a socket, at which name, and in how many attempts,
-    /// as the page says (`core::figures`).
+    /// as the page says (`pure::figures`).
     came_back: Option<(figures::Why, By, u64)>,
 }
 
@@ -567,7 +567,7 @@ pub(crate) fn random_id() -> String {
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    crate::core::cookie::find(headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()), name)
+    crate::pure::cookie::find(headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()), name)
 }
 
 fn location(path: &str, query: &str) -> String {
@@ -847,7 +847,10 @@ impl<S: Send + Sync + 'static> Live<S> {
         let _open = Open::new(self.pages.counter());
         let counts = self.pages.counts().clone();
         if let Some((why, by, tries)) = conn.came_back {
-            counts.came_back(why, by, tries);
+            counts
+                .lock()
+                .expect("figures lock")
+                .came_back(why, by, tries);
         }
         // Told to leave, the page is sent why, at its moment in the spread, and the socket closed.
         let (number, mut leave) = self.pages.opened();
@@ -900,7 +903,10 @@ impl<S: Send + Sync + 'static> Live<S> {
                     if let Some((n, at)) = pinged
                         && p.as_ref() == n.to_be_bytes()
                     {
-                        counts.round_trip(at.elapsed());
+                        counts
+                            .lock()
+                            .expect("figures lock")
+                            .round_trip(at.elapsed());
                         pinged = None;
                     }
                     continue;
@@ -989,7 +995,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         };
         let len = push.payload.len() as u64;
         if f.received + len > f.max || f.received + len > f.size {
-            f.fail(Message::new("view-upload-too-large").arg("size", crate::core::upload::size(f.max.min(f.size))));
+            f.fail(Message::new("view-upload-too-large").arg("size", crate::pure::upload::size(f.max.min(f.size))));
             return vec![msg.reply(false, json!({"reason": "too_large"}))];
         }
         let Some(mut w) = f.writer.take() else {
@@ -1277,7 +1283,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         ctx.client = conn.client;
         ctx.host = conn.host.clone();
         ctx.limits = Some(self.limits.clone());
-        ctx.who = crate::core::rate::Who::of((self.who)(&conn.session), conn.client.map(|a| a.ip()));
+        ctx.who = crate::pure::rate::Who::of((self.who)(&conn.session), conn.client.map(|a| a.ip()));
         let join_refused = |r: Refusal| match r {
             Refusal::Redirect(to) => refuse(json!({"redirect": {"to": to}})),
             Refusal::Status(_, m) => refuse(json!({"reason": conn.lang.t(&m)})),

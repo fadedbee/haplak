@@ -584,7 +584,7 @@ async fn a_socket_at_another_name_brings_its_session_in_a_ticket() {
 /// why (as the page says) and by the name it came back at; and the round trips its pings time.
 #[tokio::test]
 async fn sockets_that_come_back_are_counted_and_their_round_trips_timed() {
-    use haplak_view::core::figures::{By, Why};
+    use haplak_view::pure::figures::{By, Why};
     let live = Live::new(Arc::new(Demo::default()), SECRET).session_cookie(sessions()).live_session(LiveSession::new("public").live::<Where>("/where"));
     live.pages().set_rehome(Rehome { live: Some("live.shop.example".into()), names: vec!["shop.example".into()], ..Rehome::default() });
     let pages = live.pages().clone();

@@ -4,8 +4,8 @@
 use super::unavailable;
 use crate::App;
 use crate::admin::is_admin;
-use crate::core::paths;
-use crate::models::Stock;
+use crate::pure::models::Stock;
+use crate::pure::paths;
 use haplak::prelude::*;
 use haplak::view::Message;
 use std::any::Any;

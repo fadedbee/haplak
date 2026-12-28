@@ -5,7 +5,7 @@
 //! change.
 
 use crate::auth::Auth;
-use crate::core::models::{Recovery, User};
+use crate::pure::models::{Recovery, User};
 use haplak_db::{Error, Id, Tx};
 use haplak_mail::Mail;
 use haplak_view::{Lang, TextTemplate, msg};

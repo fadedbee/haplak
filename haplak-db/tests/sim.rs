@@ -15,6 +15,8 @@
 //! - every node's store is identical after every slot (and so are their state digests);
 //! - every node that applies a command reaches the same outcome for it;
 //! - no attempt commits twice;
+//! - no attempt commits after the time until which it counts, nor (one whose client gave up)
+//!   once anything begun after that time has been applied;
 //! - every committed transaction is serialisable: run alone at its position in the log, it
 //!   does exactly what it did;
 //! - the nodes' final stores equal a fresh replay of the decided log, with exact indexes
@@ -25,13 +27,13 @@
 
 mod common;
 
-use haplak_db::core::memstore::MemStore;
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::memstore::MemStore;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{apply, apply_command, skip, Envelope, Outcome};
 use common::{contents, event_times, run as run_program, schema, Op, EPOCH_MS, USER};
-use haplak_consensus::core::dedupe::Dup;
-use haplak_consensus::core::node::Submitted;
-use haplak_consensus::core::rng::Rng;
+use haplak_consensus::pure::dedupe::Dup;
+use haplak_consensus::pure::node::Submitted;
+use haplak_consensus::pure::rng::Rng;
 use haplak_consensus::sim::harness::{App, Harness};
 use haplak_consensus::sim::{Schedule, SimConfig, SimReport, CLIENT_START_MS, CLIENT_STOP_MS, NODES};
 use haplak_consensus::{Entry, Slot};
@@ -41,6 +43,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 const CLIENTS: usize = 6;
 /// A client resubmits its attempt if it has waited this long.
 const RESUBMIT_MS: u64 = 3_000;
+/// Most attempts count for this long after they're first submitted, and one in four for less,
+/// down to a few round trips, so that some are decided too late.
+const COUNTS_MS: u64 = 3_000;
+const COUNTS_LESS_MS: std::ops::Range<u64> = 20..500;
+/// How far apart the nodes' ideas of the cluster's time may be.
+const CLOCKS_MS: u64 = 1_000;
 /// A client gives up a call after this many conflicts.
 const MAX_CONFLICTS: u32 = 50;
 
@@ -89,6 +97,11 @@ struct Stats {
     calls: u64,
     committed: u64,
     conflicts: u64,
+    /// Attempts decided too late, and those their clients stopped waiting for.
+    expired: u64,
+    given_up: u64,
+    /// Those given up on that had committed, or did later.
+    given_up_that_committed: u64,
     unique: u64,
     refused: u64,
     rechecks: u64,
@@ -117,6 +130,12 @@ struct Db {
     outcomes: BTreeMap<String, (Slot, Outcome)>,
     /// The program behind each attempt key, for the serialisability check.
     programs: BTreeMap<String, Vec<Op>>,
+    /// Until when each attempt counts, and when it was first submitted, by its node's clock.
+    counts: BTreeMap<String, (u64, u64)>,
+    /// Attempts whose clients gave up on them.
+    given_up: BTreeSet<String>,
+    /// The latest time at which any attempt applied so far (at some node) was submitted.
+    newest: u64,
     /// The store's state hash after each slot, as the first node to apply it found.
     states: BTreeMap<Slot, u64>,
     /// Attempts that committed, and where.
@@ -141,6 +160,9 @@ impl Db {
                 .collect(),
             outcomes: BTreeMap::new(),
             programs: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            given_up: BTreeSet::new(),
+            newest: 0,
             states: BTreeMap::new(),
             committed: BTreeMap::new(),
             stats: Stats::default(),
@@ -166,7 +188,16 @@ impl Db {
             }
         }
         self.next_slot[i] = slot + 1;
+        let newest_before = self.newest;
         for (key, outcome) in found {
+            let (until, submitted) = self.counts[&key];
+            self.newest = self.newest.max(submitted);
+            if outcome == Outcome::Committed && time > until {
+                h.problem(format!("{key} committed at {time}, but counted until {until}"));
+            }
+            if outcome == Outcome::Committed && !self.outcomes.contains_key(&key) && newest_before > until + CLOCKS_MS {
+                h.problem(format!("{key}, which counted until {until}, committed after an attempt submitted at {newest_before}"));
+            }
             match self.outcomes.get(&key) {
                 Some(first) if *first != (slot, outcome.clone()) => {
                     h.problem(format!("n{i}: {key} at slot {slot} is {outcome:?}, but another node found {first:?}"));
@@ -215,7 +246,11 @@ impl Db {
                 cl.attempt += 1;
                 let key = format!("c{c}.{}.{}", cl.call, cl.attempt);
                 self.programs.insert(key.clone(), cl.program.clone());
-                self.submit(h, c, node, key, envelope.encode());
+                let now = EPOCH_MS + h.nodes[node].core.as_ref().expect("live").cluster_ms(h.now);
+                let less = COUNTS_LESS_MS.start + h.rng.below(COUNTS_LESS_MS.end - COUNTS_LESS_MS.start);
+                let until = now + if h.rng.below(4) == 0 { less } else { COUNTS_MS };
+                self.counts.insert(key.clone(), (until, now));
+                self.submit(h, c, node, key, envelope.until(until).encode());
             }
             Ok(None) => {
                 self.stats.read_only += 1;
@@ -272,6 +307,13 @@ impl Db {
                         self.attempt(h, c, node);
                     }
                 }
+                // Too late: it changed nothing, so it is run again.
+                Outcome::Expired => {
+                    self.stats.expired += 1;
+                    if let Some(node) = self.random_live(h) {
+                        self.attempt(h, c, node);
+                    }
+                }
                 Outcome::UniqueViolation { .. } => self.stats.unique += 1,
                 other => h.problem(format!("client {c}: {other:?}")),
             }
@@ -294,8 +336,15 @@ impl Db {
                     && let Some(to) = self.random_live(h)
                 {
                     let (key, text) = (key.clone(), text.clone());
-                    self.stats.resubmits += 1;
-                    self.submit(h, c, to, key, text);
+                    // Or, as `Database::write` does in the end, its client gives up on it.
+                    if h.rng.below(3) == 0 {
+                        self.stats.given_up += 1;
+                        self.given_up.insert(key);
+                        self.clients[c].phase = Phase::Idle;
+                    } else {
+                        self.stats.resubmits += 1;
+                        self.submit(h, c, to, key, text);
+                    }
                 }
             }
             Phase::Rechecking { node, inc, high, .. } => {
@@ -414,6 +463,7 @@ impl App for Db {
     }
 
     fn finish(&mut self, h: &mut Harness<Event>) {
+        self.stats.given_up_that_committed = self.given_up.iter().filter(|k| self.committed.contains_key(*k)).count() as u64;
         // A fresh replay of the decided log, checking each committed attempt serialisable.
         let mut fresh = MemStore::with_schema(&schema());
         let mut index = 0;
@@ -478,6 +528,9 @@ fn check(cfg: SimConfig, totals: &mut Stats) {
         (&mut totals.calls, s.calls),
         (&mut totals.committed, s.committed),
         (&mut totals.conflicts, s.conflicts),
+        (&mut totals.expired, s.expired),
+        (&mut totals.given_up, s.given_up),
+        (&mut totals.given_up_that_committed, s.given_up_that_committed),
         (&mut totals.unique, s.unique),
         (&mut totals.refused, s.refused),
         (&mut totals.rechecks, s.rechecks),
@@ -516,5 +569,6 @@ fn the_database_survives_random_faults() {
     }
     assert!(totals.lost_store_slots > 0 && totals.replayed_slots > 0, "{totals:?}");
     assert!(totals.installs > 0 && totals.events > 0, "{totals:?}");
+    assert!(totals.expired > 0 && totals.given_up > 0 && totals.given_up_that_committed > 0, "{totals:?}");
     eprintln!("totals: {totals:?}");
 }

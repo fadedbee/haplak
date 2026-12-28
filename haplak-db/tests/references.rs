@@ -3,7 +3,7 @@
 //! references (an `Option<Ref>`) in the same transaction, and a reference added on another
 //! node meanwhile makes the clearing transaction run again. References nested in a `Vec` of
 //! `#[haplak_db::embedded]` structs are checked too, and `belonging_to` finds the rows naming a row. (The
-//! applier's rule is tested in `core::apply`; the macro's refusals are `compile_fail`
+//! applier's rule is tested in `pure::apply`; the macro's refusals are `compile_fail`
 //! doctests in `src/reference.rs`.)
 
 mod common;

@@ -1,5 +1,5 @@
 //! Rate limiting for live views and plain HTTP routes (the rules are
-//! [`crate::core::rate`]'s):
+//! [`crate::pure::rate`]'s):
 //!
 //! ```ignore
 //! // Every event in these views: one line, nothing in the views.
@@ -18,7 +18,7 @@
 //! language); an HTTP request is answered `429` with `Retry-After`, and
 //! the error page.
 
-use crate::core::rate::{Rate, RateLimiter, Who};
+use crate::pure::rate::{Rate, RateLimiter, Who};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

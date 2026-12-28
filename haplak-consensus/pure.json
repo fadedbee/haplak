@@ -1,0 +1,5 @@
+{
+  "allow": {
+    "snow": "Noise's handshake, with this crate's own source of random bytes in place of snow's"
+  }
+}

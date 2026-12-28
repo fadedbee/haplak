@@ -2,7 +2,7 @@
 //! each user, and required of admins if `AuthConfig::admins_need_2fa` says so.
 //!
 //! - **Turning it on** takes the password again; a new secret is saved unconfirmed (sealed,
-//!   see [`crate::core::totp::seal`]), shown as a QR code, and the first correct code
+//!   see [`crate::pure::totp::seal`]), shown as a QR code, and the first correct code
 //!   confirms it and gives ten recovery codes, shown once.
 //! - **Logging in** with it: the password puts the session in a pending login (not a
 //!   login), and `/login/code` takes a code, or a recovery code. Checking it is a write on
@@ -14,8 +14,8 @@
 //! ([`crate::Login::CodeUnavailable`]), never let in without it.
 
 use crate::auth::{Auth, Refused};
-use crate::core::models::{RecoveryCode, RecoveryCodeIndex, TwoFactor, User};
-use crate::core::totp::{self, RECOVERY_CODES};
+use crate::pure::models::{RecoveryCode, RecoveryCodeIndex, TwoFactor, User};
+use crate::pure::totp::{self, RECOVERY_CODES};
 use haplak_db::{AgreedTime, Committed, Error, Freshness, Id, Ref, Tx};
 use haplak_view::{Lang, msg};
 use std::net::IpAddr;

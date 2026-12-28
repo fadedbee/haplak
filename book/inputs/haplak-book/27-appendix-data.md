@@ -44,6 +44,7 @@ are typed from the fields:
 | `i8` to `i64` | `TINYINT` to `BIGINT` | `SMALLINT` to `BIGINT` |
 | `u8` to `u32` | `... UNSIGNED` | the next larger signed type |
 | `u64` | `BIGINT UNSIGNED` | `NUMERIC(20,0)` |
+| `i128`, `u128` | `DECIMAL(39,0)` | `NUMERIC(39,0)` |
 | `f32`, `f64` | `FLOAT`, `DOUBLE` | `REAL`, `DOUBLE PRECISION` |
 | `String` | `LONGTEXT` | `TEXT` |
 | `Vec<u8>` | `LONGBLOB` | `BYTEA` |
@@ -74,6 +75,11 @@ statements: in PostgreSQL the foreign keys are `DEFERRABLE INITIALLY DEFERRED`, 
 the transaction commits, and with no `ON DELETE` action (the change already holds the
 cleared rows); MariaDB can't defer them, so they carry `ON DELETE RESTRICT` or `SET NULL`,
 and a change file turns `FOREIGN_KEY_CHECKS` off while it applies.
+
+In a JSON export an `i128` or a `u128` is a string (`"12"`), whatever its size, since many
+programs round a large number as they read it. JavaScript is one: it holds whole numbers
+exactly only up to 2^53, so read such a string with `BigInt(text)`. (An `i64` or a `u64` is
+a number, so there an id past 2^53 needs a JSON reader that keeps every digit.)
 
 A JSON export's header describes each field, so there a reference says which model it names
 (`{"id":{"model":"User","key":"string"}}`), and each model lists its checked references

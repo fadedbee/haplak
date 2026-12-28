@@ -10,9 +10,9 @@
 //!   once.
 
 use crate::auth::{Auth, Refused, Registration, insert_user};
-use crate::core::models::{PasswordLink, PasswordLinkIndex, User};
-use crate::core::paths;
-use crate::core::tokens::{hash_tag, password_link_token};
+use crate::pure::models::{PasswordLink, PasswordLinkIndex, User};
+use crate::pure::paths;
+use crate::pure::tokens::{hash_tag, password_link_token};
 use haplak_db::{AgreedTime, ClusterTime, Committed, Error, Freshness, Ref, Tx};
 use haplak_view::{Lang, msg};
 

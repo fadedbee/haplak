@@ -1,11 +1,11 @@
 //! Serving IMAP connections: [`serve`] reads commands with imap-codec, keeps the session's
 //! state, and asks a [`Server`] to log people in and a [`Store`] for their mail.
 
-use crate::core::mime;
-use crate::core::names::{self, SEPARATOR};
-use crate::core::search::{Candidate, matches_all, needs_message};
-use crate::core::selected::{NoSuchMessage, Selected, Told, uid_ranges};
-use crate::core::types::{Changes, Flags, MailboxInfo, Meta, Op, apply};
+use crate::pure::mime;
+use crate::pure::names::{self, SEPARATOR};
+use crate::pure::search::{Candidate, matches_all, needs_message};
+use crate::pure::selected::{NoSuchMessage, Selected, Told, uid_ranges};
+use crate::pure::types::{Changes, Flags, MailboxInfo, Meta, Op, apply};
 use crate::stream::Stream;
 use chrono::{DateTime as Chrono, FixedOffset};
 use imap_codec::fragmentizer::{FragmentInfo, Fragmentizer, LiteralAnnouncement};
@@ -37,7 +37,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 
-pub use crate::core::types;
+pub use crate::pure::types;
 
 /// Why a login was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

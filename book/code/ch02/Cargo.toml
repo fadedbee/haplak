@@ -17,3 +17,6 @@ haplak = { path = "../../../haplak", default-features = false }
 [dev-dependencies]
 haplak = { path = "../../../haplak", default-features = false, features = ["testing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

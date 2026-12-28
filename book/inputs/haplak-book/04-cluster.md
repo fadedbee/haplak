@@ -80,7 +80,7 @@ staff a proper form; for now, each product's page gets two buttons for stock tak
 more arrived, or one fewer is on the shelf. Stock can't go below none, which is a rule, so
 it's pure code:
 
-```{.rust include="ch04/src/core/stock.rs" anchor="adjusted"}
+```{.rust include="ch04/src/pure/stock.rs" anchor="adjusted"}
 ```
 
 The buttons send the event `adjust`, and the page changes the stock in a transaction:
@@ -189,20 +189,25 @@ own DNS answers with the nodes that are up (Chapter 20). Type `start 0` before g
 ## When the Majority Is Gone
 
 Now stop nodes 1 and 2. Node 0 still serves its pages: it has everything it had, and reads
-come from its own copy. But press "One more", and after five seconds the page says:
+come from its own copy. But give it three seconds to notice that the others have gone, press
+"One more", and the page says at once:
 
 > That couldn't be changed just now: the shop can't reach enough of its servers. Try again
 > in a moment.
 
-and the stock on the page hasn't changed. Node 0 sent the transaction, but one node of
-three can't decide anything, so the transaction waited for the others until its time ran
-out (five seconds, `write_timeout_ms` in the database's configuration). Start either node
-again, and changes work once more.
+and the stock on the page hasn't changed. One node of three can't decide anything, and node 0
+knows it's alone, so it doesn't try: nothing was saved.
 
-Strictly, the page's message says more than it knows. When time runs out, the outcome is
-*unknown*, not refused: node 0 still holds the transaction, and it may yet be decided once
-a majority is back, so that the stock goes up after all. For stock taking that's harmless.
-For an order it isn't, and Chapter 9 shows how to learn a transaction's outcome later.
+A few seconds later the page greys, and says "Reconnecting…". A node that can't make changes
+tells its live pages to look for another, and here there isn't one. Start either node again:
+the page comes back, and changes work once more.
+
+There's one exception. If the majority goes at the very moment of a change, before node 0 has
+noticed, the change has been sent, and nobody can say whether it was saved until the servers
+are back. The page waits five seconds for an answer (`write_timeout_ms` in the database's
+configuration), then says the same as before, which is more than it knows. For stock taking
+that's harmless: once the servers are back, look at the stock, and see. What it shows then is
+what was saved, as an old change never turns up later.
 
 ::: warning
 **Every change waits for a majority, and stops without one.**

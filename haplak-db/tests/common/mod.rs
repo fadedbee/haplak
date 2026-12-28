@@ -2,8 +2,8 @@
 //! generator, and single-node haplak-consensus clusters in temporary directories.
 #![allow(dead_code)]
 
-use haplak_db::core::memstore::MemStore;
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::memstore::MemStore;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{apply, Envelope, Stamps, IndexKey, KeyRange, Outcome, Schema, ToKey, RawTx, RawTxError, Value};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

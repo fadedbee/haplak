@@ -1,9 +1,9 @@
 //! Whether stopped nodes' databases agree: each file's position in the log and its
-//! full-state hash (the hash its dump would end with, see [`crate::core::dump`]), the same
+//! full-state hash (the hash its dump would end with, see [`crate::pure::dump`]), the same
 //! on every node at the same slot. Databases stopped at the same slot must hold exactly the
 //! same.
 
-use crate::core::digest::hex;
+use crate::pure::digest::hex;
 use std::path::{Path, PathBuf};
 
 /// One database file's position and state.

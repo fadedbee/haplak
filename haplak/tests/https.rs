@@ -69,7 +69,7 @@ async fn serves(proxy: bool) {
     let mut roots = RootCertStore::empty();
     roots.add(cert.cert.der().clone()).unwrap();
     let request = b"GET / HTTP/1.1\r\nHost: shop.test\r\nConnection: close\r\n\r\n";
-    let header = if proxy { haplak_config::core::proxy::encode("203.0.113.9:4444".parse().unwrap(), https) } else { Vec::new() };
+    let header = if proxy { haplak_config::pure::proxy::encode("203.0.113.9:4444".parse().unwrap(), https) } else { Vec::new() };
     let (_, reply) = tokio::task::spawn_blocking(move || haplak_tls::testing::tls_exchange_after(https, &header, "shop.test", &roots, request)).await.unwrap().unwrap();
     let reply = String::from_utf8_lossy(&reply).to_lowercase();
     assert!(reply.starts_with("http/1.1 200"), "{reply}");
@@ -79,7 +79,7 @@ async fn serves(proxy: bool) {
 
     // Over plain HTTP: sent to the same address over HTTPS, but for `/up`.
     if proxy {
-        let local = haplak_config::core::proxy::encode_local();
+        let local = haplak_config::pure::proxy::encode_local();
         let reply = raw(node.addr, &local, "/products?shown=8").await;
         assert!(reply.starts_with("HTTP/1.1 308"), "{reply}");
         assert!(reply.contains("location: https://shop.test/products?shown=8\r\n"), "443, so no port: {reply}");

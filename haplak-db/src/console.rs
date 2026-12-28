@@ -2,7 +2,7 @@
 //! tables, counts and shows rows by key or by an index, follows references, shows sums, and
 //! (`log`) shows the transactions in the node's log. It needs no
 //! Rust written for the question: a [`Console`] works from [`Models`], so it knows every
-//! model's fields, indexes and references, and [`crate::core::console`] has its commands.
+//! model's fields, indexes and references, and [`crate::pure::console`] has its commands.
 //!
 //! An app's binary has it (`shop console --config n0.json`), for a stopped node's file
 //! ([`File`]); haplak's admin page shows the same of a running one, from
@@ -11,15 +11,15 @@
 //! A field marked `#[export(skip)]` is hidden unless asked for, and one marked `#[secret]` is
 //! never shown; nor is a sum of one, or a sum grouped by an index over one.
 
-use crate::core::amount::Amount;
-use crate::core::console::{key_bytes, key_range, key_text, may_look_up, one, rows_text, shape_text, shown, table, withheld, Command, List, Shown, HELP};
-use crate::core::envelope::{KeyRange, TableId};
-use crate::core::fields::{IndexInfo, Shape};
-use crate::core::key::{decode_key, Key};
-use crate::core::schema::{ModelDef, Schema, SumDef};
-use crate::core::store::{Row, Snapshot};
+use crate::pure::amount::Amount;
+use crate::pure::console::{key_bytes, key_range, key_text, may_look_up, one, rows_text, shape_text, shown, table, withheld, Command, List, Shown, HELP};
+use crate::pure::envelope::{KeyRange, TableId};
+use crate::pure::fields::{IndexInfo, Shape};
+use crate::pure::key::{decode_key, Key};
+use crate::pure::schema::{ModelDef, Schema, SumDef};
+use crate::pure::store::{Row, Snapshot};
 use crate::model::{summed_field, ModelCodec, Models, ViewCodec};
-use crate::core::upgrade::{Formats, Held, Holds};
+use crate::pure::upgrade::{Formats, Held, Holds};
 use crate::store_redb::{RedbSnapshot, DB_FORMAT, FORMAT_KEY, LOG_FORMAT_KEY};
 use std::path::Path;
 

@@ -7,10 +7,10 @@
 //! disable themselves, or stop being an admin, so a cluster always keeps the admin who acts.
 
 use crate::auth::{Auth, LoginWith, Refused, Registration, charge_signup, hash, insert_user, settings_in};
-use crate::core::checks::generated_password;
-use crate::core::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex};
-use crate::core::paths;
-use crate::core::tokens::{invite_token, read_invite};
+use crate::pure::checks::generated_password;
+use crate::pure::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex};
+use crate::pure::paths;
+use crate::pure::tokens::{invite_token, read_invite};
 use haplak_db::{ClusterTime, Committed, Error, Freshness, Id, Ref};
 use haplak_view::{Lang, Message, msg};
 

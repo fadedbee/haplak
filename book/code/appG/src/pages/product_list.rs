@@ -5,10 +5,10 @@
 use super::unavailable;
 use crate::App;
 use crate::admin::is_admin;
-use crate::components::ProductCard;
-use crate::core::pages::PAGE;
-use crate::core::paths;
-use crate::models::Stock;
+use crate::pure::components::ProductCard;
+use crate::pure::models::Stock;
+use crate::pure::pages::PAGE;
+use crate::pure::paths;
 use haplak::db::{Database, query};
 use haplak::prelude::*;
 use std::any::Any;

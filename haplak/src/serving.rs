@@ -3,7 +3,7 @@
 //! Behind haplak-mux, every connection starts with a PROXY protocol header, read before
 //! anything else (before the TLS handshake, for HTTPS), which gives the client's address.
 
-use crate::core::security::Security;
+use crate::pure::security::Security;
 use axum::Router;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::Response;
@@ -34,7 +34,7 @@ pub fn secured(router: Router, security: Arc<Security>, https: bool) -> Router {
 pub use proxy::{HEADER_TIMEOUT, ProxyListener, read_header};
 
 mod proxy {
-    use haplak_config::core::proxy::{self, Decoded};
+    use haplak_config::pure::proxy::{self, Decoded};
     use haplak_view::ClientListener;
     use std::net::SocketAddr;
     use std::time::Duration;
@@ -213,7 +213,7 @@ mod tls {
         up.fallback(move |headers: axum::http::HeaderMap, uri: Uri| async move {
             let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
             let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-            match crate::core::https::location(host, path, port) {
+            match crate::pure::https::location(host, path, port) {
                 Some(to) => (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response(),
                 None => Response::builder().status(StatusCode::BAD_REQUEST).body("Use HTTPS.".into()).expect("a response"),
             }

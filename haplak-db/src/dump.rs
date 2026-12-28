@@ -1,7 +1,7 @@
-//! Dumps of a database file ([`crate::core::dump`] has the format): written from a redb
+//! Dumps of a database file ([`crate::pure::dump`] has the format): written from a redb
 //! read transaction, so the applier carries on meanwhile, and imported into a new file.
 
-use crate::core::dump::{kind_of, Header, Reader, Record, Ty, Writer, DUMP_FORMAT};
+use crate::pure::dump::{kind_of, Header, Reader, Record, Ty, Writer, DUMP_FORMAT};
 use crate::store_redb::{DB_FORMAT, DIGEST, FORMAT_KEY, META, NEXT_INDEX, NEXT_SLOT};
 use redb::{
     Database, Durability, MultimapTableDefinition, MultimapTableHandle, ReadTransaction, ReadableDatabase, ReadableMultimapTable, ReadableTable,

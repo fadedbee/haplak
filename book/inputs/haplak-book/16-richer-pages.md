@@ -14,7 +14,7 @@ A component is a template of its own, with the fields it needs, used inside othe
 with a tag that starts with a dot. You've been using haplak-view's since Chapter 2:
 `<.navigate>`, `<.input>`, `<.flash_group>`. The shop's own is a product as lists show it:
 
-```{.rust include="ch16/src/components.rs" anchor="card"}
+```{.rust include="ch16/src/pure/components.rs" anchor="card"}
 ```
 
 ```{.html include="ch16/templates/components/product_card.heex"}

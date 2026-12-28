@@ -55,7 +55,7 @@ fn a_new_app_is_the_starter_renamed() {
 
     let mut files = Vec::new();
     every_file(&dir, &mut files);
-    assert_eq!(files.len(), 15, "{files:?}");
+    assert_eq!(files.len(), 16, "{files:?}");
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         for old in ["haplak-starter", "haplak_starter", "Haplak Starter"] {
@@ -120,8 +120,8 @@ fn a_released_app_depends_on_the_haplak_its_starter_is_written_for() {
         String::from_utf8_lossy(&out.stderr)
     );
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    // The workspace's haplak, which the starter is built and tested against: not the
-    // creator's own version, as crates are versioned apart.
+    // The workspace's haplak, which the starter is built and tested against. The creator
+    // always has the same version, so that `haplak --version` says which haplak it's for.
     let framework = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../haplak/Cargo.toml"),
     )
@@ -131,6 +131,16 @@ fn a_released_app_depends_on_the_haplak_its_starter_is_written_for() {
         .find_map(|l| l.strip_prefix("version = \""))
         .and_then(|v| v.strip_suffix('"'))
         .unwrap();
+    assert_eq!(
+        env!("CARGO_PKG_VERSION"),
+        version,
+        "haplak-cli and haplak must have the same version: raise the two together"
+    );
+    let out = haplak(&["--version"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("haplak {version}")
+    );
     assert!(
         manifest.contains(&format!(
             "haplak = {{ version = \"{version}\", default-features = false, features = [\"mimalloc\"] }}"

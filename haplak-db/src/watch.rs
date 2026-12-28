@@ -15,10 +15,10 @@
 //! changed" and read the query again; then nothing can be missed between reading and
 //! watching, as long as the watch is made first.
 
-use crate::core::apply::Change;
-use crate::core::envelope::{EntryRange, KeyRange, TableId};
-use crate::core::key::Key;
-use crate::core::store::Row;
+use crate::pure::apply::Change;
+use crate::pure::envelope::{EntryRange, KeyRange, TableId};
+use crate::pure::key::Key;
+use crate::pure::store::Row;
 use crate::model::{decode, Model};
 use crate::Error;
 use std::sync::atomic::{AtomicBool, Ordering};

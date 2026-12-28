@@ -213,12 +213,15 @@ CHECK_BOOK := haplak-book
 check: check-code check-includes check-reference check-appG $(OUTPUT_DIR)/$(CHECK_BOOK)/UK/$(CHECK_BOOK).pdf $(OUTPUT_DIR)/$(CHECK_BOOK)/common/$(CHECK_BOOK).epub
 	@echo "check: stages $(STAGES), their listings and $(CHECK_BOOK) are good"
 
+# Whether a stage's src/pure names only pure code (haplak-cli's command, from this workspace).
+CHECK_PURE := cargo run -q --manifest-path ../../haplak-cli/Cargo.toml -- check-pure
+
 # One stage at a time: every stage's binary is called shop, so two built together would
 # write the same file. Each stage's own build output (its many test binaries) is removed once
 # it passes, keeping the shared dependencies: every stage's at once don't fit on the disk.
 check-code:
 	cd code && for s in $(STAGES); do \
-		cargo test -q -p shop-$$s && cargo clippy -q --all-targets -p shop-$$s -- -D warnings || exit 1; \
+		cargo test -q -p shop-$$s && cargo clippy -q --all-targets -p shop-$$s -- -D warnings && $(CHECK_PURE) $$s || exit 1; \
 		for c in $$s/check*.sh; do if [ -x $$c ]; then $$c || exit 1; fi; done; \
 		cargo clean -q -p shop-$$s; \
 	done

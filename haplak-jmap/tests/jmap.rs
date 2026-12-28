@@ -6,7 +6,7 @@ use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::http::request::Parts;
 use base64::Engine;
-use haplak_jmap::core::session::Who;
+use haplak_jmap::pure::session::Who;
 use haplak_jmap::{Changes, Config, Identity, Kind, MailboxInfo, Meta, Problem, Quota, Refused, Server, SetError, Store, Submitted, Vacation};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -109,7 +109,7 @@ impl Mem {
 fn add(d: &mut Data, modseq: u64, raw: Vec<u8>, mailbox: u64, keywords: BTreeSet<String>) -> Meta {
     d.next += 1;
     let id = d.next;
-    let parsed = haplak_jmap::core::email::parse(&raw);
+    let parsed = haplak_jmap::pure::email::parse(&raw);
     let message_id = parsed.as_ref().and_then(|p| p.message_id()).map(String::from);
     let replying = parsed.as_ref().and_then(|p| p.in_reply_to()).and_then(|r| r.first().map(String::from));
     let thread = replying.and_then(|r| d.mails.iter().find(|m| m.message_id.as_deref() == Some(&r))).map_or(id, |m| m.thread);

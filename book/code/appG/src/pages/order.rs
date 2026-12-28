@@ -2,8 +2,8 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::models::{Delivery, Order, OrderLine};
+use crate::pure::models::{Delivery, Order, OrderLine};
+use crate::pure::paths;
 use haplak::db::query;
 use haplak::prelude::*;
 use haplak::view::Money;

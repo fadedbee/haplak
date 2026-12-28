@@ -2,9 +2,9 @@
 
 use super::unavailable;
 use crate::App;
-use crate::components::ProductCard;
-use crate::core::paths;
-use crate::models::Stock;
+use crate::pure::components::ProductCard;
+use crate::pure::models::Stock;
+use crate::pure::paths;
 use haplak::prelude::*;
 use haplak::view::encode;
 

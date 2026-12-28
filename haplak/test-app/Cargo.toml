@@ -9,3 +9,6 @@ publish = false
 [dependencies]
 haplak = { path = ".." }
 serde = { version = "1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

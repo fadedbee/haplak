@@ -15,7 +15,7 @@
 //!   ([`NodeHandle::set_records`](crate::NodeHandle::set_records)).
 //!
 //! The answer logic and the wire format are pure code in
-//! [`crate::core::dns`]; the sockets are in [`server`].
+//! [`crate::pure::dns`]; the sockets are in [`server`].
 //!
 //! The zone must never publish HTTPS or SVCB records carrying an ECH
 //! (Encrypted Client Hello) config.  Browsers encrypt the server name only
@@ -25,8 +25,8 @@
 pub mod server;
 
 use crate::config::Peer;
-use crate::core::dns::zone::{Zone, ZoneParams};
-use crate::core::types::NodeId;
+use crate::pure::dns::zone::{Zone, ZoneParams};
+use crate::pure::types::NodeId;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 

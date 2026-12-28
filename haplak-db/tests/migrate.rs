@@ -4,7 +4,7 @@
 
 mod common;
 
-use haplak_db::core::store::Snapshot;
+use haplak_db::pure::store::Snapshot;
 use haplak_db::{Database, DbConfig, Error, Freshness, Models};
 use common::{free_port, single_node, temp_dir};
 
@@ -276,20 +276,54 @@ fn a_version_with_no_new_index_leaves_older_nodes_writing_too() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Makes a stopped node's file say that its log is of another format.
+fn set_log_format(dir: &std::path::Path, format: u64) {
+    use haplak_db::store_redb::{RedbStore, LOG_FORMAT_KEY};
+    let db = redb::Database::open(dir.join("db.redb")).unwrap();
+    let txn = db.begin_write().unwrap();
+    RedbStore::new(&txn).set_meta(LOG_FORMAT_KEY, format);
+    txn.commit().unwrap();
+}
+
+/// Data from haplak-db 0.4.0, whose log is of format 7: kept, and format 8 from now on.
+#[test]
+fn a_log_of_the_format_before_is_read_and_carried_on() {
+    let dir = temp_dir("log-format-7");
+    let port = free_port();
+    let db = open::<v1::Person>(&dir, port).unwrap();
+    db.write(|tx| tx.insert(v1::Person { id: 1, name: "ann".into() })).unwrap();
+    // As 0.4.0 wrote it: a transaction without `until`.
+    let mut seven = haplak_db::Envelope::new(vec![], vec![haplak_db::Write::Remove { model: 1, key: haplak_db::ToKey::to_key(&1u32) }]);
+    seven.format = 7;
+    assert_eq!(db.submit(&seven, "seven").unwrap().outcome, haplak_db::Outcome::Committed);
+    db.shutdown().unwrap();
+    set_log_format(&dir, 7);
+    let holds = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
+    assert_eq!(holds.formats.log, 7);
+
+    // Its database lost, too, so that the log is replayed from the start.
+    for lost in [false, true] {
+        if lost {
+            std::fs::remove_file(dir.join("db.redb")).unwrap();
+        }
+        let db = open::<v1::Person>(&dir, port).unwrap();
+        assert_eq!(db.holds().unwrap().formats.log, 8);
+        assert!(db.read(haplak_db::Freshness::Latest, |tx| tx.all::<v1::Person>()).unwrap().iter().all(|p| p.id != 1), "removed by the format 7 transaction");
+        db.write(|tx| tx.put(v1::Person { id: 2, name: "bob".into() })).unwrap();
+        db.shutdown().unwrap();
+        assert_eq!(haplak_db::console::file_holds(&dir.join("db.redb")).unwrap().formats.log, 8);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_log_of_another_format_is_refused_before_anything_is_written_to_it() {
-    use haplak_db::store_redb::{RedbStore, LOG_FORMAT_KEY};
     let dir = temp_dir("log-format");
     let port = free_port();
     open::<v1::Person>(&dir, port).unwrap().shutdown().unwrap();
     // As code that writes an older log format, but the same database format, would have left it.
-    let older = u64::from(haplak_db::core::envelope::FORMAT) - 1;
-    {
-        let db = redb::Database::open(dir.join("db.redb")).unwrap();
-        let txn = db.begin_write().unwrap();
-        RedbStore::new(&txn).set_meta(LOG_FORMAT_KEY, older);
-        txn.commit().unwrap();
-    }
+    let older = u64::from(haplak_db::pure::envelope::OLDEST_FORMAT) - 1;
+    set_log_format(&dir, older);
     let holds = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
     assert_eq!((holds.formats.log, holds.models.len()), (older, 0));
     let Err(e) = open::<v1::Person>(&dir, port) else { panic!("it would stop every older node") };
@@ -300,7 +334,7 @@ fn a_log_of_another_format_is_refused_before_anything_is_written_to_it() {
 
 #[test]
 fn a_node_says_what_it_holds_and_so_does_its_file() {
-    use haplak_db::core::upgrade::{judge, verdict, Verdict};
+    use haplak_db::pure::upgrade::{judge, verdict, Verdict};
     let dir = temp_dir("holds");
     let port = free_port();
     let db = open::<v1::Person>(&dir, port).unwrap();

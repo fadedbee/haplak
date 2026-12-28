@@ -12,7 +12,7 @@ to move one out if it stops doing.
 
 The shop's basket and its lines are two tables (Chapter 10 gave the basket its deadline):
 
-```{.rust include="ch22/src/models/basket.rs" anchor="basket"}
+```{.rust include="ch22/src/pure/models/basket.rs" anchor="basket"}
 ```
 
 1. A line's key is its basket and its product, so a basket has at most one line for each, and

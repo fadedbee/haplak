@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use haplak_auth::core::models::UserIndex;
+use haplak_auth::pure::models::UserIndex;
 use haplak_auth::{AuthConfig, LoginWith, PasswordLink, Recovery, Refused, Registration, User, UserAction};
 use haplak_db::{Error, Freshness, Tx};
 use haplak_mail::Memory;

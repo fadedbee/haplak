@@ -283,7 +283,7 @@ fn oversize_commands_and_strangers_on_the_peer_port_are_turned_away() {
     let dir = temp_dir("limits");
     let node = cluster_with(1, &dir, |_, cfg| cfg.client_port = Some(0)).remove(0);
     let client = node.client_addrs()[0];
-    let big = "x".repeat(haplak_consensus::core::types::MAX_COMMAND_BYTES + 1);
+    let big = "x".repeat(haplak_consensus::pure::types::MAX_COMMAND_BYTES + 1);
     let err = haplak_consensus::client::submit(client, &big, None, Duration::from_secs(5)).unwrap_err();
     assert!(err.contains("at most"), "{err}");
     assert!(node.submit_wait(big, Duration::from_secs(5)).is_err());
@@ -324,9 +324,9 @@ fn a_subscriber_that_does_not_read_does_not_stall_the_node() {
 
 #[test]
 fn a_node_that_sees_a_conflicting_decision_stops() {
-    use haplak_consensus::core::frame::{Framer, Stream};
-    use haplak_consensus::core::msg::Msg;
-    use haplak_consensus::core::types::{CmdId, Command, Entry};
+    use haplak_consensus::pure::frame::{Framer, Stream};
+    use haplak_consensus::pure::msg::Msg;
+    use haplak_consensus::pure::types::{CmdId, Command, Entry};
     let dir = temp_dir("conflict");
     // Only node 0 runs; the test speaks for node 1, from node 1's address.
     let peers = peers(3);

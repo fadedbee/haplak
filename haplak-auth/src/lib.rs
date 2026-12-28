@@ -26,7 +26,7 @@
 pub mod admin;
 pub mod admin_live;
 pub mod auth;
-pub mod core;
+pub mod pure;
 pub mod email;
 pub mod email_live;
 pub mod hash;
@@ -42,9 +42,9 @@ pub mod web;
 
 pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, REGISTERED_KEY, Refused, Registration, USER_KEY, remove_user, require_user, who};
 pub use crate::admin::{Updated, UserAction};
-pub use crate::core::budget::Budget;
-pub use crate::core::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, RecoveryCode, TwoFactor, User, UserIndex, mail_tag};
-pub use crate::core::paths;
+pub use crate::pure::budget::Budget;
+pub use crate::pure::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, RecoveryCode, TwoFactor, User, UserIndex, mail_tag};
+pub use crate::pure::paths;
 use haplak_view::{Catalogue, LiveSession};
 
 /// haplak-auth's messages (keys `auth-*`), for the app's `I18n`.
@@ -64,7 +64,7 @@ pub mod testing {
     /// The current code, or `None` if `secret` isn't base32.
     pub fn current_code(secret: &str) -> Option<String> {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        Some(crate::core::totp::code(&crate::core::totp::from_base32(secret)?, crate::core::totp::step(secs)))
+        Some(crate::pure::totp::code(&crate::pure::totp::from_base32(secret)?, crate::pure::totp::step(secs)))
     }
 }
 

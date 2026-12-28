@@ -12,7 +12,7 @@ and the email must go once, not once per node, and not never. You'll avoid all t
 An order records what the customer bought, at the prices they paid. Like a basket, it's a
 row, and its lines are rows of a table of their own:
 
-```{.rust include="ch09/src/models/order.rs" anchor="order"}
+```{.rust include="ch09/src/pure/models/order.rs" anchor="order"}
 ```
 
 Its key is a number the database gives it as it's placed, 1, 2, 3 (a serial key, like a
@@ -67,7 +67,7 @@ receives it, say), `belonging_to` couldn't tell which you meant, and would retur
 What a basket holds, at its products' prices now, is worked out for the checkout page, and
 never stored, so it's a plain struct, `Item`, not a model:
 
-```{.rust include="ch09/src/core/checkout.rs" anchor="items"}
+```{.rust include="ch09/src/pure/checkout.rs" anchor="items"}
 ```
 
 Placing an order is one transaction, which reads the basket, writes the order and its lines,
@@ -98,6 +98,12 @@ buy doesn't change at all: the stock and what baskets hold both fall by the same
 Either all of it happens, on every node, or none of it does. There's no moment at which the
 order exists and the basket does too, or the email is queued for an order that didn't
 commit.
+
+::: tip
+**An order can't be placed twice.** Placing it reads the basket, and deletes it, so a second
+try finds the basket empty, and is refused. When trying again must be safe, have the
+transaction read something that it also changes.
+:::
 
 ## Hot Rows
 
@@ -156,9 +162,9 @@ page says the basket changed. Each problem is a message for the form:
 ```{.ini include="ch09/locales/en-GB/app.ftl" anchor="problems"}
 ```
 
-The last of those deserves its own word. If the transaction's time runs out because a
-majority can't be reached, the page can't know whether the order was placed: it may yet
-be decided. Telling the customer "it failed, try again" could make them order twice. So it
+The last of those deserves its own word. If the majority is lost just as the order is being
+placed, the page can't know whether it was (Chapter 4). Telling the customer "it failed, try
+again" would worry one whose order did go through, and who now finds an empty basket. So it
 says what it knows, and points them at "Your orders".
 
 ## Checking a Card (Without Charging It)
@@ -174,13 +180,13 @@ Kettle & Crumb checks cards without charging them, with a stand-in for a provide
 runs and is tested without an account with one. The form reads the card's number and
 checks its last digit, as every card's last digit is a check on the others (Luhn's check):
 
-```{.rust include="ch09/src/core/checkout.rs" anchor="card"}
+```{.rust include="ch09/src/pure/checkout.rs" anchor="card"}
 ```
 
 and the stand-in approves any good number that hasn't expired, but for one test number it
 always declines:
 
-```{.rust include="ch09/src/core/card.rs" anchor="authorise"}
+```{.rust include="ch09/src/pure/card.rs" anchor="authorise"}
 ```
 
 Its "today" is an argument, not a call to the clock, so it's pure, and tested without

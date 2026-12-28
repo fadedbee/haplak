@@ -127,7 +127,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             }
         };
         quote! {{
-            let mut f = #db::FieldDef::new(#name, (&&#db::core::fields::probe::Probe::<#shape>::new()).shape());
+            let mut f = #db::FieldDef::new(#name, (&&#db::pure::fields::probe::Probe::<#shape>::new()).shape());
             f.secret = #secret;
             f.export_skip = #hidden;
             (f, #from)
@@ -161,7 +161,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             #[allow(clippy::needless_borrow)]
             fn own_fields() -> ::std::vec::Vec<(#db::FieldDef, #db::ViewFrom)> {
                 #[allow(unused_imports)]
-                use #db::core::fields::probe::{Described as _, Undescribed as _};
+                use #db::pure::fields::probe::{Described as _, Undescribed as _};
                 ::std::vec![#(#defs),*]
             }
             fn own_json(&self) -> ::core::result::Result<::std::vec::Vec<#db::ViewJson>, #db::Error> {
@@ -178,6 +178,9 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             }
         }
 
+        // Reading is these impls' job, not the view's own: the model may still be in an app's
+        // `pure`, where `Tx` and `Database` are banned.
+        #[allow(clippy::disallowed_types)]
         impl #db::Readable for #ident {
             type Key = <#of as #db::Model>::Key;
             fn get_in(tx: &mut #db::Tx<'_>, key: &#db::Key) -> ::core::result::Result<::core::option::Option<Self>, #db::Error> {
@@ -188,6 +191,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
             }
         }
 
+        #[allow(clippy::disallowed_types)]
         impl #db::Watchable for #ident {
             type Watch = #db::ViewWatch<Self>;
             fn watch_in(db: &#db::Database, range: #db::KeyRange) -> ::core::result::Result<Self::Watch, #db::Error> {

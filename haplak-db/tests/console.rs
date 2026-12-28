@@ -5,7 +5,7 @@ mod common;
 
 use common::{free_port, single_node, temp_dir};
 use haplak_db::console::{Console, File};
-use haplak_db::core::console::parse;
+use haplak_db::pure::console::parse;
 use haplak_db::{AgreedTime, Database, DbConfig, Id, Models, Ref};
 use serde::{Deserialize, Serialize};
 

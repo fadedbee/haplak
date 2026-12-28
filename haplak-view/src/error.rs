@@ -2,7 +2,7 @@
 //! view is caught, the visitor shown an error page (or the view reloaded),
 //! and a [`Report`] given to the app's [`ErrorReporter`].
 
-pub use crate::core::error::{Panic, Report};
+pub use crate::pure::error::{Panic, Report};
 
 /// Where reports go.  The default is [`JournalReporter`]: standard error,
 /// which systemd keeps in the journal.

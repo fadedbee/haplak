@@ -5,7 +5,7 @@ mod common;
 
 use common::{free_port, single_node, temp_dir};
 use haplak_db::console::Console;
-use haplak_db::core::console::parse;
+use haplak_db::pure::console::parse;
 use haplak_db::{query, Database, DbConfig, Error, Freshness, Id, Models, Query, Read, Ref, Tx};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};

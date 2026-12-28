@@ -6,7 +6,7 @@
 //! let admin = haplak::status::pages(admin);
 //! ```
 
-use crate::core::status::{Local, View};
+use crate::pure::status::{Local, View};
 use haplak_auth::HasAuth;
 use haplak_db::Database;
 use haplak_view::{LiveContext, LiveSession, LiveView, Params, Refusal, Rendered, Template, msg};
@@ -63,10 +63,10 @@ pub(crate) fn note_certificate(db: &Arc<Database>, source: Arc<dyn CertificateSo
 }
 
 /// `db`'s node's certificate, if it serves HTTPS.
-fn certificate(db: &Database) -> Option<crate::core::status::Certificate> {
+fn certificate(db: &Database) -> Option<crate::pure::status::Certificate> {
     let certificates = CERTIFICATES.lock().expect("certificates lock");
     let (_, source) = certificates.iter().find(|(d, _)| d.strong_count() > 0 && std::ptr::eq(d.as_ptr(), db))?;
-    Some(crate::core::status::Certificate { names: source.names(), not_after: source.not_after() })
+    Some(crate::pure::status::Certificate { names: source.names(), not_after: source.not_after() })
 }
 
 /// A letter to the page: time to look again.

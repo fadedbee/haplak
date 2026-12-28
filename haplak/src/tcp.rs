@@ -2,8 +2,8 @@
 //! ([`Context::serve_tcp`]), and whatever runs in the background ([`Context::run`]).
 
 use crate::app::{Context, STOP_GRACE};
-pub use crate::core::open::TcpLimits;
-use crate::core::open::Open;
+pub use crate::pure::open::TcpLimits;
+use crate::pure::open::Open;
 use haplak_view::Network;
 use std::future::Future;
 use std::net::SocketAddr;

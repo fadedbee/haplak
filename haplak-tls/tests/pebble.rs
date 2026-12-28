@@ -114,7 +114,7 @@ fn every_node_gets_its_own_certificate_from_pebble() {
     let roots = pebble.roots().unwrap();
     let tls1 = nodes[1].tls.as_ref().unwrap();
     let served = handshake(tls1, "www.cluster.example.com", &roots).expect("node 1 serves www");
-    assert_eq!(haplak_tls::core::der::cert_info(&served[0]).unwrap().names.len(), 2);
+    assert_eq!(haplak_tls::pure::der::cert_info(&served[0]).unwrap().names.len(), 2);
     handshake(tls1, "node1.cluster.example.com", &roots).expect("and its own name");
     assert!(handshake(tls1, "node2.cluster.example.com", &roots).is_err(), "but not another node's");
 

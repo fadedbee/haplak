@@ -328,7 +328,7 @@ async fn names_no_app_claims_go_to_the_fallbacks() {
         tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
         let request = get_for("nginx.example", "/");
         let (echo, me) = exchange_bytes(mux_at.http, &request).await;
-        let header = haplak_config::core::proxy::encode(me, mux_at.http);
+        let header = haplak_config::pure::proxy::encode(me, mux_at.http);
         let expected = if proxy { [header, request.clone()].concat() } else { request.clone() };
         assert_eq!(echo, expected, "proxy: {proxy}");
         // TLS without a server name, too.

@@ -21,7 +21,7 @@ It installs in seconds, because it doesn't depend on the framework: the framewor
 compiled the first time you build your application.
 
 ::: {.note title="Draft"}
-This book is about Haplak 0.4.0. If that version isn't on crates.io yet, build the creator
+This book is about Haplak 0.5.0. If that version isn't on crates.io yet, build the creator
 from the workspace instead (`cargo build -p haplak-cli`), and give `haplak new` the
 framework's checkout: `--path ../haplak`. Everything else in this chapter is the same.
 :::
@@ -30,7 +30,7 @@ Now create the shop. The `minimal` starter is one page and the layout around it:
 
 ```console
 $ haplak new shop --starter minimal
-haplak: wrote shop (15 files, from the minimal starter). Next:
+haplak: wrote shop (16 files, from the minimal starter). Next:
 
     cd shop
     ./run.sh
@@ -41,12 +41,13 @@ The creator wrote a complete application, with a test, and made it a git reposit
 ```text
 shop/
   Cargo.toml           the shop's crate, depending on haplak
+  clippy.toml          what pure code may not use
   dev.json             run.sh's settings: how many nodes, and their ports
   run.sh               runs the shop on this machine
   src/
     main.rs            runs one node
     lib.rs             the models, the layout and the router
-    core/              pure code: no files, clocks or network
+    pure/              pure code: no files, clocks or network (Chapter 3)
       mod.rs
       paths.rs         every page's URL, listed once
     pages/             the pages, one module each
@@ -243,9 +244,9 @@ That's all. After `handle_event` returns, haplak-view renders the page again, co
 result with the last render, and sends the browser only what changed: the text of one
 paragraph. No JavaScript of yours runs, and there's no API to design.
 
-The teas themselves are plain data, so they live in `src/core/`:
+The teas themselves are plain data, so they live in `src/pure/`:
 
-```{.rust include="ch02/src/core/brewing.rs" anchor="tea"}
+```{.rust include="ch02/src/pure/brewing.rs" anchor="tea"}
 ```
 
 `Tea::ALL` is every kind the shop knows, and `Tea::ON_PAGE` the five the home page offers, in
@@ -284,9 +285,9 @@ The About page is a live page too, simpler than the home page, since it never ch
 ```{.rust include="ch02/src/pages/about.rs" anchor="about"}
 ```
 
-Every page's URL is listed once, in `src/core/paths.rs`:
+Every page's URL is listed once, in `src/pure/paths.rs`:
 
-```{.rust include="ch02/src/core/paths.rs" anchor="routes"}
+```{.rust include="ch02/src/pure/paths.rs" anchor="routes"}
 ```
 
 `routes!` makes two things for each: a constant with the pattern, `paths::ABOUT`, for the

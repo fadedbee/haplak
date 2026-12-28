@@ -6,8 +6,8 @@
 //! `cargo test -p haplak-smtp --test interop -- --ignored`.
 
 use haplak_smtp::client::{Client, Credentials as Login, Envelope, Host, Security, deliver, relay};
-use haplak_smtp::core::address::Address;
-use haplak_smtp::core::reply::Reply;
+use haplak_smtp::pure::address::Address;
+use haplak_smtp::pure::reply::Reply;
 use haplak_smtp::server::{Answer, Config, Credentials, Handler, Kind, Recipient, Sender, Timeouts, Tls, serve};
 use std::net::SocketAddr;
 use std::process::Command;

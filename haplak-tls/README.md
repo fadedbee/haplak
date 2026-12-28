@@ -101,7 +101,7 @@ The `cli` feature (on by default) adds the clap derives, so that a webserver's c
 
 ## Testing
 
-- **Unit tests** cover the pure code in `src/core/`. The ACME order is a state machine fed scripted responses (a whole order, a failed validation explained, a refused replacement, rate limiting, a time-out); DER, dates, JOSE, HTTP parsing, names and renewal timing are tested separately.
+- **Unit tests** cover the pure code in `src/pure/`. The ACME order is a state machine fed scripted responses (a whole order, a failed validation explained, a refused replacement, rate limiting, a time-out); DER, dates, JOSE, HTTP parsing, names and renewal timing are tested separately.
 - **`tests/pebble.rs`** runs [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test ACME server, against a three-node cluster:
   - every node gets its own certificate, with no key shared;
   - Pebble asks only node 0's DNS, so nodes 1 and 2 succeed only because their challenges reach node 0 by peer message;
@@ -124,7 +124,7 @@ The `cli` feature (on by default) adds the clap derives, so that a webserver's c
 
 ```
 src/
-  core/          pure code: no IO, clocks or randomness
+  pure/          pure code: no IO, clocks or randomness
     order.rs     one ACME order (RFC 8555) as a state machine
     renew.rs     when to renew (ARI window, or two thirds of the lifetime) and backoff
     names.rs     where each name's DNS-01 challenge lives, CNAMEs for other zones

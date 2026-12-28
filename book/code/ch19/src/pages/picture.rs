@@ -2,9 +2,9 @@
 
 use super::unavailable;
 use crate::App;
-use crate::core::paths;
-use crate::core::picture::{Kind, LARGEST};
-use crate::models::Product;
+use crate::pure::models::Product;
+use crate::pure::paths;
+use crate::pure::picture::{Kind, LARGEST};
 use haplak::prelude::*;
 use haplak::view::{
     Message, TempFiles, TempUpload, UploadConfig, UploadRef,

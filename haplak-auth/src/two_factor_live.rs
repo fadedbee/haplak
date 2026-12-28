@@ -7,8 +7,8 @@
 //!   first code, then the recovery codes, shown once), and off, and new recovery codes.
 
 use crate::auth::{HasAuth, Refused};
-use crate::core::paths;
-use crate::core::totp;
+use crate::pure::paths;
+use crate::pure::totp;
 use crate::live::form_with_problem;
 use crate::two_factor::qr_svg;
 use haplak_view::{Form, LiveContext, LiveView, Message, Params, Refusal, Rendered, Safe, Template, msg};

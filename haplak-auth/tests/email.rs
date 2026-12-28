@@ -89,7 +89,7 @@ async fn an_address_is_confirmed_and_a_reset_works_once() {
     let ann = session_cookie(&post(n[1], "/login", &[("username", "ann"), ("password", "second horse")]).await);
     assert_eq!(post_with(n[1], &ann, "/account/email/remove", &[]).await.location(), Some("/account?done=email-removed"));
     for a in &apps {
-        let user = a.auth.db.read(haplak_db::Freshness::Latest, |tx| tx.get_by(haplak_auth::core::models::UserIndex::username, "ann")).unwrap().unwrap();
+        let user = a.auth.db.read(haplak_db::Freshness::Latest, |tx| tx.get_by(haplak_auth::pure::models::UserIndex::username, "ann")).unwrap().unwrap();
         assert_eq!(user.email, None);
     }
     // Now bob may have it.

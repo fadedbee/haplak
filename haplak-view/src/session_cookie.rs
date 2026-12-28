@@ -3,8 +3,8 @@
 //! so any node holding the secret accepts it.  The browser can read the
 //! values (they are signed, not encrypted), but cannot change them.
 
-use crate::core::cookie;
-use crate::core::token::{DEFAULT_MAX_AGE_SECS, Signer};
+use crate::pure::cookie;
+use crate::pure::token::{DEFAULT_MAX_AGE_SECS, Signer};
 use crate::live_view::Session;
 use crate::pages::OpenPages;
 use axum::http::{HeaderMap, HeaderName, header};

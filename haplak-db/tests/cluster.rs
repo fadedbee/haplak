@@ -196,13 +196,111 @@ fn a_diverged_node_is_outvoted_and_stops() {
     shutdown(dir, dbs);
 }
 
-/// A write on a node without a quorum gives up with `OutcomeUnknown`, and doesn't stop the
-/// cluster writing once a quorum is back without the last node: the write commits then,
-/// as "it may still commit" says, and later writes after it.  (It used to stop every
-/// write until the third node returned: see haplak-consensus's
-/// `a_command_tried_without_a_quorum_does_not_stop_the_cluster`.)
+/// The nodes of a cluster stopped, but for the first, at once.
+fn leave_only_the_first(dbs: &mut Vec<Database>) {
+    let others = dbs.split_off(1);
+    std::thread::scope(|s| others.into_iter().for_each(|db| drop(s.spawn(move || db.shutdown().unwrap()))));
+}
+
+fn reopen(dir: &std::path::Path, i: u16, peers: Vec<haplak_consensus::Peer>) -> Database {
+    Database::open(node(dir, i, peers), Models::new().define::<Account>().unwrap(), config(dir, i)).unwrap()
+}
+
+fn account(id: u64, balance_pence: i64) -> Account {
+    Account { id, email: format!("q{id}@x"), balance_pence }
+}
+
+fn quorum(db: &Database) -> bool {
+    db.node().status().snapshot().quorum()
+}
+
+/// Below a majority a write fails at once, and it's certain that nothing was saved.
 #[test]
-fn a_write_without_a_quorum_commits_once_one_is_back() {
+fn without_a_majority_a_write_fails_at_once_and_saves_nothing() {
+    let (dir, mut dbs, peers) = cluster_with_peers("no-majority");
+    dbs[0].write(|tx| tx.insert(account(1, 0))).unwrap();
+    leave_only_the_first(&mut dbs);
+    common::wait_until(10, "node 0 sees no majority", || !quorum(&dbs[0]));
+    let began = std::time::Instant::now();
+    assert_eq!(dbs[0].write(|tx| tx.put(account(2, 0))), Err(Error::NoMajority));
+    // One that refuses would be run again on fresh data, which needs a majority too.
+    assert_eq!(dbs[0].write(|tx| tx.insert(account(1, 0))), Err(Error::NoMajority));
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "{:?}", began.elapsed());
+    assert_eq!(dbs[0].write(|tx| tx.count::<Account>()).unwrap().value, 1, "one that writes nothing needs nobody");
+
+    dbs.push(reopen(&dir, 1, peers));
+    common::wait_until(10, "node 0 sees a majority again", || quorum(&dbs[0]));
+    let after = dbs[0].write(|tx| tx.insert(account(3, 0))).expect("a majority is back");
+    for db in &dbs {
+        let ids: Vec<u64> = db.read(Freshness::AtLeast(after.slot), |tx| tx.all::<Account>()).unwrap().iter().map(|a| a.id).collect();
+        assert_eq!(ids, [1, 3]);
+    }
+    shutdown(dir, dbs);
+}
+
+/// A write sent just as the majority is lost: unknown, but settled by the time anything newer
+/// is written.
+#[test]
+fn a_write_cut_short_is_unknown_and_settled_once_a_majority_is_back() {
+    let (dir, mut dbs, peers) = cluster_configured("cut-short", |dir, i| DbConfig { write_timeout_ms: 3_000, ..config(dir, i) });
+    dbs[0].write(|tx| tx.insert(account(1, 0))).unwrap();
+    leave_only_the_first(&mut dbs);
+    assert!(quorum(&dbs[0]), "node 0 hasn't noticed yet");
+    let key = match dbs[0].write(|tx| tx.put(account(2, 0))) {
+        Err(Error::OutcomeUnknown { key }) => key,
+        other => panic!("it was sent, and nobody answered: {other:?}"),
+    };
+    dbs.push(reopen(&dir, 1, peers));
+    common::wait_until(10, "node 0 sees a majority again", || quorum(&dbs[0]));
+    let after = dbs[0].write(|tx| tx.insert(account(3, 0))).expect("a majority is back");
+    let settled = dbs[0].outcome(&key).unwrap().expect("decided before anything newer");
+    assert!(settled.slot <= after.slot && matches!(settled.outcome, Outcome::Committed | Outcome::Expired), "{settled:?}");
+    let there = dbs[1].read(Freshness::AtLeast(after.slot), |tx| tx.get::<Account, _>(&2)).unwrap().is_some();
+    assert_eq!(there, settled.outcome == Outcome::Committed);
+    shutdown(dir, dbs);
+}
+
+/// A write left in the queue of a node that was cut off, while the others carried on, does
+/// nothing when that node is back.
+#[test]
+fn a_write_left_on_a_node_that_was_cut_off_never_turns_up_late() {
+    let (dir, mut dbs, peers) = cluster_configured("cut-off", |dir, i| DbConfig { write_timeout_ms: 2_000, ..config(dir, i) });
+    dbs[0].write(|tx| tx.put(account(1, 0))).unwrap();
+    leave_only_the_first(&mut dbs);
+    // It reads nothing, so nothing but its age can stop it.
+    let Err(Error::OutcomeUnknown { key }) = dbs[0].write(|tx| tx.put(account(1, 5))) else { panic!("it was sent, and nobody answered") };
+
+    // The others carry on, at addresses that node 0 doesn't know, nor they its.
+    let mut elsewhere = peers.clone();
+    for p in &mut elsewhere {
+        p.addr = ([127, 0, 0, 1], free_port()).into();
+    }
+    let others: Vec<Database> = std::thread::scope(|s| {
+        let starting: Vec<_> = [1, 2].map(|i| { let (dir, peers) = (&dir, elsewhere.clone()); s.spawn(move || reopen(dir, i, peers)) }).into_iter().collect();
+        starting.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for pence in 9..30 {
+        others[0].write(|tx| tx.put(account(1, pence))).expect("two of three");
+    }
+    common::wait_until(10, "node 0 sees no majority", || !quorum(&dbs[0]));
+    assert!(dbs[0].outcome(&key).unwrap().is_none(), "still cut off");
+    others.into_iter().for_each(|db| db.shutdown().unwrap());
+
+    dbs.extend([1, 2].map(|i| reopen(&dir, i, peers.clone())));
+    common::wait_until(20, "the late write is decided", || dbs[0].outcome(&key).unwrap().is_some());
+    assert_eq!(dbs[0].outcome(&key).unwrap().unwrap().outcome, Outcome::Expired);
+    for db in &dbs {
+        assert_eq!(db.read(Freshness::Latest, |tx| tx.get::<Account, _>(&1)).unwrap().unwrap().balance_pence, 29);
+    }
+    shutdown(dir, dbs);
+}
+
+/// A command tried on a node without a quorum doesn't stop the cluster writing once a quorum
+/// is back without the last node: it commits then, as it says no time until which it counts,
+/// and later writes after it.  (It used to stop every write until the third node returned: see
+/// haplak-consensus's `a_command_tried_without_a_quorum_does_not_stop_the_cluster`.)
+#[test]
+fn a_command_submitted_without_a_quorum_commits_once_one_is_back() {
     // Longer than the floor margin (1 s), so the returning node's floor would be above the
     // write's stamp; shorter than the default, to keep the test quick.
     let (dir, mut dbs, peers) = cluster_configured("below-quorum", |dir, i| DbConfig { write_timeout_ms: 3_000, ..config(dir, i) });
@@ -211,10 +309,23 @@ fn a_write_without_a_quorum_commits_once_one_is_back() {
     dbs.pop().unwrap().shutdown().unwrap();
     dbs.pop().unwrap().shutdown().unwrap();
     common::wait_until(10, "node 0 sees no quorum", || !dbs[0].node().status().snapshot().quorum());
-    let key = match dbs[0].write(|tx| tx.insert(account(2))) {
-        Err(Error::OutcomeUnknown { key }) => key,
-        other => panic!("nothing commits without a quorum: {other:?}"),
+    // (`write` wouldn't send it.)
+    let key = "without-a-quorum".to_string();
+    let row = account(2);
+    let put = haplak_db::Write::Put {
+        model: 1,
+        key: haplak_db::ToKey::to_key(&row.id),
+        value: haplak_db::Value::Json(serde_json::to_string(&row).unwrap()),
+        indexes: vec![haplak_db::IndexKey { index: "email".into(), key: haplak_db::ToKey::to_key(&row.email) }],
+        model_version: 1,
+        items: vec![],
+        stamps: Default::default(),
+        sums: Default::default(),
     };
+    match dbs[0].submit(&haplak_db::Envelope::new(vec![], vec![put]), &key) {
+        Err(Error::OutcomeUnknown { .. }) => {}
+        other => panic!("nothing commits without a quorum: {other:?}"),
+    }
     // Still waiting, and the node still reads what it has.
     assert!(dbs[0].outcome(&key).unwrap().is_none());
     assert_eq!(dbs[0].read(Freshness::Local, |tx| tx.count::<Account>()).unwrap(), 1);

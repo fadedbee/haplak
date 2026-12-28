@@ -1,5 +1,5 @@
 //! [`deliver`]: each node's worker, which takes turns with the other nodes to send what is
-//! due (see [`crate::core::outbox`]).
+//! due (see [`crate::pure::outbox`]).
 //!
 //! It looks every second, and at once whenever the outbox changes. It claims an email (a
 //! transaction), sends what it says, and records the outcome (another), deleting its
@@ -7,8 +7,8 @@
 //! after sending but before recording leaves its claim to expire, and another sends it
 //! again, with the same `Message-ID`.
 
-use crate::core::message::{Outgoing, message_id};
-use crate::core::outbox::{Email, EmailContent, EmailIndex};
+use crate::pure::message::{Outgoing, message_id};
+use crate::pure::outbox::{CLAIM, Email, EmailContent, EmailIndex};
 use crate::mail::clear;
 use crate::transport::Transport;
 use haplak_db::{Database, Error, Freshness, Id};
@@ -55,6 +55,9 @@ pub fn deliver(db: Arc<Database>, transport: Arc<dyn Transport>, from: String) -
     Deliverer { stop, thread: Some(thread) }
 }
 
+/// How long to wait before trying again to record what became of an email.
+const RECORD_AGAIN: Duration = Duration::from_secs(1);
+
 struct Worker {
     db: Arc<Database>,
     transport: Arc<dyn Transport>,
@@ -72,7 +75,7 @@ impl Worker {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                self.attempt(&e.id, me, nodes);
+                self.attempt(&e.id, me, nodes, stop);
             }
             // Wait a second, or until the outbox changes.
             let until = Instant::now() + Duration::from_secs(1);
@@ -87,7 +90,8 @@ impl Worker {
     }
 
     /// Claims email `id`, sends it, and records how it went.
-    fn attempt(&self, id: &str, me: u16, nodes: usize) {
+    fn attempt(&self, id: &str, me: u16, nodes: usize, stop: &AtomicBool) {
+        let began = Instant::now();
         let now = self.db.now();
         let claimed = self.db.write(|tx| {
             let mut e: Email = tx.get(id)?.ok_or_else(|| haplak_db::refused("mail-gone"))?;
@@ -100,7 +104,8 @@ impl Worker {
         });
         let content = match claimed {
             Ok(c) => c.value,
-            Err(Error::Refused(_)) => return,
+            // Without a majority nothing can be claimed: it's looked at again in a second.
+            Err(Error::Refused(_) | Error::NoMajority) => return,
             Err(err) => {
                 eprintln!("n{me}: mail {id}: claiming: {err}");
                 return;
@@ -114,7 +119,7 @@ impl Worker {
             eprintln!("n{me}: mail {id}: {}{}", if err.permanent { "failed for good: " } else { "failed: " }, err.error);
         }
         let now = self.db.now();
-        let recorded = self.db.write(|tx| {
+        let record = || self.db.write(|tx| {
             let Some(mut e) = tx.get::<Email, str>(id)? else { return Ok(()) };
             if !e.claimed_by(me) {
                 return Ok(()); // the claim expired, and another node took it
@@ -130,8 +135,15 @@ impl Worker {
             tx.update(e)?;
             Ok(())
         });
-        if let Err(err) = recorded {
-            eprintln!("n{me}: mail {id}: recording the outcome: {err}");
+        // The majority may be missing for a while. Until this is recorded, the claim keeps the
+        // other nodes from sending the email again.
+        while let Err(err) = record() {
+            let undecided = matches!(err, Error::NoMajority | Error::OutcomeUnknown { .. } | Error::Conflict { .. });
+            if !undecided || stop.load(Ordering::Relaxed) || began.elapsed() + RECORD_AGAIN > CLAIM {
+                eprintln!("n{me}: mail {id}: recording the outcome: {err}");
+                return;
+            }
+            std::thread::sleep(RECORD_AGAIN);
         }
     }
 }

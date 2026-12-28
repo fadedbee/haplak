@@ -375,3 +375,32 @@ fn mariadb_keys_of_several_fields_hold() {
 fn postgres_keys_of_several_fields_hold() {
     keys_of_several_fields_hold(&postgres());
 }
+
+/// The least and the greatest integers of 128 bits load exactly.
+fn wide_integers_load(server: &dyn Server) {
+    let dir = temp_dir(&format!("wide-{:?}", server.format()));
+    let db: Database = open(&dir, free_port(), common::wide::models());
+    db.write(common::wide::fill).unwrap();
+    let (file, _) = export(&dir, "a.sql", |w| haplak_export::snapshot(&db, &ExportOptions::new(server.format()), w));
+    server.create("wide");
+    ok(server.run_file("wide", &file), "load the snapshot");
+    let meters = server.rows("wide", "meter", "id");
+    let last = meters.lines().last().unwrap_or_default();
+    assert!(last.contains(&u128::MAX.to_string()) && last.contains(&i128::MIN.to_string()), "{meters}");
+    let packed = server.rows("wide", "packed", "id");
+    assert!(packed.lines().next().is_some_and(|l| l.contains(&i128::MIN.to_string())), "{packed}");
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore]
+fn mariadb_wide_integers_load() {
+    wide_integers_load(&mariadb());
+}
+
+#[test]
+#[ignore]
+fn postgres_wide_integers_load() {
+    wide_integers_load(&postgres());
+}

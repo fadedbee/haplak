@@ -16,7 +16,7 @@ shows how to add one while the shop runs, without losing anything.
 
 A product's picture is a field of its row, marked `#[blob]`:
 
-```{.rust include="ch12/src/models/product.rs" anchor="product"}
+```{.rust include="ch12/src/pure/models/product.rs" anchor="product"}
 ```
 
 1. A *blob*\index{blob} isn't stored in the row, or in the log. The row holds the file's
@@ -37,7 +37,7 @@ upload* when it mounts:
 ```{.rust include="ch12/src/pages/picture.rs" anchor="mount"}
 ```
 
-1. The largest picture the shop takes, from `core`: 5 MB.
+1. The largest picture the shop takes, from `pure`: 5 MB.
 2. The upload's files arrive over the page's WebSocket, in chunks, into temporary files on
    this node, while the page shows each one's progress.
 
@@ -88,7 +88,7 @@ other pages share. `read_blob_async`, below, does the same for reading a file ba
 
 A picture is served at an address that names its contents:
 
-```{.rust include="ch12/src/models/product.rs" anchor="picture"}
+```{.rust include="ch12/src/pure/models/product.rs" anchor="picture"}
 ```
 
 `/pictures/1/3f2a9c...` is that picture and no other. When an admin uploads a new
@@ -116,7 +116,7 @@ cookies. So the shop decides what a file is from its first few bytes, its "magic
 and serves only the three kinds it knows, with that kind's type and `nosniff`, which tells
 the browser not to second-guess it:
 
-```{.rust include="ch12/src/core/picture.rs" anchor="kind"}
+```{.rust include="ch12/src/pure/picture.rs" anchor="kind"}
 ```
 
 The upload page refuses anything else, so it never reaches the cluster. A picture uploaded

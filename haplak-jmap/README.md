@@ -2,7 +2,7 @@
 
 JMAP for Rust servers (RFC 8620 and RFC 8621): letting mail apps and webmail read, file, search and send mail over HTTPS, with push over EventSource or a WebSocket (RFC 8887).
 
-Requests are parsed, result references resolved, filters, sorts and patches applied, and messages built and taken apart, in `core/`, which does no IO and reads no clock. A thin layer of axum routes serves it. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
+Requests are parsed, result references resolved, filters, sorts and patches applied, and messages built and taken apart, in `pure/`, which does no IO and reads no clock. A thin layer of axum routes serves it. Where the mail is kept, and who may log in, are left to you. It's part of [Haplak](https://github.com/fadedbee/haplak), but needs nothing else of it.
 
 ## Serving
 
@@ -34,7 +34,7 @@ The routes are `/.well-known/jmap`, `/jmap/session`, `/jmap/` (the API), `/jmap/
 
 ## Testing
 
-`cargo test` runs the core's unit tests, then requests against a store kept in memory: the session, refused requests, mailboxes, emails (queries, references, threads, snippets, downloads, patches and changes), imports, drafts and submissions, EventSource and WebSocket push, and [jmap-client](https://crates.io/crates/jmap-client) logging in and filing mail.
+`cargo test` runs the pure code's unit tests, then requests against a store kept in memory: the session, refused requests, mailboxes, emails (queries, references, threads, snippets, downloads, patches and changes), imports, drafts and submissions, EventSource and WebSocket push, and [jmap-client](https://crates.io/crates/jmap-client) logging in and filing mail.
 
 ## Licence
 
