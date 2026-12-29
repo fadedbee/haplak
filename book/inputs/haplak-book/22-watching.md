@@ -86,7 +86,8 @@ show it.
 ```
 
 Mark your own models' fields the same way: `#[export(skip)]` for what's personal, and
-`#[secret]` for what no one should ever read, such as a token.
+`#[secret]` for what no one should ever read, such as a token. Exports leave both out
+(Chapter 15).
 
 ## Logs and Metrics
 

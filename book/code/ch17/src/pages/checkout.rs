@@ -68,7 +68,7 @@ impl LiveView<App> for Checkout {
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -154,7 +154,7 @@ impl Checkout {
         };
         match orders::place(&app.db, placing).await {
             Ok(order) => {
-                ctx.push_navigate(paths::order(order.id)); // <3>
+                ctx.replace_navigate(paths::order(order.id)); // <3>
                 Ok(())
             }
             Err(Error::Refused(_)) => Err(msg!("app-checkout-changed")),

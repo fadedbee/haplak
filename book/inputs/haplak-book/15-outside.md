@@ -155,14 +155,18 @@ column of JSON, for each report to unpick.
 ```{.rust include="ch15/src/lib.rs" anchor="guard"}
 ```
 
+`check_admin` is haplak's check for a route that isn't a live page: it reads the session from
+the request's cookie, and gives either leave to go on or the response to send instead (a
+redirect to log in, or a 403).
+
 ```{.rust include="ch15/tests/outside.rs" anchor="export"}
 ```
 
 ::: warning
-**An export is sensitive.** It holds every customer's username, every order, and every
-password hash. Fields marked `#[export(skip)]` (a delivery's name and address, a user's
-`email`) are left out, so addresses aren't in it unless you ask for a backup on the command
-line (`--backup`), which the download never allows. Treat the file as you'd treat the
+**An export is sensitive.** It holds every customer's username, and every order. Fields marked
+`#[export(skip)]` (a delivery's name and address, a user's `email`) or `#[secret]` (a user's
+`password_hash`) are left out, unless you ask for a backup on the command line (`--backup`),
+which the download never allows. Treat the file as you'd treat the
 database, and remember Chapter 13: an export taken before a customer was forgotten still
 holds what the export held.
 :::

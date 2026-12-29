@@ -1,8 +1,9 @@
 //! Deadlines in an app: given to the [`App`] or in its router, run on whichever node, and
-//! refused as the app starts if one has no handler. And the helpers a test has for time.
+//! refused as the app starts if one has no handler. And the helpers a test has for time, and
+//! for a cluster of its own.
 
 use haplak::db::{ClusterTime, Database, Error, Freshness, Models, Tx};
-use haplak::testing::{agreed_time, cluster, run_deadlines};
+use haplak::testing::{agreed_time, cluster, cluster_with, run_deadlines};
 use haplak::{App, Context, axum};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -93,4 +94,18 @@ async fn an_app_with_a_deadline_and_no_handler_does_not_start() {
     let e = app().start(config, |_| Ok(axum::Router::new())).await.err().expect("it has no handler for Task.next_at").to_string();
     assert!(e.contains("Task.next_at") && e.contains(".on_deadline(TaskIndex::next_at"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Test clusters share a secret, and two starting at once may be given the same port: only
+/// their names keep one's nodes from taking the other's messages for their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_test_cluster_has_a_name_of_its_own() {
+    let names = std::sync::Mutex::new(Vec::new());
+    for _ in 0..2 {
+        let note = |config: &mut haplak::Config| names.lock().unwrap().push(config.node.cluster.clone());
+        cluster_with("named", 3, app, router, note).await.stop().await;
+    }
+    let mut names = names.into_inner().unwrap();
+    names.dedup();
+    assert!(names.len() >= 2 && names.iter().all(|n| n.starts_with("haplak-named-")), "one for each cluster: {names:?}");
 }

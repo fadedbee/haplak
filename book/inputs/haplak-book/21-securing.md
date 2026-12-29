@@ -174,13 +174,15 @@ let users = AuthConfig {
 };
 ```
 
-The shop's admin pages check it, beside whether the user is an admin:
+The shop's admin pages must check it, beside whether the user is an admin. Chapter 8 wrote
+that check by hand; now haplak's own, which knows about codes too, takes its place:
 
-```{.rust include="ch21/src/admin.rs" anchor="require"}
+```{.rust include="ch21/src/lib.rs" anchor="admin"}
 ```
 
-1. An admin who doesn't yet log in with a code is sent to set it up, at `/account/2fa`.
-   (haplak-auth's own admin pages, `/users` and `/invite`, do the same.)
+An admin who doesn't yet log in with a code is sent to set it up, at `/account/2fa`. haplak's
+own admin pages, `/users` and `/invite`, do the same, and so does the export download, since
+Chapter 15's `check_admin` follows the same rule.
 
 Setting it up takes their password again; the page then shows a QR code (inline SVG, which
 the strict Content Security Policy above allows) to scan with the app, and the first code the
@@ -205,6 +207,12 @@ another admin's "remove two-factor login" button on `/users` takes it off, and e
 user. A password reset by email never removes it.
 
 Customers may turn it on too, from their account page; the shop just doesn't insist.
+
+While you're developing, a code at each login is a nuisance. `"admins_need_2fa": false` in
+`dev.json` switches the rule off for the cluster on your machine, without touching the code
+(the next `run.sh` adds it to the nodes' configs). A node refuses to start with
+that setting anywhere but there, or on a domain that begins `staging-`, so it can't reach
+production by mistake.
 
 ::: warning
 The secrets the authenticator apps share are stored sealed, under a key derived from the

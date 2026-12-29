@@ -45,6 +45,11 @@ pub struct Layout {
     /// Whether its HTTP and HTTPS connections start with a PROXY protocol header (behind
     /// haplak-mux).
     pub proxy_protocol: bool,
+    /// Whether the nodes print emails' whole text (for an app with email); if not, their
+    /// configs don't mention it.
+    pub print_mail_text: bool,
+    /// Whether admins must log in with a code, if the app's code isn't to say.
+    pub admins_need_2fa: Option<bool>,
 }
 
 /// What a cluster on the internet has beside a local one.
@@ -116,6 +121,8 @@ pub fn deploy_layout(deploy: &DeployConfig, app: &str) -> Result<Layout, String>
         base_url: Some(format!("{scheme}://{}", deploy.zone)),
         public: Some(Public { zone: deploy.zone.clone(), acme }),
         proxy_protocol: deploy.form == Form::Mux,
+        print_mail_text: deploy.print_mail_text == Some(true),
+        admins_need_2fa: deploy.admins_need_2fa,
     })
 }
 
@@ -134,7 +141,7 @@ pub fn dev_layout(dev: &DevConfig, dir: &str, cluster: &str) -> Layout {
             db_path: format!("{dir}/n{i}.redb"),
         })
         .collect();
-    Layout { cluster: cluster.into(), places, secret_file: format!("{dir}/secret"), node_secret_file: format!("{dir}/node-secret"), base_url: None, public: None, proxy_protocol: false }
+    Layout { cluster: cluster.into(), places, secret_file: format!("{dir}/secret"), node_secret_file: format!("{dir}/node-secret"), base_url: None, public: None, proxy_protocol: false, print_mail_text: dev.prints_mail_text(), admins_need_2fa: dev.admins_need_2fa }
 }
 
 /// Each node's config file: its name (`n0.json`) and contents.
@@ -166,6 +173,12 @@ pub fn configs(layout: &Layout) -> Vec<(String, Value)> {
             }
             if layout.proxy_protocol {
                 config["proxy_protocol"] = json!(true);
+            }
+            if layout.print_mail_text {
+                config["mail"] = json!({"print_text": true});
+            }
+            if let Some(needed) = layout.admins_need_2fa {
+                config["auth"] = json!({"admins_need_2fa": needed});
             }
             // On one machine there's no DNS to find another node by, so a live page whose node
             // has gone tries each node's address in turn (in order of id). Not when they listen
@@ -233,11 +246,14 @@ mod tests {
         assert!(n1.get("base_url").is_none());
         assert!(n1["node"].get("dns").is_none() && n1.get("tls").is_none());
         assert_eq!(n1["rehome"], json!(["127.0.0.1:8080", "127.0.0.1:8081", "127.0.0.1:8082"]), "every node's address, for pages to move to");
+        assert_eq!((&n1["mail"], n1.get("auth")), (&json!({"print_text": true}), None), "only this machine can reach it");
+        let codes = super::configs(&dev_layout(&DevConfig { admins_need_2fa: Some(false), print_mail_text: Some(false), ..DevConfig::default() }, "d", "shop"));
+        assert_eq!((codes[0].1.get("mail"), &codes[0].1["auth"]), (None, &json!({"admins_need_2fa": false})));
         // Not for one node, nor for nodes listening on every address.
         let one = super::configs(&dev_layout(&DevConfig { nodes: 1, ..DevConfig::default() }, "d", "shop"));
         assert!(one[0].1.get("rehome").is_none());
         let everywhere = super::configs(&dev_layout(&DevConfig { host: "0.0.0.0".into(), ..DevConfig::default() }, "d", "shop"));
-        assert!(everywhere[0].1.get("rehome").is_none());
+        assert!(everywhere[0].1.get("rehome").is_none() && everywhere[0].1.get("mail").is_none());
     }
 
     fn hosts(hosts: &[&str]) -> Vec<crate::pure::host::Host> {
@@ -324,6 +340,12 @@ mod tests {
         let base = crate::pure::route::suggest_port_base("staging-shop");
         assert_eq!(n0["http"], format!("127.0.0.1:{}", base + 1), "its own block");
         assert_ne!(base, crate::pure::route::suggest_port_base("shop"));
+        // Being a staging cluster switches nothing off; only being told to does.
+        assert!(n0.get("mail").is_none() && n0.get("auth").is_none(), "{n0}");
+        let told = DeployConfig { staging: true, zone: "staging-shop.example".into(), print_mail_text: Some(true), admins_need_2fa: Some(false), ..deploy() };
+        let (_, n0) = &configs(&deploy_layout(&told, "shop").unwrap())[0];
+        assert_eq!((&n0["mail"], &n0["auth"]), (&json!({"print_text": true}), &json!({"admins_need_2fa": false})));
+        assert!(deploy_layout(&DeployConfig { zone: "shop.example".into(), ..told }, "shop").is_err());
     }
 
     #[test]

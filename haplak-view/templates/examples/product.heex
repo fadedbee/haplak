@@ -1,0 +1,5 @@
+<main>
+  <h1>{&@name}</h1>
+  <p><button phx-click="delete">Delete</button></p>
+  <p><.navigate :for={next <- @next} to={&format!("/products/{next}")} replace class="next">The next product</.navigate></p>
+</main>

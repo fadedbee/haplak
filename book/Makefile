@@ -74,7 +74,7 @@ TODAY := $(shell LC_ALL=C date +'%-d %B %Y')
 # The same, as the EPUB's dc:date wants it (its title page shows the version line instead).
 ISO_TODAY := $(shell date +%F)
 
-.PHONY: all install check-tools clean print check check-code check-includes check-reference check-appG $(BOOKS)
+.PHONY: all install check-tools clean print check check-code check-quick check-includes check-reference check-appG $(BOOKS)
 
 all: $(BOOKS)
 
@@ -202,29 +202,28 @@ endef
 $(foreach b,$(BOOKS),$(foreach c,$(COUNTRIES),$(foreach p,$(PUBLISHERS),$(eval $(call BCP_rules,$(b),$(c),$(p))))))
 
 # --- Checking the haplak book --------------------------------------------------
-# `make check` builds and tests the stages (all of them, or STAGES="ch02 ch03"), runs a
-# stage's check.sh if it has one (a real cluster, driven with curl), checks
-# that every listing's file and anchor exist, that Appendix G's stage (appG) differs from
-# ch22's only by its queries, and builds the book's UK reading PDF and EPUB. A chapter isn't
-# finished until it passes.
+# `make check` builds and tests the stages (all of them, or STAGES="ch02 ch03") that have
+# changed since they last passed, runs a stage's check.sh if it has one (a real cluster,
+# driven with curl), checks that every listing's file and anchor exist, that Appendix G's
+# stage (appG) differs from ch22's only by its queries, and builds the book's UK reading PDF
+# and EPUB. A chapter isn't finished until it passes.
 STAGES ?= $(sort $(notdir $(wildcard code/ch*))) appG
 CHECK_BOOK := haplak-book
 
 check: check-code check-includes check-reference check-appG $(OUTPUT_DIR)/$(CHECK_BOOK)/UK/$(CHECK_BOOK).pdf $(OUTPUT_DIR)/$(CHECK_BOOK)/common/$(CHECK_BOOK).epub
 	@echo "check: stages $(STAGES), their listings and $(CHECK_BOOK) are good"
 
-# Whether a stage's src/pure names only pure code (haplak-cli's command, from this workspace).
-CHECK_PURE := cargo run -q --manifest-path ../../haplak-cli/Cargo.toml -- check-pure
-
-# One stage at a time: every stage's binary is called shop, so two built together would
-# write the same file. Each stage's own build output (its many test binaries) is removed once
-# it passes, keeping the shared dependencies: every stage's at once don't fit on the disk.
+# Clippy, check-pure, the tests and check*.sh, for each stage that has changed since it last
+# passed (AGAIN=1 checks them all). tools/check-stages.sh says how.
 check-code:
-	cd code && for s in $(STAGES); do \
-		cargo test -q -p shop-$$s && cargo clippy -q --all-targets -p shop-$$s -- -D warnings && $(CHECK_PURE) $$s || exit 1; \
-		for c in $$s/check*.sh; do if [ -x $$c ]; then $$c || exit 1; fi; done; \
-		cargo clean -q -p shop-$$s; \
-	done
+	tools/check-stages.sh $(if $(AGAIN),--again) $(STAGES)
+
+# The same while working, in a few minutes: Clippy and check-pure for every stage, but the
+# tests and check*.sh of the last chapter's only. It misses a test that fails only in an
+# earlier stage, so check-code still comes at the end.
+QUICK_STAGE ?= $(or $(lastword $(filter ch%,$(STAGES))),$(lastword $(STAGES)))
+check-quick:
+	tools/check-stages.sh $(if $(AGAIN),--again) --test $(QUICK_STAGE) $(STAGES)
 
 # Appendix E names every flag of the last stage's binary.
 check-reference:

@@ -17,11 +17,18 @@
 //! let sessions = SessionCookie::new(&secret, "session");
 //! let app = Arc::new(App { auth: Auth::new(db, sessions.clone(), &secret, AuthConfig::default()) });
 //! let live = Live::new(app.clone(), &secret).session_cookie(sessions).who(haplak_auth::who);
-//! let public = haplak_auth::public_pages(LiveSession::new("public").layout(chrome));
+//! let public = haplak_auth::public_pages(LiveSession::new("public").on_mount(haplak_auth::load_user).layout(chrome));
 //! let users = haplak_auth::user_pages(LiveSession::new("users").on_mount(haplak_auth::require_user).layout(chrome));
 //! let routes = haplak_auth::web::router(app.clone(), &live);
 //! let router = live.live_session(public).live_session(users).router_with(routes);
+//!
+//! // On every node, once it's serving (haplak's `App` does it).
+//! app.auth.start().await?;
 //! ```
+//!
+//! [`load_user`] and [`require_user`] keep the user on the page, so that its view and layout have
+//! them from `ctx.get::<User>()`. When a user's sessions end, or they stop being an admin, their
+//! open pages close, on every node ([`Auth::start`]).
 
 pub mod admin;
 pub mod admin_live;
@@ -30,9 +37,11 @@ pub mod pure;
 pub mod email;
 pub mod email_live;
 pub mod hash;
+mod journal;
 pub mod links;
 pub mod live;
 mod notice;
+mod open_pages;
 pub mod recovery;
 #[cfg(feature = "totp")]
 pub mod two_factor;
@@ -40,7 +49,7 @@ pub mod two_factor;
 pub mod two_factor_live;
 pub mod web;
 
-pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, REGISTERED_KEY, Refused, Registration, USER_KEY, remove_user, require_user, who};
+pub use crate::auth::{AT_KEY, Auth, AuthConfig, GEN_KEY, HasAuth, Login, LoginWith, PENDING_AT_KEY, PENDING_KEY, REGISTERED_KEY, Refused, Registration, USER_KEY, load_user, remove_user, require_admin, require_user, who};
 pub use crate::admin::{Updated, UserAction};
 pub use crate::pure::budget::Budget;
 pub use crate::pure::models::{AuthSettings, InviteUsed, PasswordLink, Recovery, RecoveryCode, TwoFactor, User, UserIndex, mail_tag};

@@ -3,7 +3,8 @@
 //! raises a line or lowers the stock; deleting a basket deletes its lines and so frees what
 //! they held; two writers reaching for the last one can't both have it; and a view
 //! (`#[haplak_db::db_view]`) of a product and what baskets hold of it reads and watches as the
-//! model does. (The applier's own check, for code that skips the transaction's, is tested in
+//! model does. The other bound (`#[at_most(..)]`): an order's refunds may never be more than its
+//! payments. (The applier's own check, for code that skips the transaction's, is tested in
 //! `pure::apply`.)
 
 mod common;
@@ -178,6 +179,157 @@ fn customers_taking_one_product_at_once_never_conflict() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a customer has bought: refunded no more than was paid, and no less than was asked for.
+#[haplak_db::model(table_id = 4, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Order {
+    #[primary_key]
+    id: u64,
+    #[at_most(PaymentSum::amount_by_order)]
+    #[at_least(ReturnSum::amount_by_order)]
+    refunded: i64,
+}
+
+#[haplak_db::model(table_id = 5, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Payment {
+    #[primary_key]
+    id: u64,
+    #[reference(on_delete = "cascade")]
+    order: Ref<Order>,
+    #[sum(by = order)]
+    amount: i64,
+}
+
+/// Something sent back, to be refunded.
+#[haplak_db::model(table_id = 6, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Return {
+    #[primary_key]
+    id: u64,
+    #[reference(on_delete = "cascade")]
+    order: Ref<Order>,
+    #[sum(by = order)]
+    amount: i64,
+}
+
+fn open_orders(name: &str) -> (Arc<Database>, std::path::PathBuf) {
+    let dir = temp_dir(name);
+    let models = Models::new().define::<Order>().unwrap().define::<Payment>().unwrap().define::<Return>().unwrap();
+    // With no retries, a write that conflicted would be an error.
+    let config = DbConfig { path: dir.join("db.redb"), max_retries: 0, ..DbConfig::default() };
+    (Arc::new(Database::open(single_node(&dir, free_port()), models, config).unwrap()), dir)
+}
+
+fn order(id: u64, refunded: i64) -> Order {
+    Order { id, refunded }
+}
+
+fn payment(id: u64, of: u64, amount: i64) -> Payment {
+    Payment { id, order: Ref::of(&order(of, 0)), amount }
+}
+
+/// How far above its bound a write was refused for being.
+fn over<T: std::fmt::Debug>(result: Result<T, Error>) -> String {
+    match result {
+        Err(Error::AboveSum { model, field, by, sum, over_by }) => {
+            assert_eq!((&*model, &*field, &*by, &*sum), ("Order", "refunded", "Payment", "amount_by_order"));
+            over_by.into()
+        }
+        other => panic!("not refused as above its bound: {other:?}"),
+    }
+}
+
+#[test]
+fn refunds_are_no_more_than_the_payments_and_the_payments_no_less_than_the_refunds() {
+    let (db, dir) = open_orders("bounds-upper");
+    assert_eq!(over(db.write(|tx| tx.insert(order(1, 1)))), "1", "nothing is paid yet");
+    db.write(|tx| {
+        tx.insert(order(1, 0))?;
+        tx.insert(order(2, 0))?;
+        tx.insert(payment(1, 1, 30))?;
+        tx.insert(payment(2, 1, 20))
+    })
+    .unwrap();
+    db.write(|tx| tx.update(order(1, 50))).unwrap();
+    let e = db.write(|tx| tx.update(order(1, 51))).unwrap_err();
+    assert_eq!(e.to_string(), "Order's refunded would be 1 above Payment's amount_by_order");
+    assert_eq!(e.message().unwrap().key, "haplak-db-above-sum");
+    assert_eq!(over::<haplak_db::Committed<()>>(Err(e)), "1");
+    // From the other side: a payment deleted, lowered, or moved to another order.
+    assert_eq!(over(db.write(|tx| tx.delete::<Payment, _>(&2u64).map(drop))), "20");
+    assert_eq!(over(db.write(|tx| tx.update(payment(2, 1, 5)))), "15");
+    assert_eq!(over(db.write(|tx| tx.update(payment(2, 2, 20)))), "20");
+    // All in one write, it's only the end that counts.
+    db.write(|tx| {
+        tx.delete::<Payment, _>(&2u64)?;
+        tx.update(order(1, 30))
+    })
+    .unwrap();
+    // Deleting the order takes its payments with it (cascade), and leaves nothing to bound.
+    db.write(|tx| tx.delete::<Order, _>(&1u64).map(drop)).unwrap();
+    assert_eq!(db.read(Freshness::Local, |tx| tx.count::<Payment>()).unwrap(), 0);
+    Arc::into_inner(db).expect("one owner").shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_field_may_have_a_bound_on_each_side() {
+    let (db, dir) = open_orders("bounds-both");
+    let sent_back = |amount| Return { id: 1, order: Ref::of(&order(1, 0)), amount };
+    db.write(|tx| {
+        tx.insert(order(1, 10))?;
+        tx.insert(payment(1, 1, 30))?;
+        tx.insert(sent_back(10))
+    })
+    .unwrap();
+    assert!(matches!(db.write(|tx| tx.update(order(1, 9))), Err(Error::BelowSum { short_by, .. }) if short_by == "1"));
+    assert_eq!(over(db.write(|tx| tx.update(order(1, 31)))), "1");
+    db.write(|tx| {
+        tx.update(sent_back(30))?;
+        tx.update(order(1, 30))
+    })
+    .unwrap();
+    Arc::into_inner(db).expect("one owner").shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// At 128 bytes, Clippy's `result_large_err` would warn about every function in every app that
+/// returns one.
+#[test]
+fn an_error_is_small_enough_to_return() {
+    assert!(size_of::<Error>() < 128, "{}", size_of::<Error>());
+}
+
+/// Ten payments deleted at once, of an order refunded four of them: neither the totals nor the
+/// order is a read of theirs, so none conflicts, and the log's order says which six may go.
+#[test]
+fn deletions_at_once_leave_enough_for_the_bound_and_never_conflict() {
+    let (db, dir) = open_orders("bounds-upper-crowd");
+    db.write(|tx| {
+        tx.insert(order(1, 4))?;
+        (0..10).try_for_each(|id| tx.insert(payment(id, 1, 1)))
+    })
+    .unwrap();
+    let start = Arc::new(std::sync::Barrier::new(10));
+    let crowd: Vec<_> = (0..10u64)
+        .map(|id| {
+            let (db, start) = (db.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                db.write(|tx| tx.delete::<Payment, _>(&id).map(drop)).map(drop)
+            })
+        })
+        .collect();
+    let results: Vec<Result<(), Error>> = crowd.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 6, "{results:?}");
+    assert!(results.iter().all(|r| matches!(r, Ok(()) | Err(Error::AboveSum { .. }))), "{results:?}");
+    let left = db.read(Freshness::Local, |tx| tx.sum_by(PaymentSum::amount_by_order, &Id::<Order>::new(1))).unwrap();
+    assert_eq!(left, 4);
+    Arc::into_inner(db).expect("the crowd has gone").shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_bound_on_a_sum_the_database_does_not_have_is_refused_when_it_opens() {
     // Product's bound names BasketLine's sum: without BasketLine, there's nothing to compare.
@@ -185,6 +337,33 @@ fn a_bound_on_a_sum_the_database_does_not_have_is_refused_when_it_opens() {
     let dir = temp_dir("bounds-undefined");
     let e = Database::open(single_node(&dir, free_port()), models, DbConfig { path: dir.join("db.redb"), ..DbConfig::default() }).err().expect("refused");
     assert!(e.to_string().contains("the bound on its stock"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Orders as they were before refunds had a bound, and with one but the same version.
+mod unbounded {
+    use serde::{Deserialize, Serialize};
+    #[haplak_db::model(table_id = 4, version = 1, name = "Order")]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+    pub struct Order {
+        #[primary_key]
+        pub id: u64,
+        #[sum]
+        pub refunded: i64,
+    }
+}
+
+#[test]
+fn an_upper_bound_needs_a_new_version() {
+    let dir = temp_dir("bounds-same-version");
+    let config = || DbConfig { path: dir.join("db.redb"), ..DbConfig::default() };
+    let port = free_port();
+    let db = Database::open(single_node(&dir, port), Models::new().define::<unbounded::Order>().unwrap(), config()).unwrap();
+    db.write(|tx| tx.insert(unbounded::Order { id: 1, refunded: 5 })).unwrap();
+    db.shutdown().unwrap();
+    let models = Models::new().define::<Order>().unwrap().define::<Payment>().unwrap().define::<Return>().unwrap();
+    let e = Database::open(single_node(&dir, port), models, config()).err().expect("refused");
+    assert_eq!(e, Error::SchemaMismatch { model: "Order".into() });
     let _ = std::fs::remove_dir_all(dir);
 }
 

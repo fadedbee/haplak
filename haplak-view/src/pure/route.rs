@@ -40,6 +40,13 @@ impl Pattern {
         &self.source
     }
 
+    /// Orders patterns that match the same path by which has it, the first having it, as axum
+    /// does: from the left, fixed text comes before a parameter, so `/products/new` comes before
+    /// `/products/{id}`, whichever was added first.
+    pub fn precedence(&self) -> Vec<bool> {
+        self.segments.iter().map(|s| matches!(s, Segment::Param(_))).collect()
+    }
+
     /// The path parameters, if `path` (without its query) matches.
     pub fn matches(&self, path: &str) -> Option<Params> {
         let parts: Vec<&str> = split(path).collect();
@@ -89,6 +96,20 @@ mod tests {
         assert_eq!(p.matches("/accounts/a%20b/").unwrap().value("number"), "a b");
         assert!(p.matches("/accounts").is_none() && p.matches("/accounts/1/x").is_none() && p.matches("/staff/1").is_none());
         assert_eq!(Pattern::new("/").matches("/"), Some(Params::new()));
+    }
+
+    #[test]
+    fn fixed_text_has_a_path_before_a_parameter_does() {
+        let first = |patterns: &[&str], path: &str| {
+            let matching = patterns.iter().map(|p| Pattern::new(p)).filter(|p| p.matches(path).is_some());
+            matching.min_by_key(Pattern::precedence).map(|p| p.as_str().to_string())
+        };
+        let products = ["/products/{id}", "/products/new", "/{kind}/new"];
+        assert_eq!(first(&products, "/products/new").as_deref(), Some("/products/new"));
+        assert_eq!(first(&products, "/products/7").as_deref(), Some("/products/{id}"));
+        assert_eq!(first(&products, "/orders/new").as_deref(), Some("/{kind}/new"));
+        // From the left: the first difference decides.
+        assert_eq!(first(&["/{a}/b/c", "/a/{b}/{c}"], "/a/b/c").as_deref(), Some("/a/{b}/{c}"));
     }
 
     mod paths {

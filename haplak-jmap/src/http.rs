@@ -6,6 +6,7 @@ use crate::pure::error::RequestError;
 use crate::pure::request::{self, Request};
 use crate::pure::session::{self, Limits};
 use crate::server::{self, Refused, Server, Store};
+use crate::turns::{Turn, Turns};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -16,6 +17,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::convert::Infallible;
@@ -32,24 +34,40 @@ pub struct Config {
     pub least_ping: Duration,
     /// How often a push connection checks that its password is still good.
     pub check_every: Duration,
+    /// How long a request or an upload waits, when its account has as many going on as
+    /// [`Limits`] allows, before it is refused.
+    pub wait_for_turn: Duration,
+    /// How long a client may stop sending a request, or reading its answer, before it is
+    /// given up.
+    pub stalled: Duration,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { limits: Limits::default(), scheme: "https", least_ping: Duration::from_secs(30), check_every: Duration::from_secs(60) }
+        Config {
+            limits: Limits::default(),
+            scheme: "https",
+            least_ping: Duration::from_secs(30),
+            check_every: Duration::from_secs(60),
+            wait_for_turn: Duration::from_secs(5),
+            stalled: Duration::from_secs(60),
+        }
     }
 }
 
 struct Shared<S> {
     server: Arc<S>,
     config: Config,
+    requests: Arc<Turns>,
+    uploads: Arc<Turns>,
 }
 
 type Ours<S> = State<Arc<Shared<S>>>;
 
 /// The JMAP routes: `/.well-known/jmap`, and those under `/jmap`.
 pub fn routes<S: Server>(server: Arc<S>, config: Config) -> Router {
-    let shared = Arc::new(Shared { server, config });
+    let turns = |each| Turns::new(each, config.wait_for_turn);
+    let shared = Arc::new(Shared { server, requests: turns(config.limits.max_concurrent_requests), uploads: turns(config.limits.max_concurrent_upload), config });
     Router::new()
         .route("/.well-known/jmap", get(|| async { Redirect::temporary("/jmap/session") }))
         .route("/jmap/session", get(session::<S>))
@@ -101,8 +119,51 @@ async fn session<S: Server>(State(shared): Ours<S>, parts: Parts) -> Response {
     no_cache(session::session(&base(&shared, &parts.headers), &store.who(), &shared.config.limits, &email::SORTS))
 }
 
-async fn read(body: Body, limit: u64) -> Option<Bytes> {
-    axum::body::to_bytes(body, limit as usize).await.ok()
+/// Why a body wasn't read.
+enum Unread {
+    TooLarge,
+    /// The client went, or sent nothing for too long.
+    Stopped,
+}
+
+async fn read(body: Body, limit: u64, stalled: Duration) -> Result<Vec<u8>, Unread> {
+    let mut body = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(more) = tokio::time::timeout(stalled, body.next()).await.map_err(|_| Unread::Stopped)? {
+        let more = more.map_err(|_| Unread::Stopped)?;
+        if (bytes.len() + more.len()) as u64 > limit {
+            return Err(Unread::TooLarge);
+        }
+        bytes.extend_from_slice(&more);
+    }
+    Ok(bytes)
+}
+
+/// Answers up to this long are sent at once, and end their turn.
+const SMALL: usize = 64 << 10;
+
+/// An answer to a request. A long one keeps its turn until it has been read, as it is held
+/// until then; if the client stops reading, it is cut off.
+fn answer(value: &impl serde::Serialize, turn: Turn, stalled: Duration) -> Response {
+    let json = Bytes::from(serde_json::to_vec(value).unwrap_or_default());
+    let length = json.len();
+    let body = if length <= SMALL {
+        Body::from(json)
+    } else {
+        let (send, parts) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+        tokio::spawn(async move {
+            let _turn = turn;
+            let mut rest = json;
+            while !rest.is_empty() {
+                let part = rest.split_to(rest.len().min(SMALL));
+                if send.send_timeout(Ok(part), stalled).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Body::from_stream(futures_util::stream::unfold(parts, |mut parts| async move { parts.recv().await.map(|p| (p, parts)) }))
+    };
+    ([(header::CONTENT_TYPE, "application/json".to_string()), (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate".into()), (header::CONTENT_LENGTH, length.to_string())], body).into_response()
 }
 
 async fn api<S: Server>(State(shared): Ours<S>, request: axum::extract::Request) -> Response {
@@ -112,13 +173,19 @@ async fn api<S: Server>(State(shared): Ours<S>, request: axum::extract::Request)
         Err(r) => return r,
     };
     let limits = &shared.config.limits;
-    let Some(bytes) = read(body, limits.max_size_request).await else { return problem(StatusCode::BAD_REQUEST, &RequestError::Limit("maxSizeRequest")) };
+    // Before the body is read: what waits takes no memory.
+    let Some(turn) = shared.requests.take(&store.who().account_id).await else { return problem(StatusCode::BAD_REQUEST, &RequestError::Limit("maxConcurrentRequests")) };
+    let bytes = match read(body, limits.max_size_request, shared.config.stalled).await {
+        Ok(b) => b,
+        Err(Unread::TooLarge) => return problem(StatusCode::BAD_REQUEST, &RequestError::Limit("maxSizeRequest")),
+        Err(Unread::Stopped) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let request = match request::parse(&bytes, limits.max_calls_in_request as usize) {
         Ok(r) => r,
         Err(e) => return problem(StatusCode::BAD_REQUEST, &e),
     };
     let response = server::handle(&mut store, limits, request).await;
-    no_cache(serde_json::to_value(response).unwrap_or_default())
+    answer(&response, turn, shared.config.stalled)
 }
 
 async fn upload<S: Server>(State(shared): Ours<S>, Path(account): Path<String>, request: axum::extract::Request) -> Response {
@@ -131,9 +198,14 @@ async fn upload<S: Server>(State(shared): Ours<S>, Path(account): Path<String>, 
         return StatusCode::NOT_FOUND.into_response();
     }
     let kind = parts.headers.get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).unwrap_or("application/octet-stream").to_string();
-    let Some(bytes) = read(body, shared.config.limits.max_size_upload).await else { return problem(StatusCode::PAYLOAD_TOO_LARGE, &RequestError::Limit("maxSizeUpload")) };
+    let Some(_turn) = shared.uploads.take(&account).await else { return problem(StatusCode::BAD_REQUEST, &RequestError::Limit("maxConcurrentUpload")) };
+    let bytes = match read(body, shared.config.limits.max_size_upload, shared.config.stalled).await {
+        Ok(b) => b,
+        Err(Unread::TooLarge) => return problem(StatusCode::PAYLOAD_TOO_LARGE, &RequestError::Limit("maxSizeUpload")),
+        Err(Unread::Stopped) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let size = bytes.len();
-    match store.upload(bytes.to_vec()).await {
+    match store.upload(bytes).await {
         Ok(blob) => (StatusCode::CREATED, [(header::CONTENT_TYPE, "application/json")], json!({ "accountId": account, "blobId": blob, "type": kind, "size": size }).to_string()).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -274,7 +346,9 @@ async fn websocket<S: Server>(State(shared): Ours<S>, parts: Parts) -> Response 
     if !parts.headers.get(header::SEC_WEBSOCKET_PROTOCOL).and_then(|h| h.to_str().ok()).is_some_and(|p| p.split(',').any(|p| p.trim() == "jmap")) {
         return (StatusCode::BAD_REQUEST, "Ask for the jmap subprotocol").into_response();
     }
-    upgrade.protocols(["jmap"]).on_upgrade(move |socket| over_websocket(socket, store, shared))
+    // A little over the largest request, so that one just past it is told so. More is cut off.
+    let largest = shared.config.limits.max_size_request as usize + (1 << 20);
+    upgrade.max_message_size(largest).max_frame_size(largest).protocols(["jmap"]).on_upgrade(move |socket| over_websocket(socket, store, shared))
 }
 
 fn request_error(id: Option<&Value>, error: &RequestError) -> String {
@@ -339,9 +413,18 @@ async fn over_websocket<S: Server>(mut socket: WebSocket, mut store: S::Store, s
             continue;
         };
         let id = value.get("id").cloned();
+        // Kept until the reply has been sent.
+        let turn;
         let reply = match value.get("@type").and_then(Value::as_str) {
             Some("Request") => {
                 let request = serde_json::from_value::<Request>(value.clone()).map_err(|e| RequestError::NotRequest(e.to_string())).and_then(|r| request::check(&r, limits.max_calls_in_request as usize).map(|_| r));
+                let request = match request {
+                    Ok(r) => {
+                        turn = shared.requests.take(&account).await;
+                        if turn.is_some() { Ok(r) } else { Err(RequestError::Limit("maxConcurrentRequests")) }
+                    }
+                    Err(e) => Err(e),
+                };
                 match request {
                     Ok(r) => {
                         let mut response = serde_json::to_value(server::handle(&mut store, &limits, r).await).unwrap_or_default();
@@ -378,7 +461,7 @@ async fn over_websocket<S: Server>(mut socket: WebSocket, mut store: S::Store, s
             }
             _ => request_error(id.as_ref(), &RequestError::NotRequest("@type is Request, WebSocketPushEnable or WebSocketPushDisable".into())),
         };
-        if socket.send(Message::Text(reply.into())).await.is_err() {
+        if !matches!(tokio::time::timeout(shared.config.stalled, socket.send(Message::Text(reply.into()))).await, Ok(Ok(()))) {
             return;
         }
     }

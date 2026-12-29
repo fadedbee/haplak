@@ -11,5 +11,6 @@ pub mod checks;
 pub mod lockout;
 pub mod models;
 pub mod paths;
+pub(crate) mod site;
 pub mod tokens;
 pub mod totp;

@@ -1,9 +1,12 @@
 //! The live pages open on a node, which it can tell to leave ("abandon ship"): as it stops, or
-//! while it can't serve, so that they carry on at another node.
+//! while it can't serve, so that they carry on at another node; and which it can close, when the
+//! sessions they were opened with end.
 
+use crate::live_view::Session;
 use crate::pure::figures::{Figures, Snapshot};
 use crate::pure::leave::Leave;
 use crate::pure::rehome::Rehome;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -17,9 +20,14 @@ use tokio::sync::watch;
 /// (`haplak::App` does) can tell the app's pages to leave without the app passing anything
 /// else.
 ///
-/// Told to [`leave`](Self::leave), each open page is sent a message saying why, spread over two
-/// seconds, and its socket is closed; the browser connects again, to another node if it can. A
-/// new socket is refused (`503`) until [`stay`](Self::stay).
+/// Told to [`leave`](Self::leave) as the node stops, each open page is sent a message saying why,
+/// spread over two seconds, and its socket is closed; the browser connects again, to another node
+/// if it can. A new socket is refused (`503`).
+///
+/// Told to leave because the node can't serve ([`Leave::CannotServe`]), each is sent the message,
+/// but keeps its socket, as there may be nowhere to go: it says that changes can't be saved
+/// ([`LIMITED_CLASS`](crate::LIMITED_CLASS)), and moves once another node can take it. New ones
+/// are taken, and told the same, until [`stay`](Self::stay).
 #[derive(Clone)]
 pub struct OpenPages {
     inner: Arc<Inner>,
@@ -31,6 +39,8 @@ struct Inner {
     /// How many have opened, for spreading the message.
     opened: AtomicU64,
     leave: watch::Sender<Option<Leave>>,
+    /// Each open page, by its number, for closing those of a session that has ended.
+    listed: Mutex<BTreeMap<u64, Listed>>,
     /// What this node is called, for the "Served by" line on error pages.
     node: OnceLock<String>,
     /// Where pages may move, once given.
@@ -41,9 +51,32 @@ struct Inner {
     figures: Arc<Mutex<Figures>>,
 }
 
+/// An open page: the session its socket was opened with, and how to say that it has ended.
+struct Listed {
+    session: Arc<Session>,
+    ended: watch::Sender<bool>,
+}
+
+/// A newly opened page, listed until this is dropped.
+pub(crate) struct Opened {
+    pages: OpenPages,
+    /// How many had opened on the node before it.
+    pub number: u64,
+    /// Why it's told to leave the node, if it is.
+    pub leave: watch::Receiver<Option<Leave>>,
+    /// Whether its session has ended.
+    pub ended: watch::Receiver<bool>,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        self.pages.inner.listed.lock().expect("listed lock").remove(&self.number);
+    }
+}
+
 impl Default for OpenPages {
     fn default() -> Self {
-        OpenPages { inner: Arc::new(Inner { open: Arc::default(), opened: AtomicU64::new(0), leave: watch::Sender::new(None), node: OnceLock::new(), rehome: OnceLock::new(), go: Mutex::default(), figures: Arc::default() }) }
+        OpenPages { inner: Arc::new(Inner { open: Arc::default(), opened: AtomicU64::new(0), leave: watch::Sender::new(None), listed: Mutex::default(), node: OnceLock::new(), rehome: OnceLock::new(), go: Mutex::default(), figures: Arc::default() }) }
     }
 }
 
@@ -59,7 +92,8 @@ impl OpenPages {
         self.inner.open.load(Ordering::SeqCst)
     }
 
-    /// Tells every open page to leave, and refuses new ones, until [`stay`](Self::stay).
+    /// Tells every open page to leave, and new ones too (or if the node is stopping, refuses
+    /// them), until [`stay`](Self::stay).
     pub fn leave(&self, why: Leave) {
         self.leave_to(why, Vec::new());
     }
@@ -71,7 +105,7 @@ impl OpenPages {
         self.inner.leave.send_replace(Some(why));
     }
 
-    /// Accepts pages again; those told to leave but not yet sent the message stay.
+    /// Accepts pages again; those still here stay, and are told so if they'd been told to leave.
     pub fn stay(&self) {
         self.inner.leave.send_replace(None);
     }
@@ -79,6 +113,28 @@ impl OpenPages {
     /// Why pages are being told to leave, if they are.
     pub fn leaving(&self) -> Option<Leave> {
         *self.inner.leave.borrow()
+    }
+
+    /// Closes the open pages whose session `ended` picks, as Phoenix does by `live_socket_id`: how
+    /// many. For when a session has stopped being good, or good for as much (logged out
+    /// everywhere, or no longer an admin), as `on_mount` is otherwise asked only as a page
+    /// mounts. haplak-auth calls it on every node; an app with sessions of its own calls it where
+    /// it ends them.
+    ///
+    /// Such a page does nothing more from then on (a handler already running finishes), and its
+    /// socket closes a second or two later. The browser connects again with the cookie it has by
+    /// then, so a page whose session has only been replaced comes back, and for any other
+    /// `on_mount` says where it goes.
+    pub fn close_where(&self, ended: impl Fn(&Session) -> bool) -> usize {
+        // Asked without the lock, so that a slow answer holds up no page that's opening.
+        let open: Vec<(u64, Arc<Session>)> = self.inner.listed.lock().expect("listed lock").iter().map(|(n, l)| (*n, l.session.clone())).collect();
+        let over: Vec<u64> = open.into_iter().filter(|(_, session)| ended(session)).map(|(n, _)| n).collect();
+        let listed = self.inner.listed.lock().expect("listed lock");
+        let over: Vec<&Listed> = over.iter().filter_map(|n| listed.get(n)).collect();
+        for page in &over {
+            page.ended.send_replace(true);
+        }
+        over.len()
     }
 
     /// Names the node these pages are open on (once: later names are ignored), so that
@@ -143,8 +199,11 @@ impl OpenPages {
         &self.inner.open
     }
 
-    /// A newly opened page's number, and what it watches to be told to leave.
-    pub(crate) fn opened(&self) -> (u64, watch::Receiver<Option<Leave>>) {
-        (self.inner.opened.fetch_add(1, Ordering::SeqCst), self.inner.leave.subscribe())
+    /// Lists a newly opened page, whose socket was opened with `session`.
+    pub(crate) fn opened(&self, session: &Session) -> Opened {
+        let number = self.inner.opened.fetch_add(1, Ordering::SeqCst);
+        let (tx, ended) = watch::channel(false);
+        self.inner.listed.lock().expect("listed lock").insert(number, Listed { session: Arc::new(session.clone()), ended: tx });
+        Opened { pages: self.clone(), number, leave: self.inner.leave.subscribe(), ended }
     }
 }

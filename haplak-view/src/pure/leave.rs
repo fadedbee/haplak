@@ -1,5 +1,6 @@
 //! Telling a node's live pages to leave it ("abandon ship"): the message each socket sends,
-//! and when, so that the nodes taking the pages aren't sent them all at once.
+//! and when, so that the nodes taking the pages aren't sent them all at once. A page whose node
+//! can't serve keeps its socket until it finds another, as there may be none.
 
 use crate::pure::protocol::ChanMsg;
 use serde_json::json;
@@ -10,6 +11,11 @@ use std::time::Duration;
 pub const TOPIC: &str = "haplak";
 /// Its event.
 pub const EVENT: &str = "leave";
+/// The event telling a page that was sent [`EVENT`], and is still here, that it may stay.
+pub const STAY_EVENT: &str = "stay";
+/// The reason sent to a page whose session has ended ([`EVENT`], just before its socket closes).
+/// It connects again as itself, and isn't counted as having lost its node (`pure::figures`).
+pub const ENDED: &str = "ended";
 /// How long the sending is spread over.
 pub const SPREAD: Duration = Duration::from_secs(2);
 
@@ -18,7 +24,8 @@ pub const SPREAD: Duration = Duration::from_secs(2);
 pub enum Leave {
     /// It's stopping (a deploy, `systemctl stop`, Ctrl-C).
     Stopping,
-    /// It can't serve: no majority, far behind, or its database stopped.
+    /// It can't serve: no majority, far behind, or its database stopped. Its pages stay, saying
+    /// that changes can't be saved, until another node can take them.
     CannotServe,
 }
 
@@ -47,6 +54,16 @@ pub fn message_with(why: Leave, go: &[String]) -> String {
     ChanMsg { join_ref: None, msg_ref: None, topic: TOPIC.into(), event: EVENT.into(), payload }.encode()
 }
 
+/// The message to a page whose session has ended: `[null, null, "haplak", "leave", {"reason": "ended"}]`.
+pub fn ended_message() -> String {
+    ChanMsg { join_ref: None, msg_ref: None, topic: TOPIC.into(), event: EVENT.into(), payload: json!({"reason": ENDED}) }.encode()
+}
+
+/// The message that the node serves again: `[null, null, "haplak", "stay", {}]`.
+pub fn stay_message() -> String {
+    ChanMsg { join_ref: None, msg_ref: None, topic: TOPIC.into(), event: STAY_EVENT.into(), payload: json!({}) }.encode()
+}
+
 /// How long after being told the socket opened `n`th on the node sends the message: a
 /// fraction of `over`, from the golden ratio's sequence, so that any run of sockets (all of
 /// them, or the few opened lately) is spread across it, not bunched.
@@ -63,6 +80,8 @@ mod tests {
     fn the_message_is_a_channel_message_on_no_channel_s_topic() {
         assert_eq!(message(Leave::Stopping), r#"[null,null,"haplak","leave",{"reason":"stopping"}]"#);
         assert_eq!(message_with(Leave::Stopping, &["node2.c.example".into()]), r#"[null,null,"haplak","leave",{"go":["node2.c.example"],"reason":"stopping"}]"#);
+        assert_eq!(stay_message(), r#"[null,null,"haplak","stay",{}]"#);
+        assert_eq!(ended_message(), r#"[null,null,"haplak","leave",{"reason":"ended"}]"#);
         let m = ChanMsg::parse(&message(Leave::CannotServe)).unwrap();
         assert_eq!((m.topic.as_str(), m.event.as_str(), m.payload["reason"].as_str()), (TOPIC, EVENT, Some("cannot-serve")));
     }

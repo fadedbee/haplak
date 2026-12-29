@@ -137,11 +137,12 @@ pub fn certificate_name(r: &Rehome) -> Option<String> {
 }
 
 /// The Content Security Policy's `connect-src` sources a page needs to move: the fresh names,
-/// each node's names, or each node's address.
+/// each node's names, or each node's address, each for sockets and for asking first over HTTP
+/// (`haplak_view::pure::ready`).
 pub fn connect_sources(r: &Rehome, https: bool) -> Vec<String> {
-    let scheme = if https { "wss" } else { "ws" };
+    let schemes = if https { ["wss", "https"] } else { ["ws", "http"] };
     let live = r.live.iter().map(|l| format!("*.{l}"));
-    live.chain(r.nodes.iter().cloned()).chain(r.hosts.iter().cloned()).map(|h| format!("{scheme}://{h}")).collect()
+    live.chain(r.nodes.iter().cloned()).chain(r.hosts.iter().cloned()).flat_map(|h| schemes.map(|s| format!("{s}://{h}"))).collect()
 }
 
 /// Where pages told to leave a stopping node `me` go first: the other functioning nodes,
@@ -220,10 +221,10 @@ mod tests {
     fn the_policy_lets_pages_connect_where_they_may_move() {
         let r = rehome(&RehomeSetting::On, Some(&shop(None))).unwrap().unwrap();
         let sources = connect_sources(&r, true);
-        assert_eq!(sources[..2], ["wss://*.live.shop.example", "wss://node0.shop.example"]);
-        assert_eq!(sources.len(), 5);
+        assert_eq!(sources[..2], ["wss://*.live.shop.example", "https://*.live.shop.example"]);
+        assert_eq!(sources.len(), 10, "each name to connect to, and to ask");
         let laptop = Rehome { hosts: vec!["127.0.0.1:8081".into()], ..Rehome::default() };
-        assert_eq!(connect_sources(&laptop, false), ["ws://127.0.0.1:8081"]);
+        assert_eq!(connect_sources(&laptop, false), ["ws://127.0.0.1:8081", "http://127.0.0.1:8081"]);
     }
 
     #[test]

@@ -58,7 +58,8 @@ node checks it, as it checks a reference: a transaction that would leave a produ
 below what its basket lines hold is refused, whichever side it changes. Putting one more
 teapot in a basket when baskets already hold them all is refused; so is a stock take that
 would count fewer teapots than baskets hold. Nothing your code forgets to check can break
-it.
+it. (`#[at_most]` is its opposite, for a field that may never be more than a total: what's
+been refunded of an order, say, and its payments.)
 
 ### A View of a Product
 
@@ -181,7 +182,8 @@ Putting one back is the same, the other way:
 
 A live page can't set a cookie: its updates travel over a WebSocket, which has no headers
 to put one in. So the product page's "Put one in the basket" button is a plain HTML form,
-which the browser posts to a plain HTTP route, the shop's first, in `src/web.rs`:
+`<.form action={paths::add_to_basket()}>`, which the browser posts to a plain HTTP route,
+the shop's first, in `src/web.rs`:
 
 ```{.rust include="ch06/src/web.rs" anchor="add"}
 ```
@@ -192,8 +194,8 @@ which the browser posts to a plain HTTP route, the shop's first, in `src/web.rs`
    customer who is logged in), and adds the basket to it.
 
 The bound's refusal, `Error::BelowSum`, becomes the product page's "sold out" message. The
-route's first check is the form's token against forgery, `_csrf_token`, which the page puts
-in the form (`ctx.csrf_token()`) and the route checks with `csrf_valid`. It's signed with
+route's first check is the form's token against forgery, `_csrf_token`, which `<.form>` puts
+in the form by itself and the route checks with `csrf_valid`. It's signed with
 the cluster's secret, so any node accepts it, and a form without a recent one is refused. It
 isn't tied to one visitor, so a second defence matters as much: the session cookie is
 `SameSite=Strict`, so a browser doesn't send it with a form posted from another site, which

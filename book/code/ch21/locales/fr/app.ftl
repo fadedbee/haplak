@@ -146,7 +146,6 @@ app-basket-total = Total : { $total }
 app-basket-held =
     Nous vous les réservons : personne d’autre ne peut les prendre tant
     qu’ils sont dans votre panier.
-app-admins-only = Seuls les administrateurs de la boutique peuvent voir cette page.
 
 ## Checking out
 

@@ -47,7 +47,7 @@ impl LiveView<App> for Photos {
     async fn handle_info(&mut self, _: &mut LiveContext<App>, _: Box<dyn Any + Send>) {}
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

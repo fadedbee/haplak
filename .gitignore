@@ -11,3 +11,6 @@ target/
 demo-app-run/
 haplak-consensus/demo-run*/
 haplak-consensus/demo-dns-run*/
+
+# Local reports.
+reports/

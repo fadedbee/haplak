@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_size_upload: u64,
+    /// The most uploads an account may have going on at once.
     pub max_concurrent_upload: u32,
     pub max_size_request: u64,
+    /// The most requests an account may have going on at once, over HTTP and WebSockets.
     pub max_concurrent_requests: u32,
     pub max_calls_in_request: u32,
     pub max_objects_in_get: u32,
@@ -19,6 +21,9 @@ pub struct Limits {
     pub max_size_mailbox_name: u32,
     /// The most that an email's attachments may add up to, when one is made.
     pub max_size_attachments: u64,
+    /// The most that one request's whole answer may take, counted as it is made. A call
+    /// that would go past it answers `requestTooLarge`, and those before it are answered.
+    pub max_response_bytes: u64,
 }
 
 impl Default for Limits {
@@ -34,6 +39,7 @@ impl Default for Limits {
             max_query_results: 1000,
             max_size_mailbox_name: 200,
             max_size_attachments: 50 << 20,
+            max_response_bytes: 32 << 20,
         }
     }
 }

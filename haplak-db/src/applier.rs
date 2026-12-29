@@ -163,9 +163,12 @@ impl Applier {
         let mut compacted_at = Instant::now();
         let mut last_applied = Instant::now();
         let reason = loop {
-            let first = match self.feed.recv_timeout(Duration::from_millis(50)) {
+            // Asked to stop, it takes one more batch, of what's already waiting: while other nodes
+            // write, there's always more to come.
+            let stopping = self.stop.load(Ordering::Relaxed);
+            let first = match self.feed.recv_timeout(if stopping { Duration::ZERO } else { Duration::from_millis(50) }) {
                 Ok(f) => f,
-                Err(RecvTimeoutError::Timeout) if !self.stop.load(Ordering::Relaxed) => {
+                Err(RecvTimeoutError::Timeout) if !stopping => {
                     // Idle: don't leave the last commits non-durable for long.
                     if dirty && last_durable.elapsed() >= self.durable_every {
                         if let Err(e) = self.commit_durable() {
@@ -237,6 +240,9 @@ impl Applier {
                     Ok(()) => (dirty, last_durable, compacted_to) = (false, Instant::now(), slot),
                     Err(e) => break Some(e),
                 }
+            }
+            if stopping {
+                break None;
             }
         };
         // Make everything applied so far durable.

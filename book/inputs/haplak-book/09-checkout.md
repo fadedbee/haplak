@@ -152,7 +152,8 @@ So the checkout page keeps the total it showed in its own state, and when the fo
    now, shows it, and says why it didn't place the order.
 2. Today's date, for the card's expiry: `db.now()` is the time by the cluster's clocks, and
    it's read here, outside the transaction (Chapter 10 says why, for both).
-3. Placed: on to the order's page.
+3. Placed: on to the order's page. It takes the checkout's place in the browser's history, so
+   that Back doesn't lead to a checkout with nothing in its basket.
 
 The page's check happens on this node's snapshot, a moment before the transaction. The
 transaction then checks again, against the log, that the basket holds exactly the items the

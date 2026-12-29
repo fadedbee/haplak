@@ -1,6 +1,6 @@
 //! Emails telling a user about a change to how they log in: their two-factor login turned
 //! on or off, removed by an admin, or a recovery code used; a link made to their account by an
-//! admin; their recovery address changed. Sent only to a confirmed address (the recovery
+//! admin; their address, or their recovery address, changed. Sent only to a confirmed address (the recovery
 //! address, in an app with them), with email on; queued in the transaction that makes the
 //! change.
 
@@ -42,7 +42,7 @@ impl Notice {
 }
 
 impl Auth {
-    /// The notice of `kind` (`on`, `off`, `removed`, `recovery`, `link` or `address`), in
+    /// The notice of `kind` (`on`, `off`, `removed`, `recovery`, `link`, `email` or `address`), in
     /// `lang`, if email is on.
     pub(crate) fn notice_parts(&self, lang: &Lang, kind: &str) -> Option<Notice> {
         self.mail.as_ref()?;
@@ -52,6 +52,7 @@ impl Auth {
             "off" => msg!("auth-mail-2fa-off", app = app),
             "removed" => msg!("auth-mail-2fa-removed", app = app),
             "link" => msg!("auth-mail-link-made", app = app),
+            "email" => msg!("auth-mail-email-changed", app = app),
             "address" => msg!("auth-mail-recovery-changed", app = app),
             _ => msg!("auth-mail-2fa-recovery", app = app),
         };

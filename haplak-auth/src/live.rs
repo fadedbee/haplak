@@ -12,7 +12,7 @@
 //!   password, logging out everywhere, and (with email on) the email address, or the recovery
 //!   address; and the links admins have made for them.
 
-use crate::auth::{HasAuth, Login, LoginWith};
+use crate::auth::{HasAuth, Login, LoginWith, page_user};
 use crate::pure::checks::{check_password, parse_email, parse_username};
 use crate::pure::paths;
 use haplak_view::{Form, LiveContext, LiveView, Message, Params, Refusal, Rendered, Template, msg};
@@ -47,6 +47,7 @@ pub(crate) fn problem_message(code: &str) -> Option<Message> {
         "username" => msg!("auth-username-invalid", min = crate::pure::checks::USERNAME_MIN, max = crate::pure::checks::USERNAME_MAX),
         "code-locked" => msg!("auth-code-locked"),
         "code-unavailable" => msg!("auth-2fa-unavailable"),
+        "no-links" => msg!("auth-no-links"),
         "invalid" | "unavailable" => msg!("auth-unavailable"),
         _ => return None,
     })
@@ -84,7 +85,6 @@ fn login_wrong(mode: LoginWith) -> Message {
 pub struct LoginLive {
     form: Form,
     trigger: bool,
-    csrf: String,
     open_signup: bool,
     /// Email is on, so a reset link can be asked for.
     mail: bool,
@@ -103,7 +103,7 @@ impl<S: HasAuth> LiveView<S> for LoginLive {
         if params.value("problem") == "wrong" {
             form.set_problem(login_wrong(auth.config.login_with));
         }
-        Ok(LoginLive { form, trigger: false, csrf: ctx.csrf_token().to_string(), open_signup, mail, label })
+        Ok(LoginLive { form, trigger: false, open_signup, mail, label })
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
@@ -125,7 +125,7 @@ impl<S: HasAuth> LiveView<S> for LoginLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -180,7 +180,6 @@ pub(crate) async fn check_new_user<S: HasAuth>(form: &mut Form, ctx: &LiveContex
 pub struct RegisterLive {
     form: Form,
     trigger: bool,
-    csrf: String,
     open_signup: bool,
     /// What the mode asks for.
     ask_name: bool,
@@ -194,7 +193,7 @@ impl<S: HasAuth> LiveView<S> for RegisterLive {
         let auth = ctx.state().auth();
         let open_signup = auth.signups_open();
         let (ask_name, ask_email) = auth.config.login_with.asks();
-        Ok(RegisterLive { form: form_with_problem(params), trigger: false, csrf: ctx.csrf_token().to_string(), open_signup, ask_name, ask_email })
+        Ok(RegisterLive { form: form_with_problem(params), trigger: false, open_signup, ask_name, ask_email })
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
@@ -207,7 +206,7 @@ impl<S: HasAuth> LiveView<S> for RegisterLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -229,7 +228,6 @@ pub struct AccountLive {
     notice: Option<String>,
     form: Form,
     trigger: bool,
-    csrf: String,
     /// Email is on.
     mail: bool,
     /// Their address may be removed (they log in otherwise).
@@ -276,8 +274,7 @@ impl AccountLive {
 impl<S: HasAuth> LiveView<S> for AccountLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-title-account")));
-        // `require_user` normally refused already; this page never shows without a user.
-        let Some(user) = ctx.state().auth().user(ctx.session()).await else { return Err(Refusal::Redirect(paths::login())) };
+        let user = page_user(ctx).await?;
         let mut form = Form::new();
         if let Some(m) = account_problem(params.value("problem")) {
             form.set_problem(m);
@@ -314,7 +311,6 @@ impl<S: HasAuth> LiveView<S> for AccountLive {
             id: user.id,
             form,
             trigger: false,
-            csrf: ctx.csrf_token().to_string(),
         })
     }
 
@@ -337,6 +333,6 @@ impl<S: HasAuth> LiveView<S> for AccountLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

@@ -234,6 +234,16 @@ fn differences(held: &ModelDef, ours: &ModelDef) -> Vec<String> {
             _ => {}
         }
     }
+    let names: BTreeSet<&String> = held.sums.keys().chain(ours.sums.keys()).collect();
+    for n in names {
+        match (held.sums.get(n), ours.sums.get(n)) {
+            (None, _) => out.push(format!("sum {n} is new")),
+            (_, None) => out.push(format!("sum {n} is gone")),
+            (Some(a), Some(b)) if (&a.by, &a.over, a.of) != (&b.by, &b.over, b.of) => out.push(format!("sum {n}")),
+            (Some(a), Some(b)) if a.at_most != b.at_most => out.push(format!("the most {n} can be")),
+            _ => {}
+        }
+    }
     out
 }
 
@@ -381,6 +391,19 @@ mod tests {
         };
         assert_eq!(one(item(1, &[("tag", false)])), Finding::Newer { name: "Item".into(), held: 2, ours: 1 });
         assert_eq!(one(item(2, &[("tag", true), ("size", false)])), Finding::Changed { name: "Item".into(), version: 2, how: vec!["index size is new".into(), "index tag".into()] });
+        // Sums, and an upper bound on one.
+        let how = |held: Schema, ours: Schema| match judged(&holds(held, 5), &ours, Reads::default()).remove(0) {
+            Finding::Changed { how, .. } => how,
+            other => panic!("{other:?}"),
+        };
+        let summed = |bound: Option<&str>| {
+            let mut s = item(1, &[]).sum(ITEM, "size", None);
+            s.models.get_mut(&ITEM).unwrap().sums.get_mut("size").unwrap().at_most = bound.map(|sum| crate::pure::schema::SumRef { model: 2, sum: sum.into() });
+            s
+        };
+        assert_eq!(how(item(1, &[]), summed(None)), ["sum size is new"]);
+        assert_eq!(how(summed(None), item(1, &[])), ["sum size is gone"]);
+        assert_eq!(how(summed(None), summed(Some("held"))), ["the most size can be"]);
         assert!(matches!(one(item(3, &[("tag", true)])), Finding::Impossible { .. }));
     }
 

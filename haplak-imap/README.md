@@ -16,6 +16,7 @@ haplak_imap::serve(stream, client_ip, Tls::Implicit(rustls_config), &config, Tim
 - **`Tls::Implicit`** is for port 993, **`Tls::Starttls`** for 143. Nobody can log in before TLS: `LOGIN` and `AUTHENTICATE PLAIN` are refused, and `LOGINDISABLED` is advertised.
 - **Mailbox names** reach the store in UTF-8, with `/` between their parts, whether the client sent modified UTF-7 or (after `ENABLE UTF8=ACCEPT`) UTF-8.
 - **Mailboxes are known by their UIDVALIDITY** once open, so a store should never give two mailboxes the same one.
+- **`Store::room`** is asked before a client is told to send a large literal (a message to append). Return something that gives the room back when it's dropped, or `None` to refuse. It always has room unless you implement it, so a public server should.
 - **`Store::changed`** resolves when the account may have changed. `IDLE` waits on it, and every command asks `Store::changes` what happened since the client last heard, so changes made by other connections, or other programs, are told as RFC 3501 asks (never an expunge during `FETCH`, `STORE` or `SEARCH`).
 - **`Store::still`** is asked before each command. Say no when a password has been taken back, and the connection ends.
 - **Modseqs** are the store's: one number that grows with every change will do. `CONDSTORE` and `QRESYNC` are built on them.
@@ -26,7 +27,12 @@ haplak_imap::serve(stream, client_ip, Tls::Implicit(rustls_config), &config, Tim
 
 ## Limits
 
+- Answers are sent as they're made, so a large `FETCH` holds little more than one message at a time. A client that stops reading is sent away after 60 seconds without progress (`Timeouts::write`).
 - A literal larger than the append limit is refused with `[TOOBIG]` before the client sends it. A non-synchronising literal (`LITERAL-`) may be 4096 bytes at most; a client that sends a larger one is sent away, as it can't be stopped.
+- A command may be 64 KiB long, and one literal in it longer than that if there's room (`Store::room`). Without room it's refused with `[LIMIT]`, before the client sends it.
+- Before anyone has logged in, a command may be 8 KiB, literals included, and logging in may take 60 seconds in all (`Timeouts::login`).
+- A client that stops in the middle of a command is sent away after 60 seconds (`Timeouts::command`).
+- A LIST pattern may be 1024 bytes long.
 - Three wrong passwords end a connection. The store decides on lockouts, and says so with `Refused::LockedOut`.
 
 ## Testing

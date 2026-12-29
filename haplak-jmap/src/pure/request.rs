@@ -2,6 +2,7 @@
 //! creation ids that later calls may refer to (§5.3).
 
 use super::error::{MethodError, RequestError};
+use super::size::Room;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::ser::{SerializeTuple, Serializer};
 use serde::{Deserialize, Serialize};
@@ -120,8 +121,8 @@ pub fn check(request: &Request, max_calls: usize) -> Result<(), RequestError> {
 }
 
 /// The arguments with each `#name` (a result reference) replaced by `name` and what it
-/// points at, in the responses so far.
-pub fn resolve(mut arguments: Map<String, Value>, responses: &[Invocation]) -> Result<Map<String, Value>, MethodError> {
+/// points at, in the responses so far. What is copied out of them must fit in `room`.
+pub fn resolve(mut arguments: Map<String, Value>, responses: &[Invocation], mut room: Room) -> Result<Map<String, Value>, MethodError> {
     let referring: Vec<String> = arguments.keys().filter(|k| k.starts_with('#')).cloned().collect();
     for key in referring {
         let name = &key[1..];
@@ -138,38 +139,57 @@ pub fn resolve(mut arguments: Map<String, Value>, responses: &[Invocation]) -> R
         if response.name != method {
             return Err(MethodError::invalid_result_reference(format!("Call {of}'s response is {}, not {method}", response.name)));
         }
-        let found = pointer(&Value::Object(response.arguments.clone()), path).ok_or_else(|| MethodError::invalid_result_reference(format!("{path} points at nothing in {of}'s response")))?;
+        let found = match path.strip_prefix('/') {
+            Some(rest) => {
+                let (token, after) = step(rest);
+                response.arguments.get(&token).map_or(Ok(None), |v| pointer(v, after, &mut room))?
+            }
+            None if path.is_empty() => {
+                room.take_map(&response.arguments)?;
+                Some(Value::Object(response.arguments.clone()))
+            }
+            None => None,
+        };
+        let found = found.ok_or_else(|| MethodError::invalid_result_reference(format!("{path} points at nothing in {of}'s response")))?;
         arguments.insert(name.to_string(), found);
     }
     Ok(arguments)
 }
 
 /// What a JSON Pointer (RFC 6901) points at, where `*` in an array applies the rest of the
-/// pointer to each item, flattening arrays it finds (RFC 8620 §3.7).
-pub fn pointer(value: &Value, path: &str) -> Option<Value> {
+/// pointer to each item, flattening arrays it finds (RFC 8620 §3.7). `None` is for nothing,
+/// and it's an error if the copy doesn't fit in `room`.
+pub fn pointer(value: &Value, path: &str, room: &mut Room) -> Result<Option<Value>, MethodError> {
     let Some(rest) = path.strip_prefix('/') else {
-        return path.is_empty().then(|| value.clone());
+        if !path.is_empty() {
+            return Ok(None);
+        }
+        room.take(value)?;
+        return Ok(Some(value.clone()));
     };
-    let (token, after) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
-    };
-    let token = token.replace("~1", "/").replace("~0", "~");
+    let (token, after) = step(rest);
     match value {
         Value::Array(items) if token == "*" => {
             let mut all = Vec::new();
             for item in items {
-                match pointer(item, after)? {
-                    Value::Array(inner) => all.extend(inner),
-                    one => all.push(one),
+                match pointer(item, after, room)? {
+                    Some(Value::Array(inner)) => all.extend(inner),
+                    Some(one) => all.push(one),
+                    None => return Ok(None),
                 }
             }
-            Some(Value::Array(all))
+            Ok(Some(Value::Array(all)))
         }
-        Value::Array(items) => pointer(items.get(token.parse::<usize>().ok()?)?, after),
-        Value::Object(map) => pointer(map.get(&token)?, after),
-        _ => None,
+        Value::Array(items) => token.parse::<usize>().ok().and_then(|i| items.get(i)).map_or(Ok(None), |v| pointer(v, after, room)),
+        Value::Object(map) => map.get(&token).map_or(Ok(None), |v| pointer(v, after, room)),
+        _ => Ok(None),
     }
+}
+
+/// A pointer's first token, unescaped, and the pointer after it.
+fn step(rest: &str) -> (String, &str) {
+    let (token, after) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    (token.replace("~1", "/").replace("~0", "~"), after)
 }
 
 /// An id, or `#name` for one made earlier in the request, as the id it is.
@@ -213,23 +233,26 @@ mod tests {
             Invocation::new("Thread/get", json!({"list": [{"emailIds": ["a", "b"]}, {"emailIds": ["c"]}]}).as_object().unwrap().clone(), "t"),
         ];
         let args = json!({"#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}}).as_object().unwrap().clone();
-        assert_eq!(resolve(args, &earlier).unwrap()["ids"], json!(["a", "b"]));
+        assert_eq!(resolve(args, &earlier, Room::new(1000)).unwrap()["ids"], json!(["a", "b"]));
         let args = json!({"#ids": {"resultOf": "g", "name": "Email/get", "path": "/list/*/threadId"}}).as_object().unwrap().clone();
-        assert_eq!(resolve(args, &earlier).unwrap()["ids"], json!(["t1", "t2"]));
+        assert_eq!(resolve(args, &earlier, Room::new(1000)).unwrap()["ids"], json!(["t1", "t2"]));
         // Arrays found through `*` are flattened.
         let args = json!({"#ids": {"resultOf": "t", "name": "Thread/get", "path": "/list/*/emailIds"}}).as_object().unwrap().clone();
-        assert_eq!(resolve(args, &earlier).unwrap()["ids"], json!(["a", "b", "c"]));
+        assert_eq!(resolve(args.clone(), &earlier, Room::new(1000)).unwrap()["ids"], json!(["a", "b", "c"]));
+        assert_eq!(resolve(args, &earlier, Room::new(100)).unwrap_err().kind, "requestTooLarge");
+        let args = json!({"#all": {"resultOf": "q", "name": "Email/query", "path": ""}}).as_object().unwrap().clone();
+        assert_eq!(resolve(args, &earlier, Room::new(1000)).unwrap()["all"], json!({"ids": ["a", "b"]}));
         for bad in [
             json!({"#ids": {"resultOf": "q", "name": "Email/get", "path": "/ids"}}),
             json!({"#ids": {"resultOf": "x", "name": "Email/query", "path": "/ids"}}),
             json!({"#ids": {"resultOf": "q", "name": "Email/query", "path": "/nothing"}}),
             json!({"#ids": "q"}),
         ] {
-            assert_eq!(resolve(bad.as_object().unwrap().clone(), &earlier).unwrap_err().kind, "invalidResultReference", "{bad}");
+            assert_eq!(resolve(bad.as_object().unwrap().clone(), &earlier, Room::new(1000)).unwrap_err().kind, "invalidResultReference", "{bad}");
         }
         let both = json!({"ids": [], "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}});
-        assert_eq!(resolve(both.as_object().unwrap().clone(), &earlier).unwrap_err().kind, "invalidArguments");
-        assert_eq!(pointer(&json!({"a/b": {"~": 1}}), "/a~1b/~0"), Some(json!(1)));
+        assert_eq!(resolve(both.as_object().unwrap().clone(), &earlier, Room::new(1000)).unwrap_err().kind, "invalidArguments");
+        assert_eq!(pointer(&json!({"a/b": {"~": 1}}), "/a~1b/~0", &mut Room::new(1000)), Ok(Some(json!(1))));
     }
 
     #[test]

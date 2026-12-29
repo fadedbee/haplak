@@ -1,7 +1,7 @@
 //! Every macro, used from a crate that depends on haplak alone.
 
 use haplak::prelude::*;
-use haplak::view::{Form, I18n, Lang, Params};
+use haplak::view::{Form, I18n, Lang, Params, RenderContext};
 use haplak_test_app::*;
 
 #[test]
@@ -19,7 +19,7 @@ fn the_model_is_a_model() {
 fn templates_render_through_the_catalogue() {
     let i18n = I18n::new(&[haplak::view::CATALOGUE, CATALOGUE], "en-GB").unwrap();
     let lang = i18n.lang("en-GB", haplak::view::TimeZone::UTC);
-    let html = ProductPage { name: "Teapot".into(), count: 3 }.render(&lang).to_html();
+    let html = ProductPage { name: "Teapot".into(), count: 3 }.render(&RenderContext::new(&lang)).to_html();
     assert!(html.contains("<h1>Teapot</h1>") && html.contains("3 in stock"), "{html}");
     let text = haplak::view::TextTemplate::render_text(&ProductText { name: "Teapot" }, &lang);
     assert_eq!(text.trim(), "The product is Teapot.");

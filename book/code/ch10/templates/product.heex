@@ -15,14 +15,12 @@
 <p :if={!@product.discontinued} class="muted" id="stock">
   {t("app-in-stock", count = @product.available)}
 </p>
-<form :if={!@product.discontinued} method="post"
-      action={paths::add_to_basket()}>
-  <input type="hidden" name="_csrf_token" value={&@csrf}>
+<.form :if={!@product.discontinued} action={paths::add_to_basket()}>
   <input type="hidden" name="product" value={@product.id}>
   <button disabled={@product.available == 0}>
     {t("app-basket-add")}
   </button>
-</form>
+</.form>
 <p :if={@problem.is_some()} class="error" role="alert">
   {@problem.clone()}
 </p>

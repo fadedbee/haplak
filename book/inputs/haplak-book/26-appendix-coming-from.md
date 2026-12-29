@@ -24,7 +24,7 @@ deep.
 | Indexes over several columns, partial ones | `add_index` | `Meta.indexes` | `create index` | `index(fields(a, b))`, `index(name = "..", by = function)` on the model (Chapter 11) |
 | Deleting what belongs to a row | `dependent: :destroy` | `on_delete=CASCADE` | `on_delete: :delete_all` | `#[reference(on_delete = "cascade")]` (Chapters 6, 13) |
 | A row with worked-out columns (a view) | a SQL view, a gem (`scenic`) | `annotate` | `select_merge` | a `db_view` struct, read by key, by index or in a query, and watched (Chapter 6) |
-| A rule about the data (`CHECK`) | a check constraint | `Meta` constraints | a check constraint | `#[at_least(..)]`, which can compare a field with a total of another table's rows (Chapter 6) |
+| A rule about the data (`CHECK`) | a check constraint | `Meta` constraints | a check constraint | `#[at_least(..)]` or `#[at_most(..)]`, which can compare a field with a total of another table's rows (Chapter 6) |
 | Looking at the data | `rails console`, `dbconsole` | `manage.py shell`, the admin | `iex -S mix` | `shop console`, and the data pages for admins (Chapters 3, 22) |
 | Associations | `belongs_to`, `has_many` | `ForeignKey` | `belongs_to`, `has_many` | a `Ref<M>` field, checked by the database, followed with `tx.follow`; `tx.belonging_to::<B>(&row)` for the other direction (Chapters 6, 8, 9, 13) |
 | Ids | `id` column | `AutoField` | `id` column (`:id`) | an `id` field you write, `#[primary_key(serial)]`, and `tx.insert_serial` (Chapter 3) |
@@ -133,7 +133,13 @@ local rows, not a query to a server. Appendix H says when a list in a row would 
 haplak-view speaks LiveView's own protocol to LiveView's own JavaScript (Chapter 23), so
 `mount`, `handle_event`, `handle_info`, `handle_params`, `push_patch`, `live_session`,
 `on_mount` and flash all mean what you expect. The differences: assigns are a struct's
-fields, checked by the compiler; templates are compiled into the binary; and PubSub is
-replaced by database watches, which reach every page on every node because every node applies
-every change (Chapter 4). Stateful components (LiveComponents) and streams aren't there yet
+fields, checked by the compiler (what `on_mount` assigns, it keeps with `ctx.put`, and a
+view or layout reads with `ctx.get`); a route's action is named in the router, with
+`live_action`, and read with `ctx.action()`; for `replace: true`, there are
+`ctx.replace_patch` and `ctx.replace_navigate`, or `replace` on a link; there's no
+`live_socket_id` to set, as haplak-auth closes a user's open pages itself when their
+sessions end; `<.form>` adds its token against forgery when it has an `action`, as Phoenix's
+does, but takes no `for`; templates are compiled into the binary; and PubSub is replaced by
+database watches, which reach every page on every node because every node applies every
+change (Chapter 4). Stateful components (LiveComponents) and streams aren't there yet
 (Chapter 16).

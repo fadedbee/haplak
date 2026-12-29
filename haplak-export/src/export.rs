@@ -50,6 +50,12 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
         if !named {
             continue;
         }
+        if !has_exported_key(codec, opts) {
+            if opts.models.is_empty() {
+                continue; // see `left_out`
+            }
+            return Err(Error::Refused(format!("{}'s primary key is marked #[secret] or #[export(skip)], so only a backup (--backup) can hold its rows", codec.name)));
+        }
         let Some(def) = recorded.models.get(&codec.id) else {
             if opts.models.is_empty() {
                 continue; // not in this database yet
@@ -85,6 +91,17 @@ pub(crate) fn select(models: &Models, recorded: &Schema, opts: &ExportOptions) -
         }
     }
     Ok(out)
+}
+
+/// Whether this export may hold the model's key: without it, its rows couldn't be told apart.
+fn has_exported_key(codec: &ModelCodec, opts: &ExportOptions) -> bool {
+    opts.backup || codec.fields.primaries().iter().all(|f| f.exported())
+}
+
+/// The recorded models that an export of every model leaves out, as their keys are withheld.
+fn left_out(models: &Models, recorded: &Schema, opts: &ExportOptions) -> Vec<String> {
+    let withheld = |c: &&ModelCodec| opts.models.is_empty() && recorded.models.contains_key(&c.id) && !has_exported_key(c, opts);
+    models.codecs().filter(withheld).map(|c| c.name.to_string()).collect()
 }
 
 /// Whether a field's shape is a reference (or an optional one) to a serial model's key, or
@@ -128,6 +145,9 @@ pub struct Summary {
     /// Rows (a snapshot) or changes (a change export).
     pub rows: u64,
     pub models: Vec<String>,
+    /// Models left out, as their primary keys are marked `#[secret]` or `#[export(skip)]`: only
+    /// a backup holds them.
+    pub left_out: Vec<String>,
 }
 
 pub(crate) fn rfc3339(ms: u64) -> String {
@@ -175,11 +195,11 @@ fn header(kind: jsonl::Kind, cluster: &str, since: Option<u64>, next: u64, time_
     }
 }
 
-/// A row's value as a JSON export writes it: without the fields marked `#[export(skip)]`,
-/// but for a backup, whose blobs are copied beside it.
+/// A row's value as a JSON export writes it: without the fields marked `#[export(skip)]`
+/// or `#[secret]`, but for a backup, whose blobs are copied beside it.
 fn for_json(s: &Selected, mut value: J, items: &mut Items, backup: bool) -> Result<J, String> {
     if !backup && let J::Object(o) = &mut value {
-        for f in s.codec.fields.fields.iter().filter(|f| f.export_skip) {
+        for f in s.codec.fields.fields.iter().filter(|f| !f.exported()) {
             o.remove(&f.name);
         }
     }
@@ -239,6 +259,7 @@ fn counters<'t>(snap: &haplak_db::RedbSnapshot, models: &Models, tables: &[&'t T
 
 pub fn snapshot(source: &mut Source, models: &Models, opts: &ExportOptions, w: &mut dyn io::Write) -> Result<Summary, Error> {
     let sel = select(models, &source.schema(), opts)?;
+    let left_out = left_out(models, &source.schema(), opts);
     let next = source.next_slot();
     let time = source.snap.last_time().map_err(Error::Storage)?;
     let mut out = Out::new(w);
@@ -326,7 +347,7 @@ pub fn snapshot(source: &mut Source, models: &Models, opts: &ExportOptions, w: &
         if d == Dialect::Postgres {
             out.put("COMMIT;\n")?;
         }
-        return Ok(Summary { next, rows, models: sel.iter().map(|s| s.codec.name.to_string()).collect() });
+        return Ok(Summary { next, rows, models: sel.iter().map(|s| s.codec.name.to_string()).collect(), left_out });
     }
     // JSON Lines.
     out.put(&jsonl::line(&header(jsonl::Kind::Snapshot, cluster, None, next, time, opts, &sel, &BTreeMap::new())))?;
@@ -354,13 +375,14 @@ pub fn snapshot(source: &mut Source, models: &Models, opts: &ExportOptions, w: &
     }
     let sha256 = out.sha256();
     out.put(&jsonl::line(&jsonl::Trailer { end: true, rows, next, sha256 }))?;
-    Ok(Summary { next, rows, models: sel.iter().map(|s| s.codec.name.to_string()).collect() })
+    Ok(Summary { next, rows, models: sel.iter().map(|s| s.codec.name.to_string()).collect(), left_out })
 }
 
 /// Renders the slots of a change export (a file, or the live stream) one at a time.
 pub(crate) struct ChangeRun<'m> {
     pub models: &'m Models,
     pub sel: Vec<Selected>,
+    left_out: Vec<String>,
     exported: BTreeSet<TableId>,
     pub held: BTreeMap<TableId, Held>,
     #[cfg_attr(not(any(feature = "mariadb", feature = "postgres")), allow(dead_code))]
@@ -414,7 +436,8 @@ impl<'m> ChangeRun<'m> {
                 return Err(Error::SchemaChanged(Stop { model: s.codec.name.to_string(), slot: since, from: None, to: s.codec.version }));
             }
         }
-        Ok(ChangeRun { models, sel, exported, held, format: opts.format, backup: opts.backup, per_slot, changes: 0 })
+        let left_out = left_out(models, &now, opts);
+        Ok(ChangeRun { models, sel, left_out, exported, held, format: opts.format, backup: opts.backup, per_slot, changes: 0 })
     }
 
     fn table(&self, model: TableId) -> Option<&Selected> {
@@ -665,9 +688,9 @@ pub fn changes(source: &mut Source, log: &LogFrom, models: &Models, since: u64, 
         out.put(&sql::bookkeeping_set(d, &bookkeeping_facts(&cluster, end, time, d, &refs)))?;
         out.put("COMMIT;\n")?;
         out.put(sql::changes_end(d))?;
-        return Ok(Summary { next: end, rows: run.changes, models: run.sel.iter().map(|s| s.codec.name.to_string()).collect() });
+        return Ok(Summary { next: end, rows: run.changes, models: run.sel.iter().map(|s| s.codec.name.to_string()).collect(), left_out: run.left_out });
     }
     let sha256 = out.sha256();
     out.put(&jsonl::line(&jsonl::Trailer { end: true, rows: run.changes, next: end, sha256 }))?;
-    Ok(Summary { next: end, rows: run.changes, models: run.sel.iter().map(|s| s.codec.name.to_string()).collect() })
+    Ok(Summary { next: end, rows: run.changes, models: run.sel.iter().map(|s| s.codec.name.to_string()).collect(), left_out: run.left_out })
 }

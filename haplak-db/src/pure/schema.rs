@@ -60,6 +60,12 @@ pub struct SumDef {
     /// that would leave a row below it is refused, on every node (`Outcome::BelowSum`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_least: Option<SumRef>,
+    /// The other bound: each row's value is at most another model's sum, for the group that is
+    /// this row (an order's `refunded` is at most its payments' `amount_by_order`). A write that
+    /// would leave a row above it is refused, on every node (`Outcome::AboveSum`), whether it
+    /// raises the value or lowers the sum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<SumRef>,
 }
 
 /// A sum of another model, which a bound names: its model and its name. It is grouped by a
@@ -161,7 +167,7 @@ impl Schema {
     /// Gives `model` sum `name`, grouped by index `by` (or not), for tests.
     pub fn sum(mut self, model: TableId, name: &str, by: Option<&str>) -> Schema {
         let def = self.models.get_mut(&model).expect("the model is defined");
-        def.sums.insert(name.to_string(), SumDef { by: by.map(str::to_string), over: None, building: false, of: IntType::I64, at_least: None });
+        def.sums.insert(name.to_string(), SumDef { by: by.map(str::to_string), over: None, building: false, of: IntType::I64, at_least: None, at_most: None });
         self
     }
 
@@ -198,7 +204,7 @@ impl ModelDef {
     pub fn same_as(&self, other: &ModelDef) -> bool {
         let shape = |d: &ModelDef| {
             let indexes: Vec<_> = d.indexes.iter().map(|(n, i)| (n.clone(), i.unique, i.references, i.over.clone())).collect();
-            let sums: Vec<_> = d.sums.iter().map(|(n, s)| (n.clone(), s.by.clone(), s.over.clone(), s.of)).collect();
+            let sums: Vec<_> = d.sums.iter().map(|(n, s)| (n.clone(), s.by.clone(), s.over.clone(), s.of, s.at_most.clone())).collect();
             (d.name.clone(), d.version, d.encoding, indexes, sums)
         };
         let fields = match (&self.fields_hash, &other.fields_hash) {

@@ -8,10 +8,7 @@ pub mod pure;
 
 use crate::pure::paths;
 use haplak::db::{Database, Models};
-use haplak::view::{
-    Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered,
-    Template, escape,
-};
+use haplak::view::{Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered, escape};
 use std::sync::{Arc, LazyLock};
 
 /// The app's messages, from `locales/` (every key starts `app-`).
@@ -47,11 +44,10 @@ struct Layout {
 }
 
 fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
-    Layout {
+    ctx.render(&Layout {
         node: ctx.state().node.clone(),
         inner,
-    }
-    .render(ctx.lang())
+    })
 }
 
 // ANCHOR: root

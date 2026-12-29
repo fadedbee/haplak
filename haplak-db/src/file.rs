@@ -1,5 +1,5 @@
-//! Opening a database file, and compacting one (the compaction plan's step 5, offline
-//! only as the billion-row plan decided): deleted rows free redb pages for reuse, but the
+//! Opening a database file, and compacting one (only while its node
+//! is stopped): deleted rows free redb pages for reuse, but the
 //! file doesn't shrink, and old values can linger in free pages until they are reused.
 //! redb's `Database::compact` rewrites the file without them. It needs the file to itself,
 //! and on a large file takes far longer than a start should, so a database never does it

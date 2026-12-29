@@ -12,6 +12,7 @@ pub const STRUCTS: &[(&str, &[&str])] = &[
     ("DnsConfig", &["node", "dns"]),
     ("DbConfig", &["db"]),
     ("MailConfig", &["mail"]),
+    ("AuthOverrides", &["auth"]),
     ("TlsConfig", &["tls"]),
 ];
 
@@ -52,6 +53,7 @@ mod tests {
         assert_eq!(path("BlobsConfig", "blobs_max_bytes").unwrap(), ["node", "blobs", "max_bytes"]);
         assert_eq!(path("DnsConfig", "dns").unwrap(), ["node", "dns"]);
         assert_eq!(path("DbConfig", "path").unwrap(), ["db", "path"]);
+        assert_eq!(path("AuthOverrides", "admins_need_2fa").unwrap(), ["auth", "admins_need_2fa"]);
         assert_eq!(path("Other", "x"), None);
         assert!(is_presence("DnsConfig", "dns") && !is_presence("DnsConfig", "zone"));
         assert_eq!(path("TlsConfig", "tls").unwrap(), ["tls"]);

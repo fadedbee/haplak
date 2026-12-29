@@ -69,8 +69,8 @@ customer's own address (a Draft note there) would make it surer.
   *Instead,* for rows of two tables side by side: a join in `query!` (Appendix G), or
   `tx.follow`.
 - **A bound compares a field with one total** (Chapter 6): `#[at_least(..)]` says a
-  whole-number field never falls below a sum grouped by a reference to its row. *Instead,*
-  for any other rule: check it in the transaction, which reads what the rule is about, and so
+  whole-number field never falls below a sum grouped by a reference to its row, and
+  `#[at_most(..)]` that it never rises above one. *Instead,* for any other rule: check it in the transaction, which reads what the rule is about, and so
   runs again if that changes.
 - **References inside a list are refused, never cleared:** a `Ref` inside a `Vec` or a struct
   is checked (if the struct is `#[haplak::embedded]`), but removing the row it names can only
@@ -96,7 +96,9 @@ customer's own address (a Draft note there) would make it surer.
   can no longer write it (Chapter 14). `deploy.sh` refuses to deploy it (Chapter 20).
 - **Until Haplak 1.0, a release may change the format of the database,** and then can't read
   data from the release before. `deploy.sh` finds out before it changes anything, and stops;
-  `deploy.sh wipe` starts again with no data (Chapter 20).
+  `deploy.sh wipe` starts again with no data (Chapter 20). Until then, only the minor and patch
+  numbers of its version change, and a new minor version may break things. From 1.0.0 the
+  numbers obey semantic versioning.
 - **Upgrades to the nodes' message format** (rare) need every node upgraded at once (Chapter
   23).
 - **Restoring a backup into a cluster of three** isn't yet possible (Appendix D, a Draft

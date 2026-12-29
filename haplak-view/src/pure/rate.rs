@@ -19,9 +19,10 @@
 //! Pure: times are milliseconds, passed in.
 
 use std::collections::HashMap;
-use std::fmt;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::time::Duration;
+
+pub use haplak_config::pure::network::Network;
 
 /// Most (limit, who) pairs tracked at once.
 pub const MAX_KEYS: usize = 100_000;
@@ -58,32 +59,6 @@ impl Rate {
     /// The ms one request uses up.
     fn interval(&self) -> u64 {
         (self.period_ms / self.count as u64).max(1)
-    }
-}
-
-/// A client's network: an IPv4 address, or an IPv6 /64.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Network(IpAddr);
-
-impl Network {
-    pub fn of(ip: IpAddr) -> Network {
-        match ip {
-            IpAddr::V4(v4) => Network(IpAddr::V4(v4)),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Network(IpAddr::V4(v4)),
-                None => Network(IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !((1u128 << 64) - 1)))),
-            },
-        }
-    }
-}
-
-/// "192.0.2.1", or "2001:db8:1:2::/64".
-impl fmt::Display for Network {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            IpAddr::V4(v4) => write!(f, "{v4}"),
-            IpAddr::V6(v6) => write!(f, "{v6}/64"),
-        }
     }
 }
 
@@ -225,12 +200,6 @@ mod tests {
         // The hour's three are spent: its wait, the longer, is given.
         assert_eq!(r.check("email", &ann(), &both, 60_000), Err(1_200_000 - 60_000));
         assert_eq!(r.len(), 2, "one entry per rate");
-    }
-
-    #[test]
-    fn networks_show_as_addresses_or_prefixes() {
-        assert_eq!(Network::of("192.0.2.1".parse().unwrap()).to_string(), "192.0.2.1");
-        assert_eq!(Network::of("2001:db8:1:2:3:4:5:6".parse().unwrap()).to_string(), "2001:db8:1:2::/64");
     }
 
     #[test]

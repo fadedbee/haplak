@@ -103,7 +103,7 @@ pub fn free_port() -> u16 {
 /// secret and (with `mail`) one `Memory` for their email. Its files are in a new directory
 /// under the system's, named after `name`. Returns once every node serves: their databases
 /// open together, once a quorum is up. If another process takes a port meanwhile, it starts
-/// again on others.
+/// again on others. The cluster's name is its directory's, so it never mixes with another.
 pub async fn cluster<R>(name: &str, n: u16, app: impl Fn() -> App, router: R) -> Cluster
 where
     R: Fn(&Context) -> Result<axum::Router, String> + Clone + Send + 'static,
@@ -120,7 +120,10 @@ where
     static CLUSTERS: AtomicU32 = AtomicU32::new(0);
     let mut last_error = String::new();
     for _ in 0..5 {
-        let dir = std::env::temp_dir().join(format!("haplak-{name}-{}-{}", std::process::id(), CLUSTERS.fetch_add(1, Ordering::Relaxed)));
+        // Its directory, and its cluster's name, so that its nodes drop what another test's send
+        // them: both have the same secret, and may have been given the same port.
+        let unique = format!("haplak-{name}-{}-{}", std::process::id(), CLUSTERS.fetch_add(1, Ordering::Relaxed));
+        let dir = std::env::temp_dir().join(&unique);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a test directory");
         std::fs::write(dir.join("secret"), SECRET).expect("the secret");
@@ -131,6 +134,7 @@ where
             .map(|i| {
                 let mut config = Config::default();
                 config.node.id = i;
+                config.node.cluster = unique.clone();
                 config.node.peers = peers.clone();
                 config.node.data_dir = Some(dir.join(format!("n{i}")));
                 config.node.quiet = true;

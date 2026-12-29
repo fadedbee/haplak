@@ -8,9 +8,9 @@
 //!
 //! Query parameters: `format` (`json`, `mariadb` or `postgres`), `models` (comma-separated),
 //! `since` (a change export), `gzip` (`true` for a `.gz` file; by default the response is
-//! compressed in transit when the browser accepts it). Fields marked `#[export(skip)]` and
-//! blobs never leave the cluster this way: `backup` is refused (use the `export` subcommand
-//! on a node).
+//! compressed in transit when the browser accepts it). Fields marked `#[export(skip)]` or
+//! `#[secret]`, and blobs, never leave the cluster this way: `backup` is refused (use the
+//! `export` subcommand on a node).
 
 use crate::{Error, ExportOptions, Format};
 use axum::body::{Body, Bytes};

@@ -352,6 +352,12 @@ and restarted, and the shop doesn't notice. It could as well run on cheaper host
 and nothing on production's would change. `deploy/staging/deploy.sh` deploys it, and
 `deploy/staging/deploy.sh wipe` (below) empties it.
 
+A staging cluster is as careful as production, unless you say otherwise. Two flags of `deploy
+init` relax it, and only for a domain that begins `staging-`: `--print-mail-text` has its
+nodes write each email whole to the journal, if they have no mail server, and
+`--admins-need-2fa false` lets its admins log in without the code Chapter 21 asks for. Neither
+is on just because it's a staging cluster, and for any other domain both are refused.
+
 ## The Firewall, from the Routes
 
 Each host needs few ports open, and haplak-mux writes a firewall for exactly those, from the
@@ -458,6 +464,16 @@ down (`--allow-down` goes on). To hear the answers and change nothing, use `--ch
 A program *can't use* the data if a model was changed without a new version, if a new version
 doesn't say how to read the older rows, if the data is from a newer release than the program,
 or if Haplak's own format has changed, which it may until Haplak 1.0.
+
+::: note
+**What Haplak's version numbers promise.** From 1.0.0, the first release for production,
+they'll obey the rules of *semantic versioning*\index{semantic versioning}: only a new major
+version (1.0 to 2.0) may break an app. Until then, only the minor and patch numbers change. A new
+minor version (0.5 to 0.6) may break your code, configs and data, so read its section of
+Haplak's `CHANGELOG.md` before you upgrade. A new patch version (0.6.0 to 0.6.1) breaks
+nothing. Cargo knows this rule: `haplak = "0.6.0"` in `Cargo.toml` takes a newer patch, but
+never 0.7.
+:::
 
 **The backup** is made on the first node to be upgraded, just before it is, since an export
 needs a stopped node. It stays on that host, in `/var/lib/haplak/shop/backups/`, and only the

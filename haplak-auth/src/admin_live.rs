@@ -13,7 +13,7 @@
 //! forms that register check as you type.
 
 use crate::admin::UserAction;
-use crate::auth::HasAuth;
+use crate::auth::{HasAuth, page_user, require_admin};
 use crate::pure::paths;
 use crate::live::{check_new_user, check_registration, form_with_problem, problem_message};
 use crate::{Refused, Registration};
@@ -49,7 +49,6 @@ pub struct Row {
 #[derive(Template)]
 #[template("users.heex")]
 pub struct UsersLive {
-    csrf: String,
     open_signup: bool,
     notice: Option<String>,
     problem: Option<String>,
@@ -85,16 +84,10 @@ fn rows<S: HasAuth>(ctx: &LiveContext<S>, me: u64) -> Result<Vec<Row>, Refusal> 
 impl<S: HasAuth> LiveView<S> for UsersLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-title-users")));
+        require_admin(ctx).await?;
+        let me = page_user(ctx).await?;
         let auth = ctx.state().auth();
-        let Some(me) = auth.user(ctx.session()).await else { return Err(Refusal::Redirect(paths::login())) };
-        if !me.admin {
-            return Err(Refusal::Status(403, msg!("auth-forbidden")));
-        }
-        if auth.needs_two_factor(&me) {
-            return Err(Refusal::Redirect(paths::two_factor()));
-        }
         Ok(UsersLive {
-            csrf: ctx.csrf_token().to_string(),
             open_signup: auth.signups_open(),
             notice: notice(ctx, params),
             problem: problem_message(params.value("problem")).map(|m| ctx.t(&m)),
@@ -115,7 +108,11 @@ impl<S: HasAuth> LiveView<S> for UsersLive {
             return;
         }
         let done = if event == "password-link" {
-            auth.password_link(&me, id, &auth.base_url(ctx.host()), auth.mail_enabled().then(|| ctx.lang())).await.map(|c| {
+            let Some(base) = auth.base_url(ctx.host()) else {
+                self.problem = Some(ctx.t(&msg!("auth-no-links")));
+                return;
+            };
+            auth.password_link(&me, id, &base, auth.mail_enabled().then(|| ctx.lang())).await.map(|c| {
                 let (user, link) = c.value;
                 (ctx.t(&msg!("auth-password-link-shown", name = user.name())), Some(link))
             })
@@ -140,20 +137,20 @@ impl<S: HasAuth> LiveView<S> for UsersLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
 #[derive(Template)]
 #[template("invite.heex")]
 pub struct InviteLive {
-    csrf: String,
     may_invite: bool,
     may_register: bool,
     ask_name: bool,
     ask_email: bool,
-    /// A link just made (`?make=1`).
+    /// A link just made (`?make=1`), or why it couldn't be.
     link: Option<String>,
+    link_problem: Option<String>,
     /// People are added by name, with a link to choose a password; the one just added, and
     /// theirs.
     by_link: bool,
@@ -168,8 +165,8 @@ pub struct InviteLive {
 impl<S: HasAuth> LiveView<S> for InviteLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-title-invite")));
+        let me = page_user(ctx).await?;
         let auth = ctx.state().auth();
-        let Some(me) = auth.user(ctx.session()).await else { return Err(Refusal::Redirect(paths::login())) };
         let (may_invite, may_register) = (auth.may_invite(&me), auth.may_register_others(&me));
         if !may_invite && !may_register {
             return Err(Refusal::Status(403, msg!("auth-forbidden")));
@@ -177,10 +174,15 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
         if auth.needs_two_factor(&me) {
             return Err(Refusal::Redirect(paths::two_factor()));
         }
-        let link = if params.value("make") == "1" { auth.invite_link(&me, &auth.base_url(ctx.host())).ok() } else { None };
+        let (mut link, mut link_problem) = (None, None);
+        if params.value("make") == "1" && may_invite {
+            match auth.base_url(ctx.host()) {
+                Some(base) => link = auth.invite_link(&me, &base).ok(),
+                None => link_problem = Some(ctx.t(&msg!("auth-no-links"))),
+            }
+        }
         let (ask_name, ask_email) = auth.config.login_with.asks();
         Ok(InviteLive {
-            csrf: ctx.csrf_token().to_string(),
             may_invite,
             may_register,
             ask_name,
@@ -189,6 +191,7 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
             added: None,
             added_link: None,
             link,
+            link_problem,
             notice: notice(ctx, params),
             form: form_with_problem(params),
             trigger: false,
@@ -208,7 +211,7 @@ impl<S: HasAuth> LiveView<S> for InviteLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -224,7 +227,11 @@ impl InviteLive {
         let Some(me) = auth.user(ctx.session()).await.filter(|u| !auth.needs_two_factor(u)) else { return };
         let value = |name| self.form.value(name).to_string();
         let r = Registration { username: value("username"), email: value("email"), display_name: value("display_name"), ..Registration::default() };
-        match auth.add_user(&me, &r, &auth.base_url(ctx.host())).await {
+        let Some(base) = auth.base_url(ctx.host()) else {
+            self.form.set_problem(msg!("auth-no-links"));
+            return;
+        };
+        match auth.add_user(&me, &r, &base).await {
             Ok(c) => {
                 let (user, link) = c.value;
                 self.added = Some(user.name().to_string());
@@ -243,7 +250,6 @@ impl InviteLive {
 #[derive(Template)]
 #[template("join.heex")]
 pub struct JoinLive {
-    csrf: String,
     token: String,
     ask_name: bool,
     ask_email: bool,
@@ -266,7 +272,7 @@ impl<S: HasAuth> LiveView<S> for JoinLive {
             Err(m) => (None, Some(ctx.t(&m))),
         };
         let (ask_name, ask_email) = auth.config.login_with.asks();
-        Ok(JoinLive { csrf: ctx.csrf_token().to_string(), token, ask_name, ask_email, inviter, link_problem, form: form_with_problem(params), trigger: false })
+        Ok(JoinLive { token, ask_name, ask_email, inviter, link_problem, form: form_with_problem(params), trigger: false })
     }
 
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params) {
@@ -278,6 +284,6 @@ impl<S: HasAuth> LiveView<S> for JoinLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

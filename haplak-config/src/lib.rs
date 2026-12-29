@@ -9,15 +9,19 @@
 //! `haplak::Config`.
 //!
 //! It also has what a deployed node and haplak-mux, in front of it, share: each node's
-//! [`RouteConfig`] (its `route.json`), and the PROXY protocol's codec ([`pure::proxy`]).
+//! [`RouteConfig`] (its `route.json`), the PROXY protocol's codec ([`pure::proxy`]), and how
+//! both limit their connections ([`pure::network`], [`Counted`]).
 
+mod limits;
 pub mod pure;
 
 use std::io::Read;
 
 pub use crate::pure::cluster::{LETS_ENCRYPT, LETS_ENCRYPT_STAGING, Layout, Place, Public, configs, deploy_layout, dev_layout, etc, node_count_problem, var};
-pub use crate::pure::config::{DeployConfig, DevConfig, staging_zone};
+pub use crate::pure::config::{DeployConfig, DevConfig, is_staging, staging_zone};
+pub use crate::limits::{Counted, Seldom};
 pub use crate::pure::host::Host;
+pub use crate::pure::network::{Full, Network, Open, TcpLimits};
 pub use crate::pure::route::{BLOCK, DEFAULT_TARGET, FIRST_CLAIMED, Form, MUX, PORT_BLOCK, RouteConfig, STAGING, TARGETS, block_size, debian_arch, package_name, suggest_port_base};
 pub use crate::pure::overlay::overlay;
 

@@ -66,7 +66,7 @@ pub struct Member {
     pub referred_by: Option<Ref<Member>>, // set to None if that member leaves
     #[export(skip)]                       // personal: left out of exports
     pub phone: String,
-    #[secret]                             // never shown by the data console
+    #[secret]                             // never shown by the data console, or exported
     pub password_hash: String,
     pub joined_at: AgreedTime,            // filled in as the write commits
     #[blob]                               // a file, kept beside the log

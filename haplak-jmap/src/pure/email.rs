@@ -4,6 +4,7 @@
 
 use super::date;
 use super::error::MethodError;
+use super::size::Room;
 use mail_parser::{AddressList, HeaderForm, HeaderValue, Headers, Message, MessageParser, MessagePart, PartKind};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
@@ -119,8 +120,8 @@ pub fn parse(raw: &[u8]) -> Option<Message<'_>> {
 }
 
 /// The properties asked for of an email, from what the store knows of it and its bytes
-/// (needed only if [`needs_bytes`] says so).
-pub fn get(meta: &Meta, message: Option<&Message>, properties: &[String], body: &BodyOptions) -> Map<String, Value> {
+/// (needed only if [`needs_bytes`] says so). They must fit in `room`, and use it up.
+pub fn get(meta: &Meta, message: Option<&Message>, properties: &[String], body: &BodyOptions, room: &mut Room) -> Result<Map<String, Value>, MethodError> {
     let mut out = Map::new();
     for property in properties {
         let value = match property.as_str() {
@@ -132,18 +133,20 @@ pub fn get(meta: &Meta, message: Option<&Message>, properties: &[String], body: 
             "size" => json!(meta.size),
             "receivedAt" => json!(date::utc(meta.received_at)),
             _ => match message {
-                Some(m) => from_message(m, &meta.blob_id, property, body),
+                Some(m) => from_message(m, &meta.blob_id, property, body, *room)?,
                 None => Value::Null,
             },
         };
+        room.take_entry(property, &value)?;
         out.insert(property.clone(), value);
     }
-    out
+    Ok(out)
 }
 
-fn from_message(m: &Message, blob_id: &str, property: &str, body: &BodyOptions) -> Value {
+fn from_message(m: &Message, blob_id: &str, property: &str, body: &BodyOptions, mut room: Room) -> Result<Value, MethodError> {
     let headers = m.headers();
-    match property {
+    let one = |p| part(p, blob_id, &body.properties, false, &mut room);
+    Ok(match property {
         "messageId" => header(headers, "Message-ID", Form::MessageIds, false),
         "inReplyTo" => header(headers, "In-Reply-To", Form::MessageIds, false),
         "references" => header(headers, "References", Form::MessageIds, false),
@@ -158,16 +161,16 @@ fn from_message(m: &Message, blob_id: &str, property: &str, body: &BodyOptions) 
         "hasAttachment" => json!(m.has_attachments()),
         "preview" => json!(m.body_preview(256).unwrap_or_default().trim()),
         "headers" => all_headers(headers),
-        "bodyStructure" => part(m.root_part(), blob_id, &body.properties, true),
-        "textBody" => Value::Array(m.text_body().map(|p| part(p, blob_id, &body.properties, false)).collect()),
-        "htmlBody" => Value::Array(m.html_body().map(|p| part(p, blob_id, &body.properties, false)).collect()),
-        "attachments" => Value::Array(m.attachments().map(|p| part(p, blob_id, &body.properties, false)).collect()),
+        "bodyStructure" => part(m.root_part(), blob_id, &body.properties, true, &mut room)?,
+        "textBody" => Value::Array(m.text_body().map(one).collect::<Result<_, _>>()?),
+        "htmlBody" => Value::Array(m.html_body().map(one).collect::<Result<_, _>>()?),
+        "attachments" => Value::Array(m.attachments().map(one).collect::<Result<_, _>>()?),
         "bodyValues" => body_values(m, body),
         other => match HeaderProperty::parse(other) {
             Some(h) => header(headers, &h.name, h.form, h.all),
             None => Value::Null,
         },
-    }
+    })
 }
 
 fn addresses(list: Option<AddressList>) -> Value {
@@ -259,8 +262,11 @@ fn media_type(p: &MessagePart) -> String {
 }
 
 /// A body part (RFC 8621 §4.1.4), with those inside it, if `deep`.
-fn part(p: MessagePart, blob_id: &str, properties: &[String], deep: bool) -> Value {
+/// `room` is counted as each property is made: a message may have many parts, and each part
+/// is asked for as many properties as the client likes.
+fn part(p: MessagePart, blob_id: &str, properties: &[String], deep: bool, room: &mut Room) -> Result<Value, MethodError> {
     let multipart = p.is_multipart();
+    let within = |room: &mut Room| Ok::<_, MethodError>(Value::Array(p.children().map(|c| part(c, blob_id, properties, true, room)).collect::<Result<_, _>>()?));
     let mut out = Map::new();
     let kind = media_type(&p);
     for property in properties {
@@ -283,19 +289,24 @@ fn part(p: MessagePart, blob_id: &str, properties: &[String], deep: bool) -> Val
             "cid" => json!(p.content_id()),
             "language" => p.content_language().map_or(Value::Null, |l| Value::Array(l.iter().map(|x| json!(x)).collect())),
             "location" => json!(p.content_location()),
-            "subParts" if multipart && deep => Value::Array(p.children().map(|c| part(c, blob_id, properties, true)).collect()),
+            // The parts within count themselves.
+            "subParts" if multipart && deep => {
+                out.insert(property.clone(), within(room)?);
+                continue;
+            }
             "subParts" => Value::Null,
             other => match HeaderProperty::parse(other) {
                 Some(h) => header(p.headers(), &h.name, h.form, h.all),
                 None => continue,
             },
         };
+        room.take_entry(property, &value)?;
         out.insert(property.clone(), value);
     }
     if deep && multipart && !out.contains_key("subParts") {
-        out.insert("subParts".into(), Value::Array(p.children().map(|c| part(c, blob_id, properties, true)).collect()));
+        out.insert("subParts".into(), within(room)?);
     }
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 fn body_values(m: &Message, body: &BodyOptions) -> Value {
@@ -531,7 +542,7 @@ mod tests {
     fn properties_come_from_the_store_and_the_bytes() {
         let m = parse(RAW.as_bytes()).unwrap();
         let body = BodyOptions { text: true, ..BodyOptions::default() };
-        let got = get(&meta(), Some(&m), &all(&PROPERTIES), &body);
+        let got = get(&meta(), Some(&m), &all(&PROPERTIES), &body, &mut Room::new(100_000)).unwrap();
         assert_eq!(got["mailboxIds"], json!({"M1": true}));
         assert_eq!(got["keywords"], json!({"$seen": true}));
         assert_eq!(got["receivedAt"], json!("2026-12-18T06:18:09Z"));
@@ -554,7 +565,8 @@ mod tests {
         let (blob, part) = split_part_blob(pdf["blobId"].as_str().unwrap()).unwrap();
         assert_eq!((blob, part_bytes(&m, part).unwrap()), ("B1", b"%PDF-1.4\n".to_vec()));
 
-        let structure = get(&meta(), Some(&m), &all(&["bodyStructure"]), &BodyOptions::default());
+        let structure = get(&meta(), Some(&m), &all(&["bodyStructure"]), &BodyOptions::default(), &mut Room::new(100_000)).unwrap();
+        assert_eq!(get(&meta(), Some(&m), &all(&["bodyStructure"]), &BodyOptions::default(), &mut Room::new(500)).unwrap_err().kind, "requestTooLarge");
         let root = &structure["bodyStructure"];
         assert_eq!((root["type"].as_str(), root["partId"].clone(), root["subParts"].as_array().unwrap().len()), (Some("multipart/mixed"), Value::Null, 2));
     }
@@ -564,7 +576,7 @@ mod tests {
         let m = parse(RAW.as_bytes()).unwrap();
         let wanted = all(&["header:Subject", "header:Subject:asText", "header:to:asAddresses", "header:To:asGroupedAddresses", "header:List-Unsubscribe:asURLs", "header:Date:asDate", "header:X-None", "header:References:asMessageIds:all"]);
         assert!(wanted.iter().all(|w| known(w)));
-        let got = get(&meta(), Some(&m), &wanted, &BodyOptions::default());
+        let got = get(&meta(), Some(&m), &wanted, &BodyOptions::default(), &mut Room::new(100_000)).unwrap();
         assert_eq!(got["header:Subject"], json!(" =?UTF-8?Q?Caf=C3=A9?= plans"));
         assert_eq!(got["header:Subject:asText"], json!("Café plans"));
         assert_eq!(got["header:to:asAddresses"][1]["email"], json!("cat@example.test"));

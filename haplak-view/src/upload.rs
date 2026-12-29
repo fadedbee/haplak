@@ -5,10 +5,9 @@
 //! is in [`crate::server`].
 
 use crate::pure::html::escape;
-use crate::pure::i18n::Lang;
+use crate::pure::template::{RenderContext, Template};
 use haplak_message::Message;
 use crate::pure::rendered::{Dynamic, Rendered};
-use crate::pure::template::Template;
 use crate::pure::upload::{Entry, EntryMeta, EntryState, Upload, UploadConfig};
 use std::any::Any;
 use std::collections::HashMap;
@@ -175,7 +174,7 @@ pub struct LiveFileInput<'a> {
 }
 
 impl Template for LiveFileInput<'_> {
-    fn render(&self, _: &Lang) -> Rendered {
+    fn render(&self, _: &RenderContext) -> Rendered {
         const S: &[&str] = &[
             "<input type=\"file\" id=\"",
             "\" name=\"",
@@ -215,7 +214,7 @@ pub struct LiveImgPreview<'a> {
 }
 
 impl Template for LiveImgPreview<'_> {
-    fn render(&self, _: &Lang) -> Rendered {
+    fn render(&self, _: &RenderContext) -> Rendered {
         const S: &[&str] = &["<img id=\"phx-preview-", "\" data-phx-upload-ref=\"", "\" data-phx-entry-ref=\"", "\" data-phx-hook=\"Phoenix.LiveImgPreview\" data-phx-update=\"ignore\" alt=\"\">"];
         let e = self.entry;
         Rendered::new(S, vec![Dynamic::Text(escape(&e.meta.entry_ref)), Dynamic::Text(escape(&e.upload_ref)), Dynamic::Text(escape(&e.meta.entry_ref))])

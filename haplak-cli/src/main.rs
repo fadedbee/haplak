@@ -22,7 +22,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 /// The haplak a new app depends on: this creator's own version, as the two are always the same
-/// (plans/crate-versioning-policy.md; `tests/new.rs` fails while they differ).
+/// (`tests/new.rs` fails while they differ).
 const HAPLAK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Parser)]

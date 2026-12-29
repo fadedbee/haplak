@@ -15,8 +15,6 @@ use std::any::Any;
 pub struct ProductPage {
     /// The product, with how many of it baskets hold.
     product: Stock,
-    /// For the plain "put in basket" form: its token against forgery.
-    csrf: String,
     /// Why the last "put in basket" failed, if it did.
     problem: Option<Message>,
 }
@@ -49,12 +47,7 @@ impl LiveView<App> for ProductPage {
             "unavailable" => Some(msg!("app-not-changed")),
             _ => None,
         };
-        let csrf = ctx.csrf_token().to_string();
-        Ok(ProductPage {
-            product,
-            csrf,
-            problem,
-        })
+        Ok(ProductPage { product, problem })
     }
     // ANCHOR_END: mount
 
@@ -124,7 +117,7 @@ impl LiveView<App> for ProductPage {
     // ANCHOR_END: event
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

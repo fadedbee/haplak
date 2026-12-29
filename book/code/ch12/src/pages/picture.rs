@@ -83,7 +83,7 @@ impl LiveView<App> for PicturePage {
     // ANCHOR_END: event
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

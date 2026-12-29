@@ -7,7 +7,8 @@ mod common;
 use haplak_db::{refused, Database, DbConfig, Error, Freshness, Models, Outcome};
 use common::{free_port, temp_dir};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 #[haplak_db::model(table_id = 1, version = 1)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -154,6 +155,42 @@ fn writers_on_every_node_lose_no_update() {
         assert!(std::time::Instant::now() < deadline, "the nodes never reached the same slot");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    shutdown(dir, dbs);
+}
+
+/// A deployment stops one node at a time, and the others' users don't wait for it.
+#[test]
+fn a_node_stops_while_the_others_are_written_to() {
+    let (dir, dbs) = cluster("busystop");
+    dbs[0].write(|tx| tx.upsert(account(1, 0))).unwrap();
+    let (done, written) = (AtomicBool::new(false), AtomicU64::new(0));
+    let took = std::thread::scope(|s| {
+        let (done, written) = (&done, &written);
+        for (i, db) in dbs[1..].iter().enumerate() {
+            s.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    db.write(|tx| tx.upsert(account(2 + i as u64, 1))).unwrap();
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        while written.load(Ordering::Relaxed) < 50 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // They write for as long as the node takes to stop, up to 5 seconds.
+        s.spawn(move || {
+            let began = Instant::now();
+            while !done.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        let began = Instant::now();
+        dbs[0].stop().unwrap();
+        done.store(true, Ordering::Relaxed);
+        began.elapsed()
+    });
+    assert!(took < Duration::from_secs(2), "it took {took:?} to stop");
     shutdown(dir, dbs);
 }
 

@@ -6,7 +6,8 @@
 //!          "smtp_username": "shop", "smtp_password_file": "/etc/shop/smtp-password"}
 //! ```
 //!
-//! Without `smtp_host`, emails go to the node's journal.
+//! Without `smtp_host`, emails go to the node's journal: a line for each, and its text too if
+//! `print_text` is on.
 
 use crate::transport::{Journal, Smtp, Transport};
 use serde::{Deserialize, Serialize};
@@ -34,7 +35,7 @@ pub struct MailConfig {
     /// Who emails are from, such as "Shop <shop@example.com>" [default: the app's name at localhost].
     #[cfg_attr(feature = "cli", arg(long = "mail-from", value_name = "ADDRESS"))]
     pub from: Option<String>,
-    /// The mail server; without it, emails go to the node's journal.
+    /// The mail server; without it, each email is a line in the node's journal.
     #[cfg_attr(feature = "cli", arg(long = "mail-smtp-host", value_name = "HOST"))]
     pub smtp_host: Option<String>,
     /// The mail server's port [default: 587 with STARTTLS, 465 with TLS, 25 with neither].
@@ -48,6 +49,10 @@ pub struct MailConfig {
     /// A file holding the mail server's password (as `secret_file` holds the cluster's).
     #[cfg_attr(feature = "cli", arg(long = "mail-smtp-password-file", value_name = "FILE"))]
     pub smtp_password_file: Option<PathBuf>,
+    /// Without a mail server, write each email's whole text to the node's journal, the links it
+    /// holds included: for development.
+    #[cfg_attr(feature = "cli", arg(long = "mail-print-text"))]
+    pub print_text: bool,
 }
 
 impl MailConfig {
@@ -69,7 +74,7 @@ impl MailConfig {
         self.check()?;
         match &self.smtp_host {
             Some(_) => Ok(Arc::new(Smtp::new(self)?)),
-            None => Ok(Arc::new(Journal { tag: tag.to_string() })),
+            None => Ok(Arc::new(Journal { tag: tag.to_string(), text: self.print_text })),
         }
     }
 

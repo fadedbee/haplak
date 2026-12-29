@@ -16,7 +16,7 @@ use haplak::auth::{Auth, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page,
-    Rendered, SessionCookie, Template, escape,
+    Rendered, SessionCookie, escape,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -98,21 +98,17 @@ struct Layout<'a> {
     flash: &'a Flash,
     /// Who is logged in, if anyone.
     user: Option<&'a str>,
-    /// For the "Log out" form.
-    csrf: &'a str,
     inner: Rendered,
 }
 
 fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     let me = ctx.state().auth.current(ctx.session());
-    Layout {
+    ctx.render(&Layout {
         node: ctx.state().node.clone(),
         flash: ctx.flash(),
         user: me.as_ref().map(|u| u.name()), // <1>
-        csrf: ctx.csrf_token(),
         inner,
-    }
-    .render(ctx.lang())
+    })
 }
 // ANCHOR_END: layout
 

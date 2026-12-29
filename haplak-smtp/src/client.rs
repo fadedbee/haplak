@@ -88,7 +88,9 @@ impl Client {
 /// With an MTA-STS policy to enforce, only the servers it names are used, over TLS with good
 /// certificates. Without, TLS is used if offered, whatever the certificate, and the message
 /// goes in plain text otherwise (RFC 7435): the sender can't know the server should have had
-/// one, and refusing would only lose the mail.
+/// one, and refusing would only lose the mail. So without a policy, someone between the two
+/// servers can read the message, or change it. For a domain that must have TLS and publishes
+/// no policy, make a [`Policy`] with [`Mode::Enforce`] and the names of its servers.
 pub async fn deliver(client: &Client, hosts: &[Host], policy: Option<&Policy>, envelope: &Envelope, message: &[&[u8]]) -> Vec<Sent> {
     let enforced = policy.filter(|p| p.mode == Mode::Enforce);
     let mut last = Sent { reply: Reply::new(451, (4, 4, 4), "No mail server could be reached"), server: None };

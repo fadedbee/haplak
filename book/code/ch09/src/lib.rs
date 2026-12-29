@@ -18,7 +18,7 @@ use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page,
-    Rendered, SessionCookie, Template, escape,
+    Rendered, SessionCookie, escape,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -110,8 +110,6 @@ struct Layout<'a> {
     /// Whether they're an admin, and may add people.
     admin: bool,
     may_add: bool,
-    /// For the "Log out" form.
-    csrf: &'a str,
     inner: Rendered,
 }
 
@@ -122,16 +120,14 @@ fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     let may_add = me
         .as_ref()
         .is_some_and(|u| auth.may_invite(u) || auth.may_register_others(u));
-    Layout {
+    ctx.render(&Layout {
         admin,
         may_add,
         node: ctx.state().node.clone(),
         flash: ctx.flash(),
         user: me.as_ref().map(|u| u.name()), // <1>
-        csrf: ctx.csrf_token(),
         inner,
-    }
-    .render(ctx.lang())
+    })
 }
 // ANCHOR_END: layout
 

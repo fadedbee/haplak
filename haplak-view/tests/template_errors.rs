@@ -60,10 +60,10 @@ fn a_misspelt_message_key_is_one_error_naming_the_template_and_key() {
             ("templates/home.heex", "<p>{t(\"app-helo\")}</p>\n"),
             (
                 "src/lib.rs",
-                "use haplak_view::{Lang, Template};\n\n\
+                "use haplak_view::{Lang, RenderContext, Template};\n\n\
                  #[derive(Template)]\n#[template(\"home.heex\")]\npub struct Home {}\n\n\
                  /// A use of `Home` as a template: without the stand-in impl, a second error.\n\
-                 pub fn page() -> String {\n    Home {}.render(&Lang::default()).to_html()\n}\n",
+                 pub fn page() -> String {\n    Home {}.render(&RenderContext::new(&Lang::default())).to_html()\n}\n",
             ),
         ],
     );
@@ -110,6 +110,23 @@ fn a_mistake_in_an_expression_is_shown_at_the_templates_line() {
     assert!(full.contains("// templates/price.heex:2:4 {@prise_pence}"), "{full}");
     // And rustc's own suggestion comes with it.
     assert!(full.contains("price_pence"), "{full}");
+}
+
+#[test]
+fn a_forms_method_is_text() {
+    let (errors, _) = check(
+        "form_method",
+        &[
+            ("templates/save.heex", "<.form method={@method} action=\"/save\"></.form>\n"),
+            (
+                "src/lib.rs",
+                "use haplak_view::Template;\n\n\
+                 #[derive(Template)]\n#[template(\"save.heex\")]\npub struct Save {\n    pub method: String,\n}\n",
+            ),
+        ],
+    );
+    assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
+    assert!(errors[0].contains("save.heex:1:") && errors[0].contains("<.form>'s method must be text"), "{}", errors[0]);
 }
 
 #[test]

@@ -327,9 +327,14 @@ async fn stopping() {
 /// an existing config that differs from what would be written stops it, changing nothing.
 fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> Result<()> {
     let dev = dev_config(args, matches)?;
-    haplak_config::node_count_problem(dev.nodes)?;
+    dev.check()?;
     let dir = args.dir.to_string_lossy().into_owned();
-    let layout = haplak_config::dev_layout(&dev, &dir, args.cluster.as_deref().unwrap_or(bin));
+    let mut layout = haplak_config::dev_layout(&dev, &dir, args.cluster.as_deref().unwrap_or(bin));
+    // An app without email has no such setting.
+    layout.print_mail_text &= cfg!(feature = "mail");
+    if cfg!(feature = "mail") && !dev.is_private() && dev.print_mail_text.is_none() {
+        println!("emails' text won't be printed, as other machines can reach {}", dev.host);
+    }
     let configs = haplak_config::configs(&layout);
     let mut differ = Vec::new();
     let mut upgrade = Vec::new();
@@ -341,9 +346,9 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
             && let found = serde_json::from_str::<serde_json::Value>(&text).ok()
             && found.as_ref() != Some(json)
         {
-            // Written before configs had `rehome`, and otherwise the same: it's added.
-            match found.map(|f| with_rehome(f, json)) {
-                Some(f) if f == *json => upgrade.push(path),
+            // Written before configs had `rehome`, say, and otherwise the same: it's added.
+            match found.map(|f| with_new_settings(f, json)) {
+                Some((f, added)) if f == *json => upgrade.push((path, added)),
                 _ => differ.push(path.display().to_string()),
             }
         }
@@ -354,9 +359,9 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
     std::fs::create_dir_all(&args.dir)?;
     for (name, json) in &configs {
         let path = args.dir.join(name);
-        if upgrade.contains(&path) {
+        if let Some((_, added)) = upgrade.iter().find(|(p, _)| *p == path) {
             std::fs::write(&path, serde_json::to_string_pretty(json)? + "\n")?;
-            println!("added rehome to {} (pages may move to another node)", path.display());
+            println!("added {} to {}", added.join(", "), path.display());
         } else if !path.exists() {
             std::fs::write(&path, serde_json::to_string_pretty(json)? + "\n")?;
             println!("wrote {}", path.display());
@@ -372,15 +377,24 @@ fn cluster_config(args: &ClusterConfigArgs, matches: &ArgMatches, bin: &str) -> 
     Ok(())
 }
 
-/// `found` with `rehome` as `wanted` has it, if `found` has none: for configs written before
-/// `cluster-config` wrote it.
-fn with_rehome(mut found: serde_json::Value, wanted: &serde_json::Value) -> serde_json::Value {
-    if let (Some(object), Some(rehome)) = (found.as_object_mut(), wanted.get("rehome"))
-        && !object.contains_key("rehome")
-    {
-        object.insert("rehome".into(), rehome.clone());
+/// The settings `cluster-config` has come to write since it first did.
+const NEW_SETTINGS: [&str; 3] = ["rehome", "mail", "auth"];
+
+/// `found` with those of [`NEW_SETTINGS`] it lacks, as `wanted` has them, and which they were:
+/// for configs written before `cluster-config` wrote them.
+fn with_new_settings(mut found: serde_json::Value, wanted: &serde_json::Value) -> (serde_json::Value, Vec<&'static str>) {
+    let mut added = Vec::new();
+    if let Some(object) = found.as_object_mut() {
+        for name in NEW_SETTINGS {
+            if let Some(value) = wanted.get(name)
+                && !object.contains_key(name)
+            {
+                object.insert(name.into(), value.clone());
+                added.push(name);
+            }
+        }
     }
-    found
+    (found, added)
 }
 
 /// `dev.json` if it exists, then the flags given on the command line over it.
@@ -573,11 +587,14 @@ mod tests {
     }
 
     #[test]
-    fn a_config_written_before_rehome_gets_it() {
-        let wanted = serde_json::json!({"http": "127.0.0.1:8081", "rehome": ["127.0.0.1:8080", "127.0.0.1:8081"]});
-        assert_eq!(with_rehome(serde_json::json!({"http": "127.0.0.1:8081"}), &wanted), wanted);
+    fn a_config_written_before_a_setting_gets_it() {
+        let wanted = serde_json::json!({"http": "127.0.0.1:8081", "rehome": ["127.0.0.1:8080", "127.0.0.1:8081"], "mail": {"print_text": true}});
+        assert_eq!(with_new_settings(serde_json::json!({"http": "127.0.0.1:8081"}), &wanted), (wanted.clone(), vec!["rehome", "mail"]));
+        let mut before_mail = wanted.clone();
+        before_mail.as_object_mut().unwrap().remove("mail");
+        assert_eq!(with_new_settings(before_mail, &wanted), (wanted.clone(), vec!["mail"]));
         // One that says otherwise keeps what it says (and so differs).
-        let off = serde_json::json!({"http": "127.0.0.1:8081", "rehome": false});
-        assert_eq!(with_rehome(off.clone(), &wanted), off);
+        let off = serde_json::json!({"http": "127.0.0.1:8081", "rehome": false, "mail": {}});
+        assert_eq!(with_new_settings(off.clone(), &wanted), (off, vec![]));
     }
 }

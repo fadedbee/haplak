@@ -121,11 +121,8 @@ struct StatusPage {
 impl<S: HasAuth> LiveView<S> for StatusLive {
     async fn mount(ctx: &mut LiveContext<S>, _: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("haplak-status-title")));
+        haplak_auth::require_admin(ctx).await?;
         let auth = ctx.state().auth();
-        let Some(me) = auth.user(ctx.session()).await else { return Err(Refusal::Redirect(haplak_auth::paths::login())) };
-        if !me.admin {
-            return Err(Refusal::Status(403, msg!("haplak-status-forbidden")));
-        }
         let view = view(&auth.db, ctx.open_connections());
         ctx.send_interval(EVERY, Tick);
         Ok(StatusLive { view })
@@ -155,7 +152,7 @@ impl<S: HasAuth> LiveView<S> for StatusLive {
                 rtt_min: n.rtt_min.as_ref().map(t),
             })
             .collect();
-        StatusPage {
+        ctx.render(&StatusPage {
             heading: t(&msg!("haplak-status-heading", node = v.node)),
             state: t(&v.state),
             serving: v.serving,
@@ -177,7 +174,6 @@ impl<S: HasAuth> LiveView<S> for StatusLive {
             certificate_bad: v.certificate_bad,
             deadlines: v.deadlines.iter().map(t).collect(),
             nodes,
-        }
-        .render(ctx.lang())
+        })
     }
 }

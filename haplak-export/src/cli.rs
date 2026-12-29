@@ -48,7 +48,7 @@ pub struct ExportArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
     /// A backup, for `import` to restore: include the fields marked `#[export(skip)]`
-    /// (personal data, say), and copy blobs beside the output (`<output>.blobs/`). Deleting
+    /// (personal data, say) or `#[secret]` (passwords' hashes), and copy blobs beside the output (`<output>.blobs/`). Deleting
     /// data in the cluster can't reach a backup.
     #[arg(long)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -57,7 +57,7 @@ pub struct ExportArgs {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gzip: bool,
-    /// The file to write [default: standard output].
+    /// The file to write, which only you may read [default: standard output].
     #[arg(long, short)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<PathBuf>,
@@ -75,7 +75,10 @@ pub fn export(args: &ExportArgs, node: &haplak_consensus::NodeConfig, db: &DbCon
         Some(path) => {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "export".into());
             opts.blobs_dir = opts.backup.then(|| path.with_file_name(format!("{name}.blobs")));
-            Box::new(std::io::BufWriter::new(std::fs::File::create(path)?))
+            if let Some(dir) = opts.blobs_dir.as_ref().filter(|d| d.exists()) {
+                crate::private::own_directory(dir)?; // an earlier backup's, perhaps
+            }
+            Box::new(std::io::BufWriter::new(crate::private::file(path)?))
         }
         None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
     };
@@ -94,7 +97,8 @@ pub fn export(args: &ExportArgs, node: &haplak_consensus::NodeConfig, db: &DbCon
 /// What to say when `export` is done (to standard error, as the export may be on standard
 /// output).
 pub fn report(s: &Summary) -> String {
-    format!("exported {} rows of {}; every slot below {} is included: next time, export with --since {}", s.rows, s.models.join(", "), s.next, s.next)
+    let left_out = if s.left_out.is_empty() { String::new() } else { format!(" (left out, as only a backup may hold their keys: {})", s.left_out.join(", ")) };
+    format!("exported {} rows of {}{left_out}; every slot below {} is included: next time, export with --since {}", s.rows, s.models.join(", "), s.next, s.next)
 }
 
 /// `import`: restores a JSON snapshot export into an empty database (a new cluster).

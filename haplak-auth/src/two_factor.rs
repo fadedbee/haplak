@@ -14,6 +14,7 @@
 //! ([`crate::Login::CodeUnavailable`]), never let in without it.
 
 use crate::auth::{Auth, Refused};
+use crate::pure::lockout::Account;
 use crate::pure::models::{RecoveryCode, RecoveryCodeIndex, TwoFactor, User};
 use crate::pure::totp::{self, RECOVERY_CODES};
 use haplak_db::{AgreedTime, Committed, Error, Freshness, Id, Ref, Tx};
@@ -157,9 +158,9 @@ impl Auth {
     /// Counted per network as a login is, and per user on every node.
     pub async fn check_code(&self, client: Option<IpAddr>, id: u64, code: &str, lang: Option<&Lang>) -> Result<Committed<User>, Refused> {
         let net = client.map(haplak_view::Network::of);
-        if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
-        {
+        // Only by network: whoever is here has shown the password, and the codes are counted for
+        // the user, below.
+        if net.is_some_and(|n| self.lockout.lock().unwrap().network_locked(n, self.db.now())) {
             return Err(Refused::LockedOut);
         }
         let key = self.key();
@@ -203,16 +204,11 @@ impl Auth {
             .map_err(Refused::from_write)?;
         match written.value {
             Checked::Ok(u) | Checked::Recovery(u) => {
-                if let Some(n) = net {
-                    self.lockout.lock().unwrap().succeeded(n);
-                }
+                self.succeeded(net, u.id);
                 Ok(Committed { value: u, slot: written.slot, index: written.index, time: written.time })
             }
             Checked::Locked => Err(Refused::Invalid(msg!("auth-code-locked"))),
-            Checked::Wrong => match self.failed(net) {
-                Ok(crate::Login::LockedOut) => Err(Refused::LockedOut),
-                _ => Err(Refused::Wrong),
-            },
+            Checked::Wrong => Err(if self.failed(net, Account::User(id)) { Refused::LockedOut } else { Refused::Wrong }),
         }
     }
 

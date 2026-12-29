@@ -8,22 +8,39 @@ use crate::pure::sniff::{self, Sniff};
 use crate::pure::table::Table;
 use crate::pure::dns;
 use crate::listeners::Listeners;
-use haplak_config::RouteConfig;
+use haplak_config::{Counted, Full, Network, Open, RouteConfig, Seldom, TcpLimits};
 use haplak_config::pure::proxy;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 
 /// The state file a refused set of routes is described in, under `state_dir`.
 pub const REFUSED: &str = "refused";
+
+/// The largest DNS message over UDP, asked or answered: those larger are dropped. Haplak's own
+/// DNS answers with 1,232 bytes at most, and resolvers ask for no more than 4,096.
+const LARGEST_UDP: usize = 4096;
 
 /// The running mux: its config and its current table.
 pub struct Mux {
     config: MuxConfig,
     table: RwLock<Arc<Table>>,
+    /// The connections open now.
+    open: Arc<Mutex<Open>>,
+    /// A permit for each DNS query over UDP that may be waiting.
+    queries: Arc<Semaphore>,
+    seldom: Seldom<Reached>,
+}
+
+/// A limit that was reached, for the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Reached {
+    Connections(Full),
+    Queries,
 }
 
 impl Mux {
@@ -31,7 +48,8 @@ impl Mux {
     /// start) if they conflict, or one is a direct-form app's.
     pub fn new(config: MuxConfig) -> Result<Arc<Mux>, String> {
         let table = Table::build(crate::routes::load(&config.routes_dir)?)?;
-        Ok(Arc::new(Mux { config, table: RwLock::new(Arc::new(table)) }))
+        let queries = Arc::new(Semaphore::new(config.max_dns_queries.min(Semaphore::MAX_PERMITS)));
+        Ok(Arc::new(Mux { config, table: RwLock::new(Arc::new(table)), open: Arc::default(), queries, seldom: Seldom::default() }))
     }
 
     /// The table now.
@@ -58,9 +76,40 @@ impl Mux {
         }
     }
 
+    /// Counts a connection from `client`, for as long as what this gives lives; `None` if there
+    /// are too many.
+    fn enter(&self, client: SocketAddr) -> Option<Counted> {
+        let limits = TcpLimits { total: self.config.max_connections, per_network: self.config.max_per_network };
+        let entered = Counted::enter(&self.open, Network::of(client.ip()), &limits);
+        entered.map_err(|full| self.reached(Reached::Connections(full))).ok()
+    }
+
+    fn reached(&self, limit: Reached) {
+        let c = &self.config;
+        self.seldom.tell(limit, || match limit {
+            Reached::Connections(Full::InAll) => eprintln!("haplak-mux: closing new connections, as {} are open (max_connections)", c.max_connections),
+            Reached::Connections(Full::Network) => eprintln!("haplak-mux: closing new connections from a network that has {} open (max_per_network)", c.max_per_network),
+            Reached::Queries => eprintln!("haplak-mux: dropping DNS queries, as {} are waiting for answers (max_dns_queries)", c.max_dns_queries),
+        });
+    }
+
+    fn idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.config.idle_timeout_ms)
+    }
+
     fn sniff_timeout(&self) -> Duration {
         Duration::from_millis(self.config.sniff_timeout_ms)
     }
+}
+
+/// What to say at the start if this process may not open as many files as `max_connections`
+/// needs: two for each, one for each DNS query, and some to spare.
+pub(crate) fn too_few_files(config: &MuxConfig) -> Option<String> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    let line = limits.lines().find_map(|l| l.strip_prefix("Max open files"))?;
+    let may: usize = line.split_whitespace().next()?.parse().ok()?;
+    let needs = config.max_connections.saturating_mul(2).saturating_add(config.max_dns_queries).saturating_add(100);
+    (may < needs).then(|| format!("this process may open {may} files, and max_connections ({}) needs {needs}: raise its limit (LimitNOFILE in its service), or lower max_connections", config.max_connections))
 }
 
 /// Serves on `listeners` until SIGTERM or Ctrl-C, reloading the routes on SIGHUP.
@@ -115,8 +164,10 @@ async fn accept(mux: Arc<Mux>, listener: TcpListener, kind: Kind) {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
+        let Some(counted) = mux.enter(client) else { continue };
         let mux = mux.clone();
         tokio::spawn(async move {
+            let _counted = counted;
             let _ = match kind {
                 Kind::Https => https(&mux, stream, client).await,
                 Kind::Http => http(&mux, stream, client).await,
@@ -199,7 +250,7 @@ async fn claimed(mux: &Mux, stream: TcpStream, client: SocketAddr, port: u16) ->
 }
 
 /// Connects to `to`, sends the PROXY header (if `proxy`) and what was read, then copies both
-/// ways until either side closes.
+/// ways until both sides close, or neither says anything for a long time.
 async fn forward(mux: &Mux, mut stream: TcpStream, client: SocketAddr, read: Vec<u8>, to: SocketAddr, proxy: bool) -> std::io::Result<()> {
     let mut upstream = tokio::time::timeout(mux.sniff_timeout(), TcpStream::connect(to)).await.map_err(|_| std::io::Error::other("timed out"))??;
     upstream.set_nodelay(true)?;
@@ -207,8 +258,7 @@ async fn forward(mux: &Mux, mut stream: TcpStream, client: SocketAddr, read: Vec
     let mut first = if proxy { proxy::encode(canonical(client), canonical(stream.local_addr()?)) } else { Vec::new() };
     first.extend_from_slice(&read);
     upstream.write_all(&first).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-    Ok(())
+    crate::idle::copy(&mut stream, &mut upstream, mux.idle_timeout()).await
 }
 
 /// DNS over TCP: the first length-prefixed message is routed by its question, then the
@@ -230,7 +280,7 @@ async fn dns_tcp(mux: &Mux, mut stream: TcpStream) -> std::io::Result<()> {
             framed.extend_from_slice(&msg);
             let mut upstream = tokio::time::timeout(mux.sniff_timeout(), TcpStream::connect(to)).await.map_err(|_| std::io::Error::other("timed out"))??;
             upstream.write_all(&framed).await?;
-            tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+            crate::idle::copy(&mut stream, &mut upstream, mux.idle_timeout()).await?;
         }
         None => {
             if let Some(answer) = dns::refused(&msg) {
@@ -246,12 +296,21 @@ async fn dns_tcp(mux: &Mux, mut stream: TcpStream) -> std::io::Result<()> {
 /// DNS over UDP: each query is routed by its question, sent to the app's DNS from a fresh
 /// socket, and the answer relayed back.
 async fn dns_udp(mux: Arc<Mux>, socket: Arc<UdpSocket>) {
-    let mut buf = vec![0u8; 65535];
+    // One byte over, to tell a message too long from the longest.
+    let mut buf = vec![0u8; LARGEST_UDP + 1];
     loop {
         let Ok((n, client)) = socket.recv_from(&mut buf).await else { continue };
+        if n > LARGEST_UDP {
+            continue;
+        }
+        let Ok(permit) = mux.queries.clone().try_acquire_owned() else {
+            mux.reached(Reached::Queries);
+            continue;
+        };
         let query = buf[..n].to_vec();
         let (mux, socket) = (mux.clone(), socket.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             let table = mux.table();
             let route = dns::question(&query).and_then(|name| table.lookup(&name).cloned());
             let answer = match target(route.as_ref(), |r| r.dns, mux.config.fallback.dns, false) {
@@ -271,10 +330,10 @@ async fn ask(query: &[u8], to: SocketAddr, timeout: Duration) -> Option<Vec<u8>>
     let s = UdpSocket::bind(local).await.ok()?;
     s.connect(to).await.ok()?;
     s.send(query).await.ok()?;
-    let mut buf = vec![0u8; 65535];
+    let mut buf = vec![0u8; LARGEST_UDP + 1];
     let n = tokio::time::timeout(timeout, s.recv(&mut buf)).await.ok()?.ok()?;
     buf.truncate(n);
-    Some(buf)
+    (n <= LARGEST_UDP).then_some(buf)
 }
 
 /// For `status`: whether the node behind `route` answers its `/up` (with a PROXY `LOCAL`

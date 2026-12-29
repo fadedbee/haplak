@@ -39,7 +39,7 @@ impl LiveView<()> for Clicker {
     }
 
     fn render(&self, ctx: &LiveContext<()>) -> Rendered {
-        ClickerPage { taps: self.taps, costly: self.costly, flash: ctx.flash() }.render(ctx.lang())
+        ctx.render(&ClickerPage { taps: self.taps, costly: self.costly, flash: ctx.flash() })
     }
 }
 

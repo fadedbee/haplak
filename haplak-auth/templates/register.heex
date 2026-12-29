@@ -1,7 +1,6 @@
 <h1>{t("auth-title-register")}</h1>
 <p :if={!@open_signup} class="error" role="alert">{t("auth-registration-closed")}</p>
-<form :if={@open_signup} method="post" action={paths::register()} phx-change="validate" phx-submit="register" phx-trigger-action={@trigger}>
-  <input type="hidden" name="_csrf_token" value={&@csrf}>
+<.form :if={@open_signup} action={paths::register()} phx-change="validate" phx-submit="register" phx-trigger-action={@trigger}>
   <.form_problem form={&@form}/>
   <div :if={@ask_name && !@ask_email}>
     <.input form={&@form} name="username" label={t("auth-field-username")} required autofocus autocomplete="username" maxlength="32"/>
@@ -24,5 +23,5 @@
   <.input form={&@form} name="password" label={t("auth-field-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <button>{t("auth-register-button")}</button>
-</form>
+</.form>
 <p class="muted">{t("auth-already")} <.navigate to={&paths::login()}>{t("auth-login-link")}</.navigate></p>

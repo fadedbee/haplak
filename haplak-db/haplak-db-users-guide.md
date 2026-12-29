@@ -62,7 +62,8 @@ Contents:
   that row is refused, cascades, or sets the field to `None`, as the model says.
 - **Totals are kept.** A `#[sum]` is added up as rows are written, so reading it reads no
   row. A *view* (`#[haplak_db::db_view]`) is a row read together with such totals, and a
-  *bound* (`#[at_least(..)]`) refuses a write that would take a total past a limit.
+  *bound* (`#[at_least(..)]`, `#[at_most(..)]`) refuses a write that would take a total past a
+  limit.
 - **Times are agreed.** Each committed write has one cluster time, the same on every
   node, so rows never record times from different nodes' clocks.
 
@@ -184,7 +185,7 @@ pub struct Member {
     pub referred_by: Option<Ref<Member>>, // set to None if that member leaves
     #[export(skip)]                       // personal: left out of exports
     pub phone: String,
-    #[secret]                             // never shown by the data console
+    #[secret]                             // never shown by the data console, or exported
     pub password_hash: String,
     pub joined_at: AgreedTime,            // filled in as the write commits
     #[blob]                               // a file, kept beside the log
@@ -401,12 +402,13 @@ A model may hold a `Vec`, or a struct of your own, and haplak-db stores it. Sect
 | `#[sum]` | keeps the total of the field (a whole number of up to 64 bits) over the whole table: `XSum::field` |
 | `#[sum(by = i)]` | keeps its total for each key of the index `i`: `XSum::field_by_i` |
 | `#[at_least(YSum::n)]` | a bound: the field may never be less than that total of another model's rows, for the rows that refer to this one |
+| `#[at_most(YSum::n)]` | the other bound: the field may never be more than that total. A field may have one of each |
 | `#[reference(on_delete = "restrict" \| "set_null" \| "cascade")]` | what deleting the row a `Ref` names does to this row. A plain `Ref` restricts by default; an `Option<Ref>` sets it to `None`. |
 | `#[deadline]` | on a `ClusterTime` or `Option<ClusterTime>`: a handler runs when the time passes |
 | `#[not_a_time]` | says that a field whose name looks like a time (ending `_at`, `_ms`, `_us`, `_secs` or `_timestamp`) isn't one |
 | `#[blob]` | on a `Blob` or `Option<Blob>`: a file stored beside the log, not in the row |
 | `#[export(skip)]` | left out of exports, and hidden by the console unless `show_hidden` |
-| `#[secret]` | never shown by the data console, even with `show_hidden` |
+| `#[secret]` | left out of exports too, and never shown by the data console, even with `show_hidden` |
 | `#[sql(postgres_type = .., mariadb_type = ..)]` | the column type for SQL exports |
 
 **How large a total can be:** a total is wider than what it adds up, and of the same
@@ -420,8 +422,8 @@ whatever their values:
 | `u32`, `i32` | `u128`, `i128` | 2^96 |
 | `u64`, `i64`, or what a function makes of a row | `u128`, `i128` | 2^64 |
 
-A `u128` or `i128` field can't be summed, or bounded with `#[at_least]`: no type is wider for
-its total, which two rows could overflow. That is a compile error, as is a sum of floats (the
+A `u128` or `i128` field can't be summed, or bounded with `#[at_least]` or `#[at_most]`: no type is
+wider for its total, which two rows could overflow. That is a compile error, as is a sum of floats (the
 total would depend on the order of adding) or of a `usize` (its size depends on the machine).
 
 **On other structs:** `#[haplak_db::db_view(of = M)]` makes a [view](#views).
@@ -1192,6 +1194,13 @@ Output: `refused: Talk's seats would be 1 below Booking's seats_by_talk; for the
   the closure read the total itself (with `sum_by`, or the `TalkSeats` view), every booking of
   the talk would make the others run again.
 - **Room made in the same write counts.** So one write can move a booking to another talk.
+- **`#[at_most(..)]` is the same the other way up:** the field may never be more than the total.
+  With `#[at_most(PaymentSum::amount_by_order)]` on an order's `refunded`, a refund can't be more
+  than was paid, and a payment that has been refunded can't be deleted, lowered or moved to
+  another order. Such a write is refused with `AboveSum`, which says how far `over_by` it would
+  be. A new row whose field isn't 0 must be written with the rows that cover it, in one write.
+- **Adding a bound to a model that has rows needs a new version,** as a new index does. Rows
+  there already aren't checked until they, or the rows their total adds up, are next written.
 - The bounded field is a whole number, not an `Option`. The haplak framework has a message for
   the refusal in its catalogue; give your own if "there aren't enough" doesn't suit.
 
@@ -1736,6 +1745,7 @@ Output: `agree: all 2 databases are at slot 33 with identical contents`.
 | `ForeignKeyViolation` | a `Ref` names a row that doesn't exist |
 | `Referenced` | a delete is refused by a restricting reference |
 | `BelowSum` | the write would leave a row below its bound (`#[at_least(..)]`) |
+| `AboveSum` | the write would leave a row above its bound (`#[at_most(..)]`) |
 | `SumOverflow` | a total would be more than its type can hold: not before 2^48 rows ([section 3](#what-the-attributes-mean)) |
 | `Conflict` | the write still conflicted after `max_retries` runs |
 | `NoMajority` | this node can't reach most of the others: nothing was saved ([section 6](#when-the-majority-is-gone)) |

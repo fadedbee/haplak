@@ -59,6 +59,6 @@ impl LiveView<App> for Search {
     // ANCHOR_END: params
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

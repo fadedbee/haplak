@@ -167,6 +167,12 @@ pub enum Error {
     /// `short_by` too few. Nothing was written. Like a closure's refusal, it is looked at
     /// again on a fresh snapshot before it is returned.
     BelowSum { model: String, field: String, by: String, sum: String, short_by: String },
+    /// A write would have left a row of `model` with more `field` than its bound, sum `sum` of
+    /// `by`, for it (`#[at_most(..)]`): an order's `refunded` above what its payments add up to,
+    /// `over_by` too many. Nothing was written. It is looked at again as `BelowSum` is.
+    // (`over_by` isn't a `String`, so that an `Error` stays under the 128 bytes at which Clippy
+    // warns about every function that returns one, in every app: see the test.)
+    AboveSum { model: String, field: String, by: String, sum: String, over_by: Box<str> },
     Encode(String),
     Decode(String),
     /// The transaction was rejected as invalid (a bug, or a model unknown to the log).
@@ -198,17 +204,18 @@ impl Error {
     /// Whether this error is a refusal that a stale snapshot could have caused, so `write`
     /// checks it once more on a linearisable one before reporting it.
     fn is_refusal(&self) -> bool {
-        matches!(self, Error::Refused(_) | Error::AlreadyExists { .. } | Error::NotFound { .. } | Error::ForeignKeyViolation { .. } | Error::Referenced { .. } | Error::BelowSum { .. })
+        matches!(self, Error::Refused(_) | Error::AlreadyExists { .. } | Error::NotFound { .. } | Error::ForeignKeyViolation { .. } | Error::Referenced { .. } | Error::BelowSum { .. } | Error::AboveSum { .. })
     }
 
     /// The message for a user, for the errors a user's action can cause: `haplak-db-foreign-key-violation`,
-    /// `haplak-db-referenced` and `haplak-db-below-sum`, in haplak's catalogue.
+    /// `haplak-db-referenced`, `haplak-db-below-sum` and `haplak-db-above-sum`, in haplak's catalogue.
     pub fn message(&self) -> Option<Message> {
         match self {
             Error::Refused(m) => Some(m.clone()),
             Error::ForeignKeyViolation { references, .. } => Some(Message::new("haplak-db-foreign-key-violation").arg("model", references.clone())),
             Error::Referenced { by, count, .. } => Some(Message::new("haplak-db-referenced").arg("model", by.clone()).arg("count", *count as i64)),
             Error::BelowSum { short_by, .. } => Some(Message::new("haplak-db-below-sum").arg("short", short_by.parse::<i64>().unwrap_or(i64::MAX))),
+            Error::AboveSum { over_by, .. } => Some(Message::new("haplak-db-above-sum").arg("over", over_by.parse::<i64>().unwrap_or(i64::MAX))),
             _ => None,
         }
     }
@@ -239,6 +246,7 @@ impl std::fmt::Display for Error {
             Error::SumBuilding { model, sum } => write!(f, "{model}'s sum {sum} is still being built: migrate {model}"),
             Error::SumOverflow { model, sum } => write!(f, "{model}'s sum {sum} would have a total its type can't hold"),
             Error::BelowSum { model, field, by, sum, short_by } => write!(f, "{model}'s {field} would be {short_by} below {by}'s {sum}"),
+            Error::AboveSum { model, field, by, sum, over_by } => write!(f, "{model}'s {field} would be {over_by} above {by}'s {sum}"),
             Error::Encode(e) => write!(f, "encoding: {e}"),
             Error::Decode(e) => write!(f, "decoding: {e}"),
             Error::Invalid(e) => write!(f, "invalid transaction: {e}"),
@@ -951,6 +959,10 @@ impl Database {
                 Outcome::BelowSum { model, sum, by, by_sum, short_by, .. } => {
                     let field = sum;
                     return Err(Error::BelowSum { model: name(model), field, by: name(by), sum: by_sum, short_by: short_by.to_string() });
+                }
+                Outcome::AboveSum { model, sum, by, by_sum, over_by, .. } => {
+                    let field = sum;
+                    return Err(Error::AboveSum { model: name(model), field, by: name(by), sum: by_sum, over_by: over_by.to_string().into() });
                 }
                 Outcome::Invalid { reason } => {
                     return Err(Error::Invalid(reason));

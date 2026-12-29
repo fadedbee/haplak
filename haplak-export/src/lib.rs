@@ -23,6 +23,7 @@ pub mod pure;
 mod export;
 #[cfg(feature = "json")]
 mod import;
+mod private;
 mod source;
 mod stream;
 
@@ -101,9 +102,9 @@ pub struct ExportOptions {
     pub format: Format,
     /// Models by name (`Account`) or table (`account`); empty: every model the code knows.
     pub models: Vec<String>,
-    /// A backup, for `import` to restore: fields marked `#[export(skip)]` are included, and
-    /// blobs are copied into `blobs_dir`. Without it, skipped fields are left out, and a blob
-    /// field is its commitment.
+    /// A backup, for `import` to restore: fields marked `#[export(skip)]` or `#[secret]`
+    /// are included, and blobs are copied into `blobs_dir`. Without it, those fields are left
+    /// out (and models whose keys they are), and a blob field is its commitment.
     pub backup: bool,
     /// Where blobs are copied, for a backup.
     pub blobs_dir: Option<PathBuf>,

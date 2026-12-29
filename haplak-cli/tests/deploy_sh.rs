@@ -124,7 +124,8 @@ impl World {
         let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap());
         let mut child = command.env("PATH", path).env("WORLD", &self.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
-        writeln!(input, "{}", typed.unwrap_or("")).unwrap();
+        // It may have refused already, and gone.
+        let _ = writeln!(input, "{}", typed.unwrap_or(""));
         // (Held open: `script` would end the terminal with it.)
         let out = child.wait_with_output().unwrap();
         drop(input);

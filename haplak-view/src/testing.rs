@@ -141,6 +141,8 @@ pub struct LiveClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     topic: String,
     join_ref: String,
+    /// How many times this view has joined, as the client says when it joins again.
+    mounts: u64,
     next_ref: u64,
     session: String,
     tree: ClientTree,
@@ -150,8 +152,8 @@ pub struct LiveClient {
     history: Vec<String>,
     /// What pushes asked for, since the last call.
     pushed: Option<Outcome>,
-    /// A pushed `live_redirect` not yet followed, with its flash token.
-    to_follow: Option<(String, Option<String>)>,
+    /// A pushed `live_redirect` not yet followed.
+    to_follow: Option<Value>,
     /// The next file's ref (counted for the whole page, as the client does).
     next_file: u64,
     /// Events pushed for the page's hooks, not yet taken.
@@ -240,6 +242,7 @@ impl LiveClient {
             ws,
             topic: format!("lv:{id}"),
             join_ref: String::new(),
+            mounts: 0,
             next_ref: 0,
             session,
             tree: ClientTree::new(json!({"s": [""]})),
@@ -337,10 +340,7 @@ impl LiveClient {
         }
         match m.event.as_str() {
             "diff" => self.merge(m.payload),
-            "live_redirect" => {
-                let to = m.payload["to"].as_str().unwrap_or("").to_string();
-                self.to_follow = Some((to, m.payload["flash"].as_str().map(String::from)));
-            }
+            "live_redirect" => self.to_follow = Some(m.payload),
             "live_patch" => {
                 let to = m.payload["to"].as_str().unwrap_or("").to_string();
                 self.went(&to, m.payload["kind"].as_str());
@@ -406,7 +406,7 @@ impl LiveClient {
         let mut payload = how;
         payload["session"] = json!(self.session);
         payload["static"] = Value::Null;
-        payload["params"] = json!({"_mounts": 0, "_track_static": self.tracked});
+        payload["params"] = json!({"_mounts": self.mounts, "_track_static": self.tracked});
         payload["flash"] = flash.map_or(Value::Null, |f| json!(f));
         let jr = self.take_ref();
         self.join_ref = jr.clone();
@@ -427,11 +427,11 @@ impl LiveClient {
                 self.keep_events(&mut rendered);
                 self.title = rendered.get("t").and_then(Value::as_str).map(String::from);
                 self.tree = ClientTree::new(rendered);
+                self.mounts += 1;
                 return Ok(Outcome::Stayed);
             }
-            if let Some(to) = resp["live_redirect"]["to"].as_str() {
-                let flash = resp["live_redirect"]["flash"].as_str().map(String::from);
-                return Box::pin(self.follow(to, flash.as_deref())).await;
+            if resp["live_redirect"].is_object() {
+                return Box::pin(self.follow(&resp["live_redirect"])).await;
             }
             if let Some(to) = resp["redirect"]["to"].as_str() {
                 return Ok(Outcome::Redirected(to.into()));
@@ -445,16 +445,18 @@ impl LiveClient {
         }
     }
 
-    /// Leaves this view and joins the one at `to`, as the client does for
-    /// `live_redirect` (the page's session token goes with it).
-    async fn follow(&mut self, to: &str, flash: Option<&str>) -> Result<Outcome, String> {
+    /// Leaves this view and joins the one a `live_redirect` (`to`, `kind` and
+    /// `flash`) names, as the client does (the page's session token goes with it).
+    async fn follow(&mut self, redirect: &Value) -> Result<Outcome, String> {
+        let to = redirect["to"].as_str().unwrap_or("");
         let topic = self.topic.clone();
         let jr = self.join_ref.clone();
         self.send(Some(jr), &topic, "phx_leave", json!({})).await?;
+        self.mounts = 0;
         let full = format!("http://{}{to}", self.addr);
-        match self.join(json!({"redirect": full}), flash).await? {
+        match self.join(json!({"redirect": full}), redirect["flash"].as_str()).await? {
             Outcome::Stayed => {
-                self.went(to, None);
+                self.went(to, redirect["kind"].as_str());
                 Ok(Outcome::Navigated(to.to_string()))
             }
             other => Ok(other),
@@ -466,9 +468,8 @@ impl LiveClient {
         if let Some(d) = resp.get("diff") {
             self.merge(d.clone());
         }
-        if let Some(to) = resp["live_redirect"]["to"].as_str() {
-            let flash = resp["live_redirect"]["flash"].as_str().map(String::from);
-            return self.follow(to, flash.as_deref()).await;
+        if resp["live_redirect"].is_object() {
+            return self.follow(&resp["live_redirect"]).await;
         }
         if let Some(to) = resp["redirect"]["to"].as_str() {
             return Ok(Outcome::Redirected(to.into()));
@@ -477,8 +478,8 @@ impl LiveClient {
             self.went(to, resp["live_patch"]["kind"].as_str());
             return Ok(Outcome::Patched(to.into()));
         }
-        if let Some((to, flash)) = self.to_follow.take() {
-            return self.follow(&to, flash.as_deref()).await;
+        if let Some(redirect) = self.to_follow.take() {
+            return self.follow(&redirect).await;
         }
         Ok(self.pushed.take().unwrap_or(Outcome::Stayed))
     }
@@ -516,7 +517,7 @@ impl LiveClient {
 
     /// Clicks a `<.navigate to>` link.
     pub async fn navigate(&mut self, to: &str) -> Result<Outcome, String> {
-        self.follow(to, None).await
+        self.follow(&json!({"to": to})).await
     }
 
     /// Clicks a `<.patch to>` link.
@@ -524,10 +525,16 @@ impl LiveClient {
         let url = format!("http://{}{to}", self.addr);
         let resp = self.call("live_patch", json!({"url": url})).await?;
         if resp["link_redirect"] == true {
-            return self.follow(to, None).await;
+            return self.follow(&json!({"to": to})).await;
         }
-        self.went(to, None);
-        self.settle(resp).await.map(|o| if o == Outcome::Stayed { Outcome::Patched(to.into()) } else { o })
+        match self.settle(resp).await? {
+            Outcome::Stayed => {
+                self.went(to, None);
+                Ok(Outcome::Patched(to.into()))
+            }
+            // Its `handle_params` went on elsewhere, so it was never at `to`.
+            other => Ok(other),
+        }
     }
 
     /// Waits for pushed diffs until the HTML satisfies `pred`, following any
@@ -544,15 +551,15 @@ impl LiveClient {
             }
             let m = self.recv(left).await?;
             self.on_push(m);
-            if let Some((to, flash)) = self.to_follow.take() {
-                self.follow(&to, flash.as_deref()).await?;
+            if let Some(redirect) = self.to_follow.take() {
+                self.follow(&redirect).await?;
             }
         }
     }
 
     /// Waits for the node to tell this page to leave it ([`OpenPages::leave`](crate::OpenPages::leave)),
-    /// taking pushes meanwhile: why (`"stopping"` or `"cannot-serve"`), once the socket has
-    /// then closed.
+    /// taking pushes meanwhile: why. A stopping node (`"stopping"`) then closes the socket, which
+    /// this waits for; one that can't serve (`"cannot-serve"`) leaves it open.
     pub async fn told_to_leave(&mut self, timeout: Duration) -> Result<String, String> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -560,12 +567,28 @@ impl LiveClient {
             let m = self.recv(left).await?;
             if m.topic == crate::pure::leave::TOPIC && m.event == crate::pure::leave::EVENT {
                 let why = m.payload["reason"].as_str().unwrap_or("").to_string();
+                if why == crate::pure::leave::Leave::CannotServe.as_str() {
+                    return Ok(why);
+                }
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 return match self.recv(left).await {
                     Err(e) if e == "the server closed the socket" => Ok(why),
                     Err(e) => Err(format!("told to leave ({why}), then: {e}")),
                     Ok(m) => Err(format!("told to leave ({why}), but the socket stayed open: {}", m.encode())),
                 };
+            }
+            self.on_push(m);
+        }
+    }
+
+    /// Waits for the node to tell this page that it may stay after all
+    /// ([`OpenPages::stay`](crate::OpenPages::stay)), taking pushes meanwhile.
+    pub async fn told_to_stay(&mut self, timeout: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let m = self.recv(deadline.saturating_duration_since(tokio::time::Instant::now())).await?;
+            if m.topic == crate::pure::leave::TOPIC && m.event == crate::pure::leave::STAY_EVENT {
+                return Ok(());
             }
             self.on_push(m);
         }

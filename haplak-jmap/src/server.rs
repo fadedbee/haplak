@@ -6,6 +6,7 @@ use crate::pure::error::{MethodError, SetError};
 use crate::pure::query::{self, Comparator, Filter, Window};
 use crate::pure::request::{self, Invocation, MAIL, QUOTA, Request, Response, SUBMISSION, VACATION};
 use crate::pure::session::{Limits, Who};
+use crate::pure::size::Room;
 use crate::pure::{build, date, patch, snippet};
 use axum::http::request::Parts;
 use serde_json::{Map, Value, json};
@@ -317,20 +318,22 @@ pub struct Calls<'a, S: Store> {
     /// Creation ids, and the ids they were given.
     created: HashMap<String, String>,
     account: String,
+    /// What is left of the most that the whole answer may take.
+    room: Room,
 }
 
 /// Answers a request.
 pub async fn handle<S: Store>(store: &mut S, limits: &Limits, request: Request) -> Response {
     let who = store.who();
     let given = request.created_ids.is_some();
-    let mut calls = Calls { account: who.account_id.clone(), store, limits, using: request.using, created: request.created_ids.unwrap_or_default() };
+    let mut calls = Calls { account: who.account_id.clone(), store, limits, using: request.using, created: request.created_ids.unwrap_or_default(), room: Room::new(limits.max_response_bytes) };
     let mut responses: Vec<Invocation> = Vec::new();
     for call in request.method_calls {
-        let result = match request::resolve(call.arguments, &responses) {
+        let result = match request::resolve(call.arguments, &responses, calls.room) {
             Ok(args) => calls.call(&call.name, args).await,
             Err(e) => Err(e),
         };
-        match result {
+        match result.and_then(|answers| calls.count(answers)) {
             Ok(answers) => responses.extend(answers.into_iter().map(|(name, args)| Invocation::new(name, args, call.call_id.clone()))),
             Err(e) => responses.push(Invocation::error(&e, &call.call_id)),
         }
@@ -338,9 +341,24 @@ pub async fn handle<S: Store>(store: &mut S, limits: &Limits, request: Request) 
     Response { method_responses: responses, created_ids: given.then_some(calls.created), session_state: crate::pure::session::state(&who, limits) }
 }
 
-type Answers = Result<Vec<(String, Map<String, Value>)>, MethodError>;
+type Answered = Vec<(String, Map<String, Value>)>;
+type Answers = Result<Answered, MethodError>;
 
 impl<S: Store> Calls<'_, S> {
+    /// Takes the room that a call's answers need. What only reads is refused if there isn't
+    /// enough; what has changed something is answered, or the client wouldn't know.
+    fn count(&mut self, answers: Answered) -> Answers {
+        for (name, answer) in &answers {
+            match name.as_str() {
+                // Counted as it was made.
+                "Email/get" => {}
+                n if n.ends_with("/set") || n.ends_with("/import") => self.room.take_anyway(answer),
+                _ => self.room.take_map(answer)?,
+            }
+        }
+        Ok(answers)
+    }
+
     async fn call(&mut self, name: &str, args: Map<String, Value>) -> Answers {
         let (kind, method) = name.split_once('/').ok_or_else(MethodError::unknown_method)?;
         let needed = match kind {
@@ -647,12 +665,15 @@ impl<S: Store> Calls<'_, S> {
             }
         };
         let bytes = email::needs_bytes(&props);
+        // Kept only if the call succeeds: one refused leaves the room to those after it.
+        let mut room = self.room;
         let mut list = Vec::new();
         for meta in &metas {
             let raw = if bytes { self.store.blob(&meta.blob_id).await? } else { None };
             let parsed = raw.as_deref().and_then(email::parse);
-            list.push(Value::Object(email::get(meta, parsed.as_ref(), &props, &body)));
+            list.push(Value::Object(email::get(meta, parsed.as_ref(), &props, &body, &mut room)?));
         }
+        self.room = room;
         let not_found: Vec<String> = wanted.unwrap_or_default().into_iter().filter(|w| !metas.iter().any(|m| m.id == *w)).collect();
         Ok(obj(json!({ "accountId": self.account, "state": state, "list": list, "notFound": not_found })))
     }

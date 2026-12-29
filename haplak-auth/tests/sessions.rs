@@ -42,6 +42,28 @@ async fn a_session_from_before_the_data_was_wiped_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_from_before_the_data_was_wiped_is_refused_at_once() {
+    // Ann registers after many changes, so her session names a slot that a new database won't
+    // reach for a while: waiting for it would take the whole of the write timeout.
+    let (dir, n, apps) = cluster_with("slot-before-wipe", AuthConfig { register_rates: Vec::new(), ..AuthConfig::default() }).await;
+    apps[0].auth.ensure_first_user().await.unwrap();
+    for name in ["bob", "cyd", "dee", "eve", "fay", "gus"] {
+        post(n[0], "/register", &creds(name)).await;
+    }
+    let ann = session_cookie(&post(n[0], "/register", &creds("ann")).await);
+    assert!(private_page_is(n[1], &ann, true).await);
+    let _ = std::fs::remove_dir_all(dir);
+
+    // The new one has only its first user, who registered after Ann, with an earlier id.
+    let (dir, n, apps) = cluster_with("slot-after-wipe", AuthConfig::default()).await;
+    apps[0].auth.ensure_first_user().await.unwrap();
+    let began = std::time::Instant::now();
+    assert!(greeted(n[0], &ann).await.is_none());
+    assert!(began.elapsed() < std::time::Duration::from_secs(1), "refused after {:?}", began.elapsed());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_from_after_the_backup_is_refused_once_it_is_restored() {
     let (dir, n, apps) = cluster_with("before-restore", config()).await;
     let ann = session_cookie(&post(n[0], "/register", &creds("ann")).await);

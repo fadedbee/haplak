@@ -18,7 +18,6 @@ use haplak_view::{Form, LiveContext, LiveView, Params, Refusal, Rendered, Templa
 pub struct ForgotLive {
     /// Resets go to a recovery address.
     recovery: bool,
-    csrf: String,
     sent: bool,
     form: Form,
 }
@@ -30,18 +29,17 @@ impl<S: HasAuth> LiveView<S> for ForgotLive {
         if !ctx.state().auth().mail_enabled() {
             return Err(Refusal::not_found(msg!("auth-forbidden")));
         }
-        Ok(ForgotLive { recovery: ctx.state().auth().config.recovery_addresses, csrf: ctx.csrf_token().to_string(), sent: params.value("done") == "sent", form: form_with_problem(params) })
+        Ok(ForgotLive { recovery: ctx.state().auth().config.recovery_addresses, sent: params.value("done") == "sent", form: form_with_problem(params) })
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
 #[derive(Template)]
 #[template("reset.heex")]
 pub struct ResetLive {
-    csrf: String,
     token: String,
     /// Why the link can't be used, if it can't.
     link_problem: Option<String>,
@@ -64,7 +62,7 @@ impl<S: HasAuth> LiveView<S> for ResetLive {
             Ok(u) => (u.email.clone().or(u.username.clone()).unwrap_or_default(), None),
             Err(m) => (String::new(), Some(ctx.t(&m))),
         };
-        Ok(ResetLive { mail, who, csrf: ctx.csrf_token().to_string(), token, link_problem, form: form_with_problem(params), trigger: false })
+        Ok(ResetLive { mail, who, token, link_problem, form: form_with_problem(params), trigger: false })
     }
 
     async fn handle_event(&mut self, _ctx: &mut LiveContext<S>, event: &str, params: &Params) {
@@ -82,14 +80,13 @@ impl<S: HasAuth> LiveView<S> for ResetLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
 #[derive(Template)]
 #[template("confirm.heex")]
 pub struct ConfirmLive {
-    csrf: String,
     token: String,
     confirmed: bool,
     problem: Option<String>,
@@ -100,10 +97,10 @@ impl<S: HasAuth> LiveView<S> for ConfirmLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-title-confirm")));
         let problem = problem_message(params.value("problem")).map(|m| ctx.t(&m));
-        Ok(ConfirmLive { csrf: ctx.csrf_token().to_string(), token: params.value("token").to_string(), confirmed: params.value("done") == "email-confirmed", problem })
+        Ok(ConfirmLive { token: params.value("token").to_string(), confirmed: params.value("done") == "email-confirmed", problem })
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

@@ -1,4 +1,4 @@
-//! The plan's step 1 property: random concurrent transactions, decided in a random order,
+//! Random concurrent transactions, decided in a random order,
 //! give identical stores on every node, and the committed ones are serialisable: each does
 //! exactly what it would have done had it run alone at its position in the log.
 //!
@@ -55,7 +55,7 @@ fn simulate(seed: u64, stats: &mut Stats) {
             Outcome::SchemaMismatch { .. } => panic!("seed {seed}: {i} is not a schema transaction"),
             Outcome::Dangling { .. } => panic!("seed {seed}: {i} dangles, but this schema checks no references"),
             Outcome::SumOverflow { sum, .. } => panic!("seed {seed}: {i} overflows {sum}, but its values are small i64s, whose totals are i128s"),
-            Outcome::BelowSum { sum, .. } => panic!("seed {seed}: {i} breaks a bound on {sum}, but this schema has none"),
+            Outcome::BelowSum { sum, .. } | Outcome::AboveSum { sum, .. } => panic!("seed {seed}: {i} breaks a bound on {sum}, but this schema has none"),
         }
     }
 

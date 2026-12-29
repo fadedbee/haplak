@@ -39,6 +39,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// protocol: a node meeting a format it doesn't know stops rather than guess, so every node
 /// must run code that knows this one before any writes it.
 pub const FORMAT: u32 = 8;
+/// The newest format this code applies: 9 is 8 with an `at_most` in a model's definition. Only a
+/// transaction with one is written as it, so that code which would take it for a malformed one,
+/// and go on without it, stops, and every other transaction is one that code applies.
+pub const NEWEST_FORMAT: u32 = 9;
 /// The oldest format this code still applies: 7 is 8 without `until`. (Formats before it
 /// were earlier versions': see [`crate::STARTS_AFRESH`].)
 pub const OLDEST_FORMAT: u32 = 7;
@@ -490,6 +494,11 @@ pub enum DecodeError {
     Malformed(String),
 }
 
+/// Whether any of these definitions has a sum with an upper bound.
+fn has_at_most(define: &BTreeMap<TableId, ModelDef>) -> bool {
+    define.values().any(|d| d.sums.values().any(|s| s.at_most.is_some()))
+}
+
 impl Envelope {
     pub fn new(reads: Vec<Read>, writes: Vec<Write>) -> Envelope {
         Envelope { format: FORMAT, until: None, define: BTreeMap::new(), finish: Vec::new(), reads, writes }
@@ -497,7 +506,8 @@ impl Envelope {
 
     /// A schema transaction recording these model definitions.
     pub fn define(define: BTreeMap<TableId, ModelDef>) -> Envelope {
-        Envelope { format: FORMAT, until: None, define, finish: Vec::new(), reads: Vec::new(), writes: Vec::new() }
+        let format = if has_at_most(&define) { NEWEST_FORMAT } else { FORMAT };
+        Envelope { format, until: None, define, finish: Vec::new(), reads: Vec::new(), writes: Vec::new() }
     }
 
     /// A schema transaction finishing these models' migrations.
@@ -554,10 +564,12 @@ impl Envelope {
         struct Probe {
             format: u32,
         }
-        let known = OLDEST_FORMAT..=FORMAT;
+        let known = OLDEST_FORMAT..=NEWEST_FORMAT;
         match serde_json::from_str::<Envelope>(text) {
             // As code that knew only format 7 would say.
             Ok(e) if e.format == 7 && e.until.is_some() => Err(DecodeError::Malformed("format 7 has no `until`".into())),
+            // As code that knew only format 8 would say.
+            Ok(e) if e.format <= 8 && has_at_most(&e.define) => Err(DecodeError::Malformed(format!("format {} has no `at_most`", e.format))),
             Ok(e) if known.contains(&e.format) => Ok(e),
             Ok(e) if e.format > 0 => Err(DecodeError::UnknownFormat(e.format)),
             Ok(e) => Err(DecodeError::Malformed(format!("format {} is not used", e.format))),
@@ -653,7 +665,7 @@ mod tests {
 
     #[test]
     fn other_formats_stop_the_node_and_anything_else_is_malformed() {
-        assert_eq!(Envelope::decode(r#"{"format":9,"writes":[]}"#), Err(DecodeError::UnknownFormat(9)));
+        assert_eq!(Envelope::decode(r#"{"format":10,"writes":[]}"#), Err(DecodeError::UnknownFormat(10)));
         assert_eq!(Envelope::decode(r#"{"format":8}"#), Ok(Envelope::new(vec![], vec![])), "an empty transaction");
         // Earlier versions' formats are refused, whatever is in them: format 6's values were
         // JSON strings.
@@ -662,12 +674,31 @@ mod tests {
             assert!(matches!(Envelope::decode(old), Err(DecodeError::UnknownFormat(1..=6))), "{old}");
         }
         // A newer format may have fields this code doesn't know: still "unknown", not "malformed".
-        assert_eq!(Envelope::decode(r#"{"format":9,"writes":[],"new":true}"#), Err(DecodeError::UnknownFormat(9)));
+        assert_eq!(Envelope::decode(r#"{"format":10,"writes":[],"new":true}"#), Err(DecodeError::UnknownFormat(10)));
         for bad in ["hello", "{}", r#"{"format":7,"writes":[],"extra":1}"#, r#"{"format":7,"until":5}"#, r#"{"format":8,"writes":[],"extra":1}"#, r#"{"format":0,"writes":[]}"#,
                     r#"{"format":7,"writes":[{"put":{"model":1,"key":"zz","value":{"json":1}}}]}"#,
                     r#"{"format":7,"writes":[{"put":{"model":1,"key":"01","value":{"json":}}}]}"#] {
             assert!(matches!(Envelope::decode(bad), Err(DecodeError::Malformed(_))), "{bad}");
         }
+    }
+
+    /// Code that knows only format 8 would call an `at_most` malformed, and go on without the
+    /// models: so a definition with one says it is format 9, and that code stops. Nothing else
+    /// does, so a cluster that doesn't use it can still be upgraded a node at a time.
+    #[test]
+    fn only_a_definition_with_an_upper_bound_is_format_9() {
+        use crate::pure::schema::{Schema, SumRef};
+        let mut schema = Schema::new().model(1, "Order", 1, &[]).sum(1, "refunded", None);
+        let plain = Envelope::define(schema.models.clone());
+        assert_eq!((plain.format, sample().format, Envelope::finish(vec![1]).format), (8, 8, 8));
+        assert!(!plain.encode().contains("at_most"), "{}", plain.encode());
+        schema.models.get_mut(&1).unwrap().sums.get_mut("refunded").unwrap().at_most = Some(SumRef { model: 2, sum: "paid".into() });
+        let bounded = Envelope::define(schema.models);
+        assert_eq!(bounded.format, 9);
+        let text = bounded.encode();
+        assert_eq!(Envelope::decode(&text), Ok(bounded));
+        let as_eight = text.replace(r#""format":9"#, r#""format":8"#);
+        assert!(matches!(Envelope::decode(&as_eight), Err(DecodeError::Malformed(why)) if why.contains("no `at_most`")));
     }
 
     #[test]

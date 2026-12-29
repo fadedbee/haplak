@@ -15,7 +15,7 @@ use crate::pure::paths;
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page,
-    Rendered, SessionCookie, Template, escape,
+    Rendered, SessionCookie, escape,
 };
 use std::sync::{Arc, LazyLock};
 
@@ -86,12 +86,11 @@ struct Layout<'a> {
 }
 
 fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
-    Layout {
+    ctx.render(&Layout {
         node: ctx.state().node.clone(),
         flash: ctx.flash(),
         inner,
-    }
-    .render(ctx.lang())
+    })
 }
 // ANCHOR_END: layout
 

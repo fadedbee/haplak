@@ -339,6 +339,125 @@ async fn names_no_app_claims_go_to_the_fallbacks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A web server that names no app's, and says back whatever it's sent.
+async fn echo_server() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    addr
+}
+
+/// A connection to the mux from `ip`, which has sent a request and had it echoed: `None` if it
+/// was closed instead.
+async fn connected(mux: SocketAddr, ip: &str) -> Option<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(format!("{ip}:0").parse().unwrap()).unwrap();
+    let mut s = socket.connect(mux).await.ok()?;
+    let request = get_for("nginx.example", "/");
+    s.write_all(&request).await.ok()?;
+    let mut echo = vec![0; request.len()];
+    let read = tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut echo)).await.expect("an echo, or an end");
+    read.is_ok().then_some(s)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_so_many_connections_are_open_at_once() {
+    let dir = test_dir("connections");
+    std::fs::create_dir_all(dir.join("routes")).unwrap();
+    let mut config = mux_config(&dir);
+    (config.max_connections, config.max_per_network) = (3, 2);
+    config.fallback.http = Some(echo_server().await);
+    let (listeners, at) = bind(&config);
+    tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
+
+    let first = connected(at.http, "127.0.0.1").await.expect("the first");
+    let _second = connected(at.http, "127.0.0.1").await.expect("the second");
+    assert!(connected(at.http, "127.0.0.1").await.is_none(), "a third from one network");
+    let _other = connected(at.http, "127.0.0.2").await.expect("one from another");
+    assert!(connected(at.http, "127.0.0.3").await.is_none(), "a fourth in all");
+    drop(first);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while connected(at.http, "127.0.0.3").await.is_none() {
+        assert!(Instant::now() < deadline, "there's room once one has closed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_says_nothing_is_closed_in_the_end() {
+    let dir = test_dir("idle");
+    std::fs::create_dir_all(dir.join("routes")).unwrap();
+    let mut config = mux_config(&dir);
+    config.idle_timeout_ms = 1000;
+    config.fallback.http = Some(echo_server().await);
+    let (listeners, at) = bind(&config);
+    tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
+
+    let mut quiet = connected(at.http, "127.0.0.1").await.unwrap();
+    let mut busy = connected(at.http, "127.0.0.1").await.unwrap();
+    let started = Instant::now();
+    let closed = tokio::spawn(async move {
+        let ended = tokio::time::timeout(Duration::from_secs(10), quiet.read(&mut [0; 1])).await.expect("it's closed");
+        assert!(!matches!(ended, Ok(1..)));
+        started.elapsed()
+    });
+    // For three times as long as the quiet one has.
+    while started.elapsed() < Duration::from_secs(3) {
+        busy.write_all(b"x").await.unwrap();
+        assert_eq!(busy.read_u8().await.unwrap(), b'x');
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let after = closed.await.unwrap();
+    assert!(after >= Duration::from_millis(700) && after < Duration::from_secs(3), "{after:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_queries_past_the_limit_are_dropped() {
+    let dir = test_dir("queries");
+    std::fs::create_dir_all(dir.join("routes")).unwrap();
+    // A DNS server that answers nothing about "slow", and says back anything else.
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = mux_config(&dir);
+    config.fallback.dns = Some(server.local_addr().unwrap());
+    (config.max_dns_queries, config.dns_timeout_ms) = (2, 1000);
+    tokio::spawn(async move {
+        let mut buf = [0; 5000];
+        while let Ok((n, from)) = server.recv_from(&mut buf).await {
+            if !buf[..n].windows(4).any(|w| w == b"slow") {
+                let _ = server.send_to(&buf[..n], from).await;
+            }
+        }
+    });
+    let (listeners, at) = bind(&config);
+    tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.connect(at.dns_udp).await.unwrap();
+    let answered = async |message: &[u8]| {
+        client.send(message).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(400), client.recv(&mut [0; 5000])).await.is_ok()
+    };
+    let (slow, quick) = (query("slow.example", 1), query("quick.example", 1));
+    client.send(&slow).await.unwrap();
+    assert!(answered(&quick).await, "one waits: there's room for another");
+    client.send(&slow).await.unwrap();
+    assert!(!answered(&quick).await, "two wait");
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(answered(&quick).await, "they were given up");
+    assert!(answered(&[quick.clone(), vec![0; 4096 - quick.len()]].concat()).await, "the longest");
+    assert!(!answered(&[quick.clone(), vec![0; 4097 - quick.len()]].concat()).await, "longer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Certificates through the mux: Pebble asks the mux's DNS for each app's challenge, and
 /// the mux sends each question to the app whose zone it's in.
 #[tokio::test(flavor = "multi_thread")]

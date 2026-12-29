@@ -89,20 +89,39 @@ pub fn decode(name: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether `name` matches a LIST pattern: `*` matches anything, `%` anything but the
-/// separator. `INBOX` matches whatever its case.
-pub fn matches(pattern: &str, name: &str) -> bool {
-    let fold = |s: &str| if s.len() >= 5 && s[..5].eq_ignore_ascii_case("INBOX") && (s.len() == 5 || s[5..].starts_with(SEPARATOR)) { format!("INBOX{}", &s[5..]) } else { s.to_string() };
-    let (pattern, name) = (fold(pattern), fold(name));
-    fn go(p: &[char], n: &[char]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some(('*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
-            Some(('%', rest)) => (0..=n.len()).take_while(|i| *i == 0 || n[i - 1] != SEPARATOR).any(|i| go(rest, &n[i..])),
-            Some((c, rest)) => n.first() == Some(c) && go(rest, &n[1..]),
-        }
+/// `path`, with `INBOX` in capitals if that is its first part: it's the one name whose case
+/// doesn't matter.
+pub fn canonical(path: &str) -> String {
+    match path.split_at_checked(5) {
+        Some((first, rest)) if first.eq_ignore_ascii_case("INBOX") && (rest.is_empty() || rest.starts_with(SEPARATOR)) => format!("INBOX{rest}"),
+        _ => path.to_string(),
     }
-    go(&pattern.chars().collect::<Vec<_>>(), &name.chars().collect::<Vec<_>>())
+}
+
+/// Whether `name` matches a LIST pattern: `*` matches anything, `%` anything but the
+/// separator. `INBOX` matches whatever its case. Takes time in proportion to the pattern's
+/// length times the name's, whatever they are.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = canonical(pattern).chars().collect();
+    // Whether the first `i` of the pattern match the name so far, for each `i`.
+    let mut so_far = vec![true];
+    so_far.extend(pattern.iter().scan(true, |all, p| {
+        *all &= matches!(p, '*' | '%');
+        Some(*all)
+    }));
+    for c in canonical(name).chars() {
+        let mut next = vec![false; so_far.len()];
+        for (i, p) in pattern.iter().enumerate() {
+            next[i + 1] = match p {
+                // It takes this character too, or nothing at all.
+                '*' => so_far[i + 1] || next[i],
+                '%' => (so_far[i + 1] && c != SEPARATOR) || next[i],
+                p => so_far[i] && *p == c,
+            };
+        }
+        so_far = next;
+    }
+    so_far[pattern.len()]
 }
 
 #[cfg(test)]
@@ -130,5 +149,51 @@ mod tests {
         assert!(matches("inbox", "INBOX") && matches("Inbox/%", "INBOX/Lists"));
         assert!(!matches("Inboxes", "INBOX"));
         assert!(matches("W*s", "Work/Invoices") && !matches("W%s", "Work/Invoices"));
+    }
+
+    #[test]
+    fn names_outside_ascii_match() {
+        assert!(matches("*", "日本語") && matches("日本語", "日本語") && matches("日%", "日本語") && !matches("日", "日本語"));
+        assert_eq!((canonical("日本語").as_str(), canonical("inbox/日本語").as_str()), ("日本語", "INBOX/日本語"));
+    }
+
+    /// Would take longer than anyone has, if it went back to try each `*` again.
+    #[test]
+    fn many_wildcards_take_no_time() {
+        assert!(!matches(&("*a".repeat(500) + "b"), &"a".repeat(1000)));
+        assert!(matches(&"*a".repeat(500), &"a".repeat(1000)));
+    }
+
+    /// The plainest matcher there is, for short names.
+    fn plainly(p: &[u8], n: &[u8]) -> bool {
+        match p.split_first() {
+            None => n.is_empty(),
+            Some((b'*', rest)) => (0..=n.len()).any(|i| plainly(rest, &n[i..])),
+            Some((b'%', rest)) => (0..=n.len()).take_while(|i| !n[..*i].contains(&b'/')).any(|i| plainly(rest, &n[i..])),
+            Some((c, rest)) => n.first() == Some(c) && plainly(rest, &n[1..]),
+        }
+    }
+
+    #[test]
+    fn every_short_pattern_matches_as_it_should() {
+        let all = |letters: &[u8], longest: usize| {
+            let mut all = vec![Vec::new()];
+            let mut from = 0;
+            for _ in 0..longest {
+                let upto = all.len();
+                for i in from..upto {
+                    all.extend(letters.iter().map(|c| [all[i].as_slice(), &[*c]].concat()).collect::<Vec<_>>());
+                }
+                from = upto;
+            }
+            all
+        };
+        let names = all(b"ab/", 5);
+        for p in all(b"a/*%", 5) {
+            for n in &names {
+                let (pattern, name) = (std::str::from_utf8(&p).unwrap(), std::str::from_utf8(n).unwrap());
+                assert_eq!(matches(pattern, name), plainly(&p, n), "{pattern} {name}");
+            }
+        }
     }
 }

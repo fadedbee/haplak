@@ -31,7 +31,7 @@ let client = Client::new("node1.mail.example.com");
 let sent = client::deliver(&client, &hosts, policy.as_ref(), &Envelope::new(from, to, &message), &[&message]).await;
 ```
 
-- **`deliver`** tries each of a domain's servers in turn. `pure::route::servers` puts MX records in order, and knows about domains that have none and those that refuse all mail. TLS is used if offered. With an MTA-STS policy to enforce, it's required, with a good certificate from a server the policy names.
+- **`deliver`** tries each of a domain's servers in turn. `pure::route::servers` puts MX records in order, and knows about domains that have none and those that refuse all mail. With an MTA-STS policy to enforce, only the servers it names are used, over TLS, with a good certificate. **Without one, neither secrecy nor the server's identity is assured:** TLS is used if offered, whatever the certificate, and the message goes in plain text if there's no TLS or it fails, as is usual between mail servers. For domains that must have TLS and publish no policy, write a `Policy` yourself and pass that.
 - **`relay`** sends through a mail provider, checking its certificate and logging in.
 - Both give a reply for each recipient. `Reply::is_permanent` says whether trying again could help.
 

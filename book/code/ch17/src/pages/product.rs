@@ -15,8 +15,6 @@ use std::any::Any;
 pub struct ProductPage {
     /// The product, with how many of it baskets hold.
     product: Stock,
-    /// For the plain "put in basket" form: its token against forgery.
-    csrf: String,
     /// Why the last "put in basket" failed, if it did.
     problem: Option<Message>,
     /// Whether the viewer is an admin, who may change the product.
@@ -51,11 +49,9 @@ impl LiveView<App> for ProductPage {
             "unavailable" => Some(msg!("app-not-changed")),
             _ => None,
         };
-        let csrf = ctx.csrf_token().to_string();
         let admin = is_admin(ctx.state(), ctx.session());
         Ok(ProductPage {
             product,
-            csrf,
             problem,
             admin,
         })
@@ -79,7 +75,7 @@ impl LiveView<App> for ProductPage {
     // ANCHOR_END: info
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

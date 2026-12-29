@@ -1,8 +1,7 @@
 <h1>{t("auth-title-join")}</h1>
 <p :if={@link_problem.is_some()} class="error" role="alert">{@link_problem.as_deref().unwrap_or("")}</p>
 <p :if={@inviter.is_some()}>{t("auth-join-invited", by = @inviter.as_deref().unwrap_or(""))}</p>
-<form :if={@inviter.is_some()} method="post" action={paths::join()} phx-change="validate" phx-submit="join" phx-trigger-action={@trigger}>
-  <input type="hidden" name="_csrf_token" value={&@csrf}>
+<.form :if={@inviter.is_some()} action={paths::join()} phx-change="validate" phx-submit="join" phx-trigger-action={@trigger}>
   <input type="hidden" name="token" value={&@token}>
   <.form_problem form={&@form}/>
   <div :if={@ask_name && !@ask_email}>
@@ -26,4 +25,4 @@
   <.input form={&@form} name="password" label={t("auth-field-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <button>{t("auth-join-button")}</button>
-</form>
+</.form>

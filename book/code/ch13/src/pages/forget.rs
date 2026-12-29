@@ -7,7 +7,6 @@ use haplak::prelude::*;
 #[derive(haplak::Template)]
 #[template("forget.heex")]
 pub struct Forget {
-    csrf: String,
     /// Why the last request was sent back, if it was.
     problem: Option<haplak::view::Message>,
 }
@@ -26,11 +25,10 @@ impl LiveView<App> for Forget {
             "unavailable" => Some(msg!("app-not-changed")),
             _ => None,
         };
-        let csrf = ctx.csrf_token().to_string();
-        Ok(Forget { csrf, problem })
+        Ok(Forget { problem })
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

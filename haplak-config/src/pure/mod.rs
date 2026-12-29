@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod config;
 pub mod firewall;
 pub mod host;
+pub mod network;
 pub mod overlay;
 pub mod proxy;
 pub mod route;

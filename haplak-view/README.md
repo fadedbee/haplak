@@ -43,7 +43,7 @@ impl LiveView<()> for Counter {
     }
 
     fn render(&self, ctx: &LiveContext<()>) -> Rendered {
-        Page { count: self.count }.render(ctx.lang())   // the viewer's language and zone
+        ctx.render(&Page { count: self.count })   // in the viewer's language and zone
     }
 }
 
@@ -73,7 +73,8 @@ inside the root layout. The page carries:
 - after it, a notice, `<div class="haplak-reconnecting" role="status">`, saying (in the
   viewer's language) that the page is reconnecting. It's hidden until the client marks the
   container `phx-client-error` (its connection failed, and it's trying again), then shown
-  after two seconds. Without it, a page whose node has stopped looks just as it did. An app's
+  after two seconds, in the middle of the screen. Without it, a page whose node has stopped
+  looks just as it did. An app's
   stylesheet may restyle `.haplak-reconnecting`;
 - after that, a hidden notice, `<div class="haplak-updated" role="status" hidden>`, saying
   that the page has been updated, with a Reload button. `app.js` marks every script and
@@ -81,8 +82,16 @@ inside the root layout. The page carries:
   prefix the node serves assets at (`/haplak-view/`, `/assets/`) but isn't a file it serves
   now (the node was rebuilt or upgraded since the page was drawn), the join still succeeds
   (keeping anything typed, through LiveView's form recovery) and its reply carries the event
-  `haplak:stale`, on which `app.js` shows the notice. It never reloads by itself, as that
-  would lose what was typed but not sent. Restyle it as `.haplak-updated`;
+  `haplak:stale`, on which `app.js` shows the notice. It doesn't reload by itself for that, as
+  the page still works. The notice also shows when a page is too old to connect at all, but
+  can't safely reload (section 2). Restyle it as `.haplak-updated`;
+- a third, `<div class="haplak-limited" role="status" hidden>`, saying that changes can't be saved
+  just now. `app.js` shows it while the page's node can't serve and no other can take the page
+  (section 6b). Restyle it as `.haplak-limited` (`LIMITED_CLASS`);
+- a fourth, `<div class="haplak-waiting" role="status">`, saying "Still trying…" in the middle of the
+  screen, while something clicked or a form that was sent has had no answer for a second. The
+  client marks such an element `phx-click-loading` or `phx-submit-loading`, and `view.css` does the
+  rest, so apps write nothing for it. Restyle it as `.haplak-waiting` (`WAITING_CLASS`);
 - a `<meta name="csrf-token">`;
 - the scripts, and the stylesheet for that notice, served by haplak-view from
   `/haplak-view/` (files, not inline, as the default Content-Security-Policy allows only the
@@ -95,6 +104,29 @@ refuses the connection if the `Origin` is not the `Host`, or if the CSRF token
 is not its own. It then takes the session from the upgrade request's cookies
 (through `session_cookie`, or the app's own `session_from`), so the session is
 never trusted from the page.
+
+**Asking first.** A browser doesn't tell a page why its socket was refused, and Firefox holds
+back new sockets to an address where some have failed, for up to a minute, even after a reload.
+So a page that has lost its node, and can't get back at the first attempt, doesn't open socket
+after socket. It asks over HTTP, `POST /live/ready`, with its CSRF token (and, at another name,
+its ticket, section 6c), and opens a socket only where the answer is `come`:
+
+| Answer | Means | The page |
+|---|---|---|
+| `{"ready":"come"}` | the node would take its socket now | connects |
+| `{"ready":"limited"}` | the node would, but can't serve (section 6b) | goes there only if none says `come` |
+| `{"ready":"away"}` | the node is stopping | asks again |
+| `{"ready":"old"}` | the node doesn't accept its token, or its ticket | reloads, if its own address says so; else asks again |
+
+The answer comes from the same check as the socket's own (`Live::judge`), so the two agree. It
+gives nothing else away, reads no database, and only the app's own pages may ask: another site
+gets a 403. The page asks every second or so, then every 2 s once a minute has passed, and at
+once when its tab is shown or the browser is back online.
+
+**Too old.** A page's token lasts 14 days, and stops working if the app's secret changes. Only
+loading the page again helps then, so the page does that by itself, unless something typed and
+not sent would be lost, or it did so less than a minute ago. Then it shows the notice with the
+Reload button instead, and goes on asking.
 
 The client joins the channel `lv:ID`. haplak-view checks the page token, routes
 the URL to a view, runs the `live_session`'s `on_mount` check, mounts the view
@@ -150,11 +182,36 @@ rendering on the server.
   same `live_session`, over the same socket, with flash carried in a signed
   token.
 - **Patches.** `ctx.push_patch(to)` changes the URL of the current view, which
-  sees the change in `handle_params`. `ctx.replace_patch(to)` does it without adding to
-  the browser's history.
+  sees the change in `handle_params`, and keeps its state.
+- **Several routes for one view.** A patch may go to any route the view has in
+  the same `live_session` (to another view's, it navigates). `ctx.action()` says
+  which it's at (LiveView's `live_action`), so a dialog can have its own URL:
+
+  ```rust
+  LiveSession::new("shop")
+      .live::<Products>(paths::PRODUCTS)
+      .live_action::<Products>(paths::PRODUCT_EDIT, "edit")
+
+  // in Products
+  async fn handle_params(&mut self, ctx: &mut LiveContext<App>, params: &Params) {
+      self.editing = match ctx.action() {
+          "edit" => self.product(params.value("id")),
+          _ => None,
+      };
+  }
+  ```
+
+  A patch doesn't run `mount` or `on_mount` again, so what depends on the URL
+  (including whether they may see what it names) belongs in `handle_params`. If
+  that asks to go somewhere else, the page goes there instead.
+- **Replacing history.** `ctx.replace_navigate(to)` and `ctx.replace_patch(to)`
+  put the new URL in the current one's place in the browser's history, so
+  Back doesn't return to it: to leave a message just deleted, or a checkout
+  once the order is placed.
 - **Full page loads.** `ctx.redirect(to)` does a full page load.
 - **Links.** `<.navigate to>` and `<.patch to>` are the links for the first
-  two (HEEx's `<.link navigate>` and `<.link patch>`). Navigating into another
+  two (HEEx's `<.link navigate>` and `<.link patch>`); with `replace`, they
+  replace the current URL in the browser's history. Navigating into another
   `live_session` falls back to a full page load, so its checks run over HTTP.
 - **Named routes.** An app names each route once, in a pure module:
 
@@ -220,9 +277,10 @@ self.doc = ctx.allow_upload("doc", UploadConfig { accept: vec![".pdf".into(), "i
 - **Lifetime.** An entry still arriving when its page goes is aborted. One
   finished but never consumed is left to its writer (`TempFiles` deletes its
   file when the `TempUpload` is dropped; the replicated store expires it).
-- **Plain HTTP forms.** `ctx.csrf_token()` gives a token for a plain form on
-  a live page (a multipart upload without JavaScript, say), and
-  `haplak_view::csrf_valid` checks it in the route.
+- **Plain HTTP forms.** `<.form action={..}>` is a plain form on a live page (a
+  multipart upload without JavaScript, say) that carries the page's token, as
+  `_csrf_token`, and `haplak_view::csrf_valid` checks it in the route.
+  `ctx.csrf_token()` gives the token itself, for a script's own request.
 
 ### 4b. Languages and time zones
 
@@ -250,8 +308,8 @@ with Project Fluent for messages and ICU4X for numbers, amounts and dates):
   arguments, from the small `message` crate), checked the same way. Form errors,
   flash messages and refusals are `Message`s, rendered in each viewer's language
   when the page is.
-- **Values format themselves.** `Template::render` and `ToDynamic` take the
-  viewer's `Lang`, so `{@balance}` (a `Money`), `{@at}` (a `jiff::Timestamp`, shown
+- **Values format themselves.** `ctx.render(&page)` renders a template with the
+  viewer's `Lang` (and the page's CSRF token, together a `RenderContext`), so `{@balance}` (a `Money`), `{@at}` (a `jiff::Timestamp`, shown
   in the viewer's zone) and `{@count}` (any integer, with the locale's digits and
   grouping) need no formatting in the page's code. `#[derive(FormData)]` reads a
   `parse` field in the viewer's locale first (`Lang::parsable`), so `1 234,56`
@@ -311,7 +369,8 @@ with Project Fluent for messages and ICU4X for numbers, amounts and dates):
   - a 4xx or 5xx with no body (the fallback, a handler's bare
     `StatusCode::GONE`, a panic) gets an error page in the root layout, in
     the visitor's language: a title and a sentence from haplak-view's catalogue,
-    or the app's own body from `.error_page(|status, lang| ...)`. A reply
+    or the app's own body from `.error_page(|status, cx| ...)`, where `cx` is the
+    `RenderContext` to render a template with. A reply
     that has a body (a refusal's page, `/up`'s reason) is left alone;
   - a panic in a handler or a first render is answered `500`;
   - a panic in a live view (mounting, an event, a letter, rendering) drops
@@ -373,13 +432,19 @@ A node that is stopping, or can't serve, can send its pages to another. `Live::p
 `SessionCookie::pages()`: `Live::session_cookie` shares the cookie's, so whatever holds the
 cookie, `haplak::App` for one, needs nothing else from the app) is the node's `OpenPages`:
 
-- `pages.leave(Leave::Stopping)` (or `Leave::CannotServe`) sends each open page
+- `pages.leave(Leave::Stopping)` sends each open page
   `[null, null, "haplak", "leave", {"reason": "stopping"}]`, on a topic no channel has, then
   closes its socket. The pages are told over two seconds, each at its own moment (a spread from
   the golden ratio's sequence, `pure::leave::delay`), so that the nodes taking them aren't sent
   them all at once. The client connects again, as after any close; a browser holding more than
   one address for the name goes to the next if this node's is refused.
-- Until `pages.stay()`, a new socket is refused with `503`.
+  A new socket is refused with `503`.
+- `pages.leave(Leave::CannotServe)` sends the same, with the reason `cannot-serve`, but closes
+  nothing, as there may be no node to go to (a cluster without a majority). The page stays, and
+  still works, but shows the notice that changes can't be saved, and asks the other nodes (as in
+  section 2) until one says `come`, then moves there. New pages are taken, and told the same.
+- `pages.stay()` ends either: pages that were told to leave, and are still here, are sent
+  `[null, null, "haplak", "stay", {}]`, and the notice goes.
 - `pages.closed(timeout)` waits until none is open; `pages.open()` counts them.
 
 haplak tells them to leave as a node stops, once its listener has closed, and after it has
@@ -392,14 +457,17 @@ whose node has gone can carry on at another, though the browser's copy of DNS st
 dead one:
 
 - **Where:** the page's first socket, and the first after a loss, uses the page's own name, as
-  before. If that fails, or hasn't opened within a second, the next uses a name never asked
-  for, `t<tenths of a second>.<live>` (`live` is `live.shop.example`, which the cluster's DNS
-  answers as the zone), so the lookup reaches the nodes, which know who is up. Each later one
-  uses another new name, with longer to open (1, 2, 4, then 8 s) and a random wait of up to
-  500 ms. A page told to leave tries `go` first (`pages.leave_to(Leave::Stopping, go)`: the
-  other nodes' names, nearest first). Without the cluster's DNS, `hosts` (every node's
-  address) are tried in turn, starting after the page's own, and `go` holds the other nodes'
-  addresses.
+  before. If that fails, the page asks (section 2) its own name and another together, and
+  connects to the first that says `come`. So it does if the socket hasn't opened after half a
+  second, and its node doesn't answer a question within another half; if the node does answer,
+  it's the browser holding the socket back, and the page waits for it. The other name is one
+  never looked up before, `t<tenths of a second>.<live>` (`live` is `live.shop.example`, which
+  the cluster's DNS answers as the zone), so the lookup reaches the nodes, which know who is up.
+  Each later round asks the page's own name again and another new one, with longer to answer
+  (1, 2, 4, then 8 s) and a random wait of up to 500 ms. A page told to leave tries `go` first
+  (`pages.leave_to(Leave::Stopping, go)`: the other nodes' names, nearest first). Without the
+  cluster's DNS, the other name is each of `hosts` (every node's address) in turn, starting
+  after the page's own, and `go` holds the other nodes' addresses.
 - **The session:** the cookie is sent by the socket's address, so it doesn't reach another
   name. The page carries a **ticket** instead (a `haplak-rehome` meta, renewed over the socket
   every 5 minutes): the session's values, signed for sockets only, good for 10 minutes, sent in
@@ -409,13 +477,16 @@ dead one:
   from the app's names (`names`, `hosts`, `nodes`) to a node's name, a fresh name or another of
   them (`Rehome::admits`), never "anything in the zone", and only with a valid ticket. Its
   `LiveContext::host` is the page's. A ticket for a different session from the page's (logged
-  in or out since) makes the page reload, through its own name.
+  in or out since) makes the page reload, through its own name. An expired one is refused, and
+  the page gets back through its own name, which needs none.
 - **The script:** `app.js` gives the Phoenix client a `transport` (a documented option, so
-  `static/` is untouched) that opens each real WebSocket at the name chosen, sends the ticket
-  only to other names, and when the client closes it says so at once: the client otherwise
-  waits up to 1.5 s for a socket to finish closing, which a vanished node's never does.
+  `static/` is untouched) that asks, opens each real WebSocket at the name chosen, sends the
+  ticket only to other names, and when the client closes it says so at once: the client otherwise
+  waits up to 1.5 s for a socket to finish closing, which a vanished node's never does. A page
+  that may not move uses it too, but asks only its own name.
 
-The app's Content Security Policy must allow the other names in `connect-src`, and its
+The app's Content Security Policy must allow the other names in `connect-src`, for sockets
+(`wss:`) and for asking (`https:`), and its
 certificate must carry `*.<live>`: haplak does both.
 
 **Figures.** `OpenPages::figures()` gives what the node has counted, for haplak's `/metrics`:
@@ -437,7 +508,45 @@ in, say) or `Refusal::Status(code, message)`:
 - Over HTTP, a redirect is a 303, and a status is an error page with that
   status.
 - Over the socket, a redirect becomes a full page load, and a status makes
-  the client reload the page and get the HTTP error.
+  the client load the page again and get the HTTP error: at once for a page
+  that was open before, or after 5 to 10 s at its first join.
+
+### 7a. `on_mount`, and ending sessions
+
+A `live_session`'s `on_mount` is an async function given the page's context,
+run before each of its views mounts, over HTTP and over the socket. It refuses
+the page, or lets it mount, and can keep what it has loaded (`ctx.put(value)`,
+one value of each type) for the view and the layout (`ctx.get::<T>()`):
+
+```rust
+async fn require_admin(ctx: &mut LiveContext<App>) -> Result<(), Refusal> {
+    haplak_auth::require_user(ctx).await?; // keeps the `User`
+    match ctx.get::<User>() {
+        Some(user) if user.admin => Ok(()),
+        _ => Err(Refusal::Status(403, msg!("app-admins-only"))),
+    }
+}
+```
+
+What's kept is as it was when the page mounted.
+
+A page that's already open isn't asked again, so when a session ends (or is
+good for less), its open pages must be closed, as Phoenix does by
+`live_socket_id`: `OpenPages::close_where(|session| ..)` closes those whose
+session it picks, on this node. haplak-auth calls it on every node, for a user
+who logs out everywhere, changes their password, is disabled or removed, or
+stops being an admin; an app with sessions of its own calls it where it ends
+them. Such a page:
+
+- does nothing more from that moment (a handler already running finishes);
+- is sent `[null, null, "haplak", "leave", {"reason": "ended"}]`, and its socket
+  closes 1 to 2 s later, so that a browser which has just been given a new
+  session has its new cookie by the time its other tabs connect again;
+- connects again, and `on_mount` decides: the page as before, somewhere to log
+  in, or a refusal. If it's in a hidden tab, that waits until the tab is shown,
+  as Phoenix's client doesn't connect hidden pages again.
+
+`node tools/browser-lab/ended.mjs`, in haplak's repository, shows it in real browsers.
 
 ### 8. Rate limits
 
@@ -469,6 +578,27 @@ A request with neither a user nor an address (a server started without
 connect info) isn't limited. The table is bounded (100,000 pairs), dropping
 those owing nothing first. The rules are pure, in `pure/rate.rs`.
 
+### 8a. Limits on sockets
+
+`Live::socket_limits` takes a `SocketLimits`: how much the pages' sockets may ask of
+a node. The defaults suit most apps:
+
+| Field | Default | |
+|---|---|---|
+| `message_bytes` | 1 MiB | The largest message a page may send |
+| `views` | 100 | Live views joined on one socket: another is refused |
+| `waiting` | 256 | Messages waiting for a client that reads slowly, or not at all |
+| `per_network` | 200 | Sockets open from one IPv4 address, or IPv6 /64. Those from this machine aren't limited |
+
+**A form sends all its text at each `phx-change`,** URL-encoded, so one that may
+hold over 1 MiB needs a larger `message_bytes`. Uploads don't: they're sent in pieces.
+
+A socket past a limit is closed, or refused, and the journal says so, at most once
+a minute for each limit. Its page connects again: at once the first time, then
+after 1 second, 2, 4 and at most 30, for as long as its sockets keep ending within
+ten seconds. A network with too many is told so before a page opens a socket, and the page
+asks again every second or two, here and at other nodes.
+
 ## Templates
 
 `#[derive(Template)]` with `#[template("name.heex")]` compiles
@@ -490,8 +620,9 @@ starts an expression. One struct may derive both, for an email's two parts.
 | `<li :for={x <- @items} :key={x.id}>` | a list; a field is borrowed, so it is not moved |
 | `<p :if={cond}>` | a branch (with `:for`, it filters the entries) |
 | `<.card title={expr}>inner</.card>` | a component: `Card { title: expr, inner: Rendered }`, rendered with its own `Template` impl |
+| `<.form action={paths::login()} class="login">..</.form>` | a form that posts to a route of the app's, with the page's CSRF token (built in); another site's address gets no token, and without an `action`, or with another `method`, it's a plain `<form>`; other attributes go on the `<form>` |
 | `<form :let={f = @forms.get("deposit")}>` | binds `f` for the element and its children |
-| `<.navigate to="/x">`, `<.patch to="?p=2">` | live navigation links (built in); an app's own write `to={&paths::x()}` (see named routes) |
+| `<.navigate to="/x">`, `<.patch to="?p=2" replace>` | live navigation links (built in); `replace`, or `replace={bool}`, adds no entry to the browser's history; an app's own write `to={&paths::x()}` (see named routes) |
 | `<.input form={f} name="amount" label="Amount, £" required/>` | a label, the input with the form's value, and the field's error (built in); other attributes go on the `<input>` |
 | `<.form_problem form={f}/>`, `<.flash_group flash={@flash}/>` | the form's problem, and the flash (built in) |
 | `<.live_file_input upload={&@doc}/>`, `<.live_img_preview entry={e}/>` | an [upload](#4a-uploads)'s file input, and a preview drawn by the browser from a chosen image (built in) |
@@ -512,7 +643,8 @@ protocol over real sockets, as the JavaScript client does. It:
 - sends what hooks send (`hook`), and keeps the events pushed to them (`take_events`);
 - uploads files (`upload`, or step by step: `choose`, `preflight`,
   `join_upload`, `send_chunk`, `progress`), as the client does;
-- waits to be told to leave (`told_to_leave`), and for its socket to close;
+- waits to be told to leave, or that its session has ended (`told_to_leave`), and for its
+  socket to close;
 - opens its socket at another name, with a ticket, as a page moving to another node does
   (`connect_moved`, with the page's own ticket from `page_ticket`; `connect_back` for one
   saying why it came back);
@@ -552,10 +684,16 @@ Phoenix does when a heartbeat goes unanswered: it closes the socket and connects
 server answers heartbeats as they arrive, beside a busy handler, so a page doesn't leave a
 healthy node. `node haplak-view/tests/js/probes.mjs` tests the script with a stand-in socket
 and clock, and checks the real client has what it calls; `node haplak-view/tests/js/rehome.mjs`
-tests its moving (6c) the same way (neither is part of `cargo test`).
+tests its asking, reloading and moving (2 and 6c) the same way (neither is part of `cargo
+test`). `node tools/browser-lab/reconnect.mjs`, in haplak's repository, times real browsers'
+return to a cluster that has been restarted.
 
 An app's "Served by" line, given the class `haplak-served-by` (`SERVED_BY_CLASS`) in its layout,
-is dimmed while the page has lost its node, as the reconnecting notice shows. haplak-view's own
+shows the reconnecting notice's text instead of its own, at once, while the page has lost its node.
+The line's text isn't changed, as it's the client's: `view.css` hides it, and draws the notice's in
+its place (which `app.js` has put in a CSS variable, `--haplak-reconnecting`). Neither the line nor
+the notice says so while the page is being left, for a reload or a link, though Firefox closes its
+socket then: `app.js` marks the page `data-haplak-leaving`. haplak-view's own
 error pages (an unknown path, a status from a route, a view's refusal) end with such a line,
 in its own words (`view-served-by`), once the node is named (`OpenPages::set_node`, which
 haplak calls as it starts).
@@ -566,8 +704,10 @@ haplak calls as it starts).
 - **Streams, and replies to hook events** (`pushEvent`'s callback). Slots and
   shared templates (`"p"`) are missing too.
 - **Optional component fields.** Every field of a component must be given.
-- **Revoking live sessions.** A logged-out session's open sockets stay
-  connected until they close. Phoenix disconnects them by `live_socket_id`.
+- **Closing one browser's pages.** A plain log-out only clears that browser's cookie, so its
+  other tabs stay as they are until they next mount. (Logging out everywhere closes them all:
+  7a.)
+- **Hooks on events** (`attach_hook`): `on_mount` runs only as a page mounts.
 - **The DOM side of the real browser client is untested here.** The real
   Phoenix transport (`phoenix.min.js`) has been driven against the example
   from Node: join, events, pushes and heartbeats. The tests check the protocol
@@ -581,7 +721,7 @@ haplak calls as it starts).
 | `src/pure/rendered.rs` | `Rendered`, `Dynamic`, `Comprehension`, the wire format and `diff` |
 | `src/pure/client.rs` | the client's merge code, ported, for tests |
 | `src/pure/html.rs` | escaping, `ToDynamic` and `AttrValue` |
-| `src/pure/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `Input`, `FormProblem`, `FlashGroup`) |
+| `src/pure/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `FormElement`, `Input`, `FormProblem`, `FlashGroup`), and the `RenderContext` they're given |
 | `src/pure/protocol.rs` | Phoenix Channel messages |
 | `src/pure/upload.rs` | uploads: limits, entries, preflight, progress, binary frames |
 | `src/pure/i18n.rs` | `I18n`, `Lang` and `Catalogue`: messages (Fluent), numbers, amounts and dates (ICU4X), choosing a locale |
@@ -593,12 +733,15 @@ haplak calls as it starts).
 | `src/pure/asset.rs`, `src/asset.rs` | assets: fingerprints, types, choosing an encoding; `Assets`, serving and compressing |
 | `src/pure/error.rs`, `src/error.rs`, `src/panic.rs` | errors: which replies get a page, what it says, `Report`; `ErrorReporter`, `JournalReporter`, `MemoryReporter`; catching panics with a backtrace |
 | `src/session_cookie.rs` | `SessionCookie`, the signed session cookie |
-| `src/pure/leave.rs`, `src/pages.rs` | telling pages to leave: the message and its spread; `OpenPages` |
+| `src/pure/leave.rs`, `src/pages.rs` | telling pages to leave: the message and its spread; `OpenPages`, which also closes the pages of sessions that have ended |
 | `src/pure/rehome.rs` | moving to another node: `Rehome`, the names a socket may arrive from and at, tickets |
 | `src/pure/figures.rs` | the pages' figures for `/metrics`: round trips, and sockets that came back, by why and by name |
-| `src/app.js`, `tests/js/` | the start script (probes, moving), and its tests under Node.js |
+| `src/pure/sockets.rs` | `SocketLimits` |
+| `src/pure/ready.rs` | what a node answers a page that asks whether to come |
+| `src/app.js`, `tests/js/` | the start script (probes, asking, moving), and its tests under Node.js |
 | `src/live_view.rs` | `LiveView`, `LiveContext`, `Mailbox`, `Refusal` |
 | `src/server.rs` | `Live` and `LiveSession`: HTTP render, layouts, socket, navigation, scripts |
 | `src/testing.rs` | `LiveClient` and `http` (the `testing` feature) |
-| `examples/counter.rs` | a runnable example |
+| `examples/counter.rs` | a runnable example: events, a form and server push |
+| `examples/products.rs` | another: a dialog with a URL of its own, and pages Back doesn't return to |
 | `templates/` | the example's and the tests' templates |

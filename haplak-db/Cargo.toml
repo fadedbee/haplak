@@ -1,6 +1,6 @@
 [package]
 name = "haplak-db"
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 description = "A clustered, Rust-native database: transactions are decided by haplak-consensus's replicated log, so every node holds the same contents"
 license = "MIT OR Apache-2.0"
@@ -20,7 +20,7 @@ testing = []
 [dependencies]
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"], optional = true }
-haplak-db-macros = { path = "../haplak-db-macros", version = "0.4.0" }
+haplak-db-macros = { path = "../haplak-db-macros", version = "0.5.0" }
 haplak-db-query = { path = "../haplak-db-query", version = "0.2.0" }
 getrandom = "0.3"
 haplak-message = { path = "../haplak-message", version = "0.3.0" }

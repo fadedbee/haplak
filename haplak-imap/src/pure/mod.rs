@@ -1,5 +1,6 @@
 //! The parts of IMAP that do no IO and read no clock.
 //!
+//! - [`input`]: what a client has sent, a command at a time;
 //! - [`names`]: mailbox names, in modified UTF-7, and LIST patterns;
 //! - [`types`]: what a store says of mailboxes and messages;
 //! - [`mime`]: ENVELOPE, BODYSTRUCTURE and the sections of a message;
@@ -12,6 +13,7 @@
     clippy::disallowed_types
 )]
 
+pub mod input;
 pub mod mime;
 pub mod names;
 pub mod search;

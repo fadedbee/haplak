@@ -127,7 +127,7 @@ async fn admins_look_at_the_data_and_no_one_else() {
     assert!(html.contains(&format!("href=\"/admin/data/Order?by=customer&amp;range={bobs}\"")), "{html}");
     assert!(page("/admin/data/User?key=99").await.html().contains("There is no row"));
 
-    // An admin no longer: the open page shows nothing more.
+    // An admin no longer: the open page is closed, and refused as it comes back.
     tokio::task::spawn_blocking(move || {
         db.write(|tx| {
             let mut ann: User = tx.get_by(UserIndex::username, "ann")?.unwrap();
@@ -138,6 +138,72 @@ async fn admins_look_at_the_data_and_no_one_else() {
     .await
     .unwrap()
     .unwrap();
-    assert!(matches!(orders.patch("/admin/data/Order").await, Ok(haplak::testing::Outcome::Redirected(_))));
+    assert_eq!(orders.told_to_leave(std::time::Duration::from_secs(10)).await.unwrap(), "ended");
+    assert_eq!(http(addr, "GET", "/admin/data/Order", Some(&ann), &[]).await.unwrap().status, 403);
     cluster.stop().await;
+}
+
+/// Every page for admins only, and the export download: a visitor, a user, an admin who must log
+/// in with a code but doesn't yet, and the same admin once they do.
+#[cfg(all(feature = "auth-totp", feature = "export"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_without_a_code_is_sent_to_set_it_up() {
+    use haplak::auth::pure::totp;
+
+    let codes = || app().auth(haplak::auth::AuthConfig { admins_need_2fa: true, ..Default::default() });
+    let routes = |ctx: &Context| {
+        let state = Arc::new(State { auth: ctx.auth.clone() });
+        let live = Live::new(state.clone(), &ctx.secret)
+            .i18n(ctx.i18n.clone())
+            .session_cookie(ctx.sessions.clone())
+            .live_session(haplak::auth::public_pages(LiveSession::new("open")))
+            .live_session(haplak::data::pages(haplak::status::pages(LiveSession::new("admin"))));
+        let auth = ctx.auth.clone();
+        let export = haplak::export::web::router(ctx.db.clone(), Arc::new(move |parts| auth.check_admin(&parts.headers)));
+        let users = haplak::auth::web::router(state, &live);
+        Ok(live.router_with(users.merge(export)))
+    };
+    const PAGES: [&str; 5] = ["/admin/status", "/admin/data", "/admin/data/User", "/admin/data/User?key=1", "/admin/export"];
+    let answers = async |addr, who: Option<&String>| {
+        let mut found = Vec::new();
+        for path in PAGES {
+            let reply = http(addr, "GET", path, who.map(String::as_str), &[]).await.unwrap();
+            found.push((reply.status, reply.location().map(str::to_string)));
+        }
+        found
+    };
+    let make_admin = async |cluster: &Cluster| {
+        let db = cluster.nodes[0].context.db.clone();
+        let write = tokio::task::spawn_blocking(move || {
+            db.write(|tx| {
+                let mut ann: User = tx.get_by(UserIndex::username, "ann")?.unwrap();
+                ann.admin = true;
+                tx.update(ann.clone())?;
+                Ok(ann)
+            })
+        });
+        write.await.unwrap().unwrap().value
+    };
+
+    let cluster_1 = cluster("data-codes", 1, codes, routes).await;
+    let addr = cluster_1.addr(0);
+    let ann = register(&cluster_1, "ann").await;
+    let to = |page: String| vec![(303, Some(page)); PAGES.len()];
+    assert_eq!(answers(addr, None).await, to(paths::login()));
+    assert_eq!(answers(addr, Some(&ann)).await, vec![(403, None); PAGES.len()]);
+    let user = make_admin(&cluster_1).await;
+    assert_eq!(answers(addr, Some(&ann)).await, to(paths::two_factor()));
+    let auth = cluster_1.nodes[0].context.auth.clone();
+    let secret = auth.begin_two_factor(None, &user, "correct horse battery").await.unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    auth.confirm_two_factor(&user, &totp::code(&secret, totp::step(now)), None).await.unwrap();
+    assert_eq!(answers(addr, Some(&ann)).await, vec![(200, None); PAGES.len()]);
+    cluster_1.stop().await;
+
+    // A cluster's own config has the last word, here on this machine.
+    let local = haplak::testing::cluster_with("data-no-codes", 1, codes, routes, |config| config.auth.admins_need_2fa = Some(false)).await;
+    let ann = register(&local, "ann").await;
+    make_admin(&local).await;
+    assert_eq!(answers(local.addr(0), Some(&ann)).await, vec![(200, None); PAGES.len()]);
+    local.stop().await;
 }

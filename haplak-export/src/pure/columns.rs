@@ -199,8 +199,8 @@ fn parts(name: &str, shape: &Shape, key_fields: KeyFields) -> Result<Option<Vec<
 }
 
 /// The table for a model: its current version's description and recorded definition. A
-/// field marked `#[export(skip)]` is left out, but for a `backup`. Of `indexes`, those over
-/// several fields become indexes of their columns (if all are there, and none is JSON); one
+/// field marked `#[export(skip)]` or `#[secret]` is left out, but for a `backup`. Of
+/// `indexes`, those over several fields become indexes of their columns (if all are there, and none is JSON); one
 /// over what a function makes has no SQL to write it in, so it is left out. A reference to a
 /// key of several fields is a column for each (see [`From::Part`]), so no column holds a list.
 pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: &ModelDef, backup: bool, key_fields: KeyFields) -> Result<Table, String> {
@@ -209,7 +209,7 @@ pub fn table(model: TableId, fields: &FieldsDef, indexes_of: &[IndexInfo], def: 
     let primary_shape = fields.key_shape().ok_or_else(|| format!("{} has no primary key field", def.name))?;
     let mut columns = Vec::new();
     let mut indexes = Vec::new();
-    for f in fields.fields.iter().filter(|f| backup || !f.export_skip) {
+    for f in fields.fields.iter().filter(|f| backup || f.exported()) {
         let col = |name: String, kind: Kind, nullable: bool, from: From| Column {
             name,
             field: f.name.clone(),

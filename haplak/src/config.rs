@@ -1,6 +1,7 @@
 //! One node's config: a JSON file (`--config n0.json`), and the same fields as flags. Each
 //! flag given on the command line overrides its field in the file; defaults never do.
 
+use crate::pure::place::Place;
 use crate::pure::places;
 use crate::pure::rehome::RehomeSetting;
 use clap::parser::ValueSource;
@@ -27,17 +28,18 @@ pub struct Config {
     #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:8080")]
     pub http: SocketAddr,
     /// A file holding the secret every node signs cookies and forms with (the same file on
-    /// every node).
+    /// every node), of at least 32 bytes.
     #[arg(long = "app-secret-file", id = "app_secret_file", value_name = "PATH", default_value = "secret")]
     pub secret_file: PathBuf,
-    /// The site's address, for links in emails (`https://shop.example.com`); without it, the
-    /// address a request came to.
+    /// The site's address, for links in emails (`https://shop.example.com`). Without it, links
+    /// can be made only for a browser on this machine (at `localhost`, say).
     #[arg(long, value_name = "URL")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     /// Every HTTP and HTTPS connection starts with a PROXY protocol v2 header giving the
     /// client's address, as haplak-mux sends; a connection without one is refused. For a
-    /// node behind haplak-mux only: anyone who can reach its ports could claim any address.
+    /// node behind haplak-mux only: anyone who can reach its ports could claim any address,
+    /// so every address it serves on must be a loopback one.
     #[arg(long)]
     #[serde(default)]
     pub proxy_protocol: bool,
@@ -48,11 +50,17 @@ pub struct Config {
     #[arg(long, value_name = "auto|true|false|HOST:PORT,...")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rehome: Option<RehomeSetting>,
-    /// Where emails go: without `smtp_host`, to each node's journal (standard error).
+    /// Where emails go: without `smtp_host`, nowhere but a line in each node's journal
+    /// (standard error), and their text with it if `print_text` is on.
     #[cfg(feature = "mail")]
     #[command(flatten)]
     #[serde(default)]
     pub mail: haplak_mail::MailConfig,
+    /// What this cluster changes of the app's own `haplak::auth::AuthConfig`.
+    #[cfg(feature = "auth")]
+    #[command(flatten)]
+    #[serde(default)]
+    pub auth: AuthOverrides,
     /// Where to serve HTTPS, with `tls` [default: [::]:443, every address]. The `http`
     /// address then only sends visitors there (and answers `/up`).
     // `[::]` in the help text above is an address, not a doc link.
@@ -80,6 +88,19 @@ pub struct Config {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub app: Value,
+}
+
+/// What a cluster's configs may change of the app's own `haplak::auth::AuthConfig`.
+#[cfg(feature = "auth")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Args)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthOverrides {
+    /// Whether admins must log in with a code from an app, whatever the app's code says. It
+    /// may be false only on a cluster that no other machine can reach, or whose domain begins
+    /// `staging-`.
+    #[arg(long, value_name = "BOOL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admins_need_2fa: Option<bool>,
 }
 
 /// The HTTPS address when `https` isn't given.
@@ -134,6 +155,55 @@ impl Config {
         serde_json::from_value(config).map_err(|e| format!("{} with the flags given: {e}", file.display()))
     }
 
+    /// What is wrong with it that would let strangers in, if anything is: an app won't start.
+    pub fn check(&self) -> Result<(), String> {
+        let serving = self.serving();
+        if self.proxy_protocol {
+            serving.iter().try_for_each(|(what, addr)| behind_a_proxy(what, *addr))?;
+        }
+        let private = serving.iter().all(|(_, addr)| is_loopback(*addr));
+        let place = crate::pure::place::place(self.base_url.as_deref(), private, self.proxy_protocol);
+        match self.switched_off() {
+            Some(setting) if place == Place::Elsewhere => Err(format!(
+                "{setting} is only for a cluster on one machine that no other can reach (every address it serves on a loopback one, no proxy_protocol, and no base_url but a loopback one), or one whose base_url begins {}: remove it",
+                haplak_config::STAGING
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The first protection this config switches off, if it does.
+    fn switched_off(&self) -> Option<&'static str> {
+        #[cfg(feature = "mail")]
+        if self.mail.print_text {
+            return Some("mail.print_text: true");
+        }
+        #[cfg(feature = "auth")]
+        if self.auth.admins_need_2fa == Some(false) {
+            return Some("auth.admins_need_2fa: false");
+        }
+        None
+    }
+
+    /// Every address it serves on, but for the peers' and DNS, each with its setting.
+    fn serving(&self) -> Vec<(String, SocketAddr)> {
+        let mut serving = vec![("http".to_string(), self.http)];
+        #[cfg(feature = "tls")]
+        if self.tls.is_some() || self.https.is_some() {
+            serving.push(("https".into(), self.https_addr()));
+        }
+        serving.extend(self.ports.iter().map(|(port, addr)| (format!("ports.{port}"), *addr)));
+        serving
+    }
+
+    /// The secret file's contents, if they'll do.
+    pub(crate) fn read_secret(&self) -> Result<Vec<u8>, String> {
+        let file = self.secret_file.display();
+        let secret = std::fs::read(&self.secret_file).map_err(|e| format!("{file}: {e}"))?;
+        crate::pure::secret::check(&secret).map_err(|e| format!("{file}: {e}. For a cluster on this machine, delete it and `haplak cluster-config` (or run.sh) writes a new one; elsewhere, every node needs the same one"))?;
+        Ok(secret)
+    }
+
     /// The flags, as a clap command (for tests and help).
     pub fn command() -> Command {
         Config::augment_args(Command::new("haplak"))
@@ -149,6 +219,19 @@ impl Config {
     pub fn https_addr(&self) -> SocketAddr {
         self.https.unwrap_or_else(|| DEFAULT_HTTPS.parse().expect("an address"))
     }
+}
+
+/// Refuses to serve `what` at `addr`, with `proxy_protocol`, if other machines could connect to
+/// it: they'd say what their address is themselves.
+pub(crate) fn behind_a_proxy(what: &str, addr: SocketAddr) -> Result<(), String> {
+    if is_loopback(addr) {
+        return Ok(());
+    }
+    Err(format!("proxy_protocol needs {what} to be a loopback address, such as 127.0.0.1:{}, not {addr}: anyone who could connect to it could claim any address", addr.port()))
+}
+
+fn is_loopback(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
 }
 
 /// Each of `Config`'s flags given on the command line, with the struct that declares it.
@@ -176,6 +259,8 @@ fn structs() -> Vec<(&'static str, Command)> {
         of::<haplak_db::DbConfig>("DbConfig"),
         #[cfg(feature = "mail")]
         of::<haplak_mail::MailConfig>("MailConfig"),
+        #[cfg(feature = "auth")]
+        of::<AuthOverrides>("AuthOverrides"),
         #[cfg(feature = "tls")]
         of::<haplak_tls::TlsConfig>("TlsConfig"),
         of::<Config>("Config"),
@@ -278,6 +363,66 @@ mod tests {
     }
 
     #[test]
+    fn proxy_headers_are_taken_only_on_loopback() {
+        let ok = |mut json: serde_json::Value| {
+            json["secret_file"] = "s".into();
+            serde_json::from_value::<Config>(json).unwrap().check()
+        };
+        ok(serde_json::json!({"http": "0.0.0.0:80"})).unwrap();
+        ok(serde_json::json!({"http": "127.0.0.1:80", "proxy_protocol": true, "ports": {"25": "127.0.0.2:2525", "993": "[::1]:9930"}})).unwrap();
+        ok(serde_json::json!({"http": "[::ffff:127.0.0.1]:80", "proxy_protocol": true})).unwrap();
+        for http in ["0.0.0.0:80", "[::]:80", "192.0.2.1:80", "10.0.0.1:80"] {
+            let e = ok(serde_json::json!({"http": http, "proxy_protocol": true})).unwrap_err();
+            assert!(e.contains("http") && e.contains(http), "{e}");
+        }
+        let e = ok(serde_json::json!({"http": "127.0.0.1:80", "proxy_protocol": true, "ports": {"25": "[::]:25"}})).unwrap_err();
+        assert!(e.contains("ports.25"), "{e}");
+    }
+
+    #[cfg(all(feature = "auth", feature = "mail"))]
+    #[test]
+    fn protections_are_switched_off_only_on_this_machine_or_a_staging_domain() {
+        let check = |place: &serde_json::Value, off: serde_json::Value| {
+            let mut json = place.clone();
+            json["secret_file"] = "s".into();
+            json.as_object_mut().unwrap().extend(off.as_object().unwrap().clone());
+            serde_json::from_value::<Config>(json).unwrap().check()
+        };
+        let (text, codes) = (serde_json::json!({"mail": {"print_text": true}}), serde_json::json!({"auth": {"admins_need_2fa": false}}));
+        let local = serde_json::json!({"http": "127.0.0.1:8080"});
+        let staging = serde_json::json!({"http": "127.0.0.1:8080", "proxy_protocol": true, "base_url": "https://staging-shop.example"});
+        let production = serde_json::json!({"http": "127.0.0.1:8080", "proxy_protocol": true, "base_url": "https://shop.example"});
+        let open = serde_json::json!({"http": "0.0.0.0:8080"});
+        let open_port = serde_json::json!({"http": "127.0.0.1:8080", "ports": {"25": "0.0.0.0:2525"}});
+        for place in [&local, &staging] {
+            check(place, text.clone()).unwrap();
+            check(place, codes.clone()).unwrap();
+        }
+        for place in [&production, &open, &open_port] {
+            assert!(check(place, text.clone()).unwrap_err().contains("mail.print_text"), "{place}");
+            assert!(check(place, codes.clone()).unwrap_err().contains("auth.admins_need_2fa"), "{place}");
+            check(place, serde_json::json!({"mail": {"print_text": false}, "auth": {"admins_need_2fa": true}})).unwrap();
+        }
+        // A staging cluster that wasn't told to switch anything off hasn't.
+        let mut quiet = staging;
+        quiet["secret_file"] = "s".into();
+        let quiet: Config = serde_json::from_value(quiet).unwrap();
+        assert!(!quiet.mail.print_text && quiet.auth.admins_need_2fa.is_none());
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn https_counts_with_proxy_headers_even_by_default() {
+        let config = |mut json: serde_json::Value| {
+            json["secret_file"] = "s".into();
+            serde_json::from_value::<Config>(json).unwrap().check()
+        };
+        let e = config(serde_json::json!({"http": "127.0.0.1:80", "proxy_protocol": true, "tls": {}})).unwrap_err();
+        assert!(e.contains("https") && e.contains("[::]:443"), "{e}");
+        config(serde_json::json!({"http": "127.0.0.1:80", "https": "127.0.0.1:443", "proxy_protocol": true, "tls": {}})).unwrap();
+    }
+
+    #[test]
     fn dns_flags_go_into_the_dns_object() {
         if !Config::command().get_arguments().any(|a| a.get_id().as_str() == "dns") {
             return; // DNS isn't compiled in
@@ -325,6 +470,7 @@ mod tests {
                 assert_eq!(node.name(), [Some("ev"), None, Some("hk")][node.id as usize]);
                 assert_eq!(names.contains(&"ev.shop.example".to_string()), node.id == 0, "a name is on its own node's certificate: {names:?}");
                 assert_eq!(c.proxy_protocol, form == haplak_config::Form::Mux);
+                c.check().unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(c.https_addr().port(), if c.proxy_protocol { 21472 } else { 443 });
                 // `shop route`: the same route from the typed config as from its JSON.
                 let route = haplak_config::RouteConfig::of_config(&serde_json::to_value(&c).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));

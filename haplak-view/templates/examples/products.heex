@@ -1,0 +1,18 @@
+<main>
+  <h1>Products</h1>
+  <form phx-change="filter" phx-submit="filter">
+    <label>Filter <input name="filter" value={&@filter} autocomplete="off"></label>
+  </form>
+  <ul>
+    <li :for={(id, name) <- &@products} :key={id}>
+      <.navigate to={&format!("/products/{id}")}>{name}</.navigate>
+      <.patch to={&format!("/products/{id}/edit")} class="edit">Rename</.patch>
+    </li>
+  </ul>
+  <dialog :for={(id, name) <- &@editing} open>
+    <form phx-submit="rename">
+      <label>New name <input name="name" value={name}></label>
+      <button>Save</button> <.patch to="/" replace class="cancel">Cancel</.patch>
+    </form>
+  </dialog>
+</main>

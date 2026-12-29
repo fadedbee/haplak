@@ -1,6 +1,6 @@
 [package]
 name = "haplak-smtp"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 description = "SMTP for servers and clients: the protocol as pure state machines, with thin tokio drivers, storage and policy left to the caller"
 license = "MIT OR Apache-2.0"

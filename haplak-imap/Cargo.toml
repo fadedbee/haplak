@@ -1,6 +1,6 @@
 [package]
 name = "haplak-imap"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 description = "IMAP for servers: imap-codec's parser and encoder, with the session as a pure state machine, a thin tokio driver, and storage left to the caller"
 license = "MIT OR Apache-2.0"

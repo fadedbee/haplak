@@ -23,6 +23,8 @@ The routes are `/.well-known/jmap`, `/jmap/session`, `/jmap/` (the API), `/jmap/
 - **`EmailSubmission/set`** passes the message (without its `Bcc`) and its envelope to `Store::submit`. Submissions aren't kept: `EmailSubmission/get` lists none, and `undoStatus` is always `final`. `onSuccessUpdateEmail` and `onSuccessDestroyEmail` work.
 - **Push** waits on `Store::changed`, and asks `Store::still` every `Config::check_every`, so a password taken back ends the connection.
 - **Limits** (sizes of requests and uploads, calls per request, objects per get and set) are in `Limits`, and in the session for clients to read.
+- **Four requests and four uploads at once** are allowed for each account, over HTTP and WebSockets together (`max_concurrent_requests` and `max_concurrent_upload`). Another waits up to `Config::wait_for_turn` (5 seconds), then is refused with the `limit` error. A client that stops sending, or reading a long answer, is given up after `Config::stalled` (60 seconds).
+- **A request's whole answer** may take 32 MiB (`Limits::max_response_bytes`), counted as it's made, with back references. A call that would go past that answers `requestTooLarge`, and the others are answered. A client asks for fewer emails, or gives `maxBodyValueBytes`.
 
 ## Capabilities
 

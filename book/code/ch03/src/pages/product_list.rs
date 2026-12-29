@@ -30,7 +30,7 @@ impl LiveView<App> for ProductList {
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 // ANCHOR_END: products

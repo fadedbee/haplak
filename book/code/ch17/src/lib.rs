@@ -23,7 +23,7 @@ use haplak::auth::{Auth, AuthConfig, Budget, HasAuth};
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, I18n, Live, LiveContext, LiveSession, Page,
-    Rate, Rendered, SessionCookie, Template, escape,
+    Rate, Rendered, SessionCookie, escape,
 };
 use pure::models::Product;
 use pure::models::old::ProductV1;
@@ -135,8 +135,6 @@ struct Layout<'a> {
     /// Whether they're an admin, and may add people.
     admin: bool,
     may_add: bool,
-    /// For the "Log out" form.
-    csrf: &'a str,
     /// The page's language, and every language the shop speaks.
     lang: &'a str,
     langs: Vec<&'a str>,
@@ -159,18 +157,16 @@ fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     let may_add = me
         .as_ref()
         .is_some_and(|u| auth.may_invite(u) || auth.may_register_others(u));
-    Layout {
+    ctx.render(&Layout {
         admin,
         may_add,
         node: ctx.state().node.clone(),
         flash: ctx.flash(),
         user: me.as_ref().map(|u| u.name()), // <1>
-        csrf: ctx.csrf_token(),
         lang: ctx.lang().tag(),
         langs: ctx.state().i18n.locales(),
         inner,
-    }
-    .render(ctx.lang())
+    })
 }
 // ANCHOR_END: layout
 
@@ -207,21 +203,8 @@ fn root(page: &Page) -> String {
 // ANCHOR: guard
 /// The export download's check: admins only.
 fn admins_only(app: &Arc<App>) -> haplak::export::web::Guard {
-    use haplak::axum::response::{IntoResponse, Redirect};
     let app = app.clone();
-    Arc::new(move |parts| {
-        match app.auth.current(&app.sessions.read(&parts.headers)) {
-            Some(user) if user.admin => Ok(()),
-            Some(_) => {
-                Err(haplak::axum::http::StatusCode::FORBIDDEN
-                    .into_response())
-            }
-            None => {
-                Err(Redirect::to(&haplak::auth::paths::login())
-                    .into_response())
-            }
-        }
-    })
+    Arc::new(move |parts| app.auth.check_admin(&parts.headers))
 }
 // ANCHOR_END: guard
 

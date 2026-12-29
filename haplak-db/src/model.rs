@@ -403,7 +403,7 @@ impl<M: Model> IndexOn for Only<M> {
     }
 }
 
-/// The sum a bound (`#[at_least(..)]` on a field of `P`) names: one grouped by a reference
+/// The sum a bound (`#[at_least(..)]` or `#[at_most(..)]` on a field of `P`) names: one grouped by a reference
 /// to `P`, so each of its groups is a row of `P`. A sum grouped otherwise is a type error
 /// here, where the bound is declared.
 #[doc(hidden)]
@@ -798,13 +798,14 @@ impl Models {
             }
             // A bound names another model's sum, which must be there to compare with.
             for (name, sum) in &def.sums {
-                let Some(r) = &sum.at_least else { continue };
-                match self.schema.models.get(&r.model) {
-                    None => return Err(Error::UndefinedReference { model: def.name.clone(), references: format!("table {} (the bound on its {name})", r.model) }),
-                    Some(other) if !other.sums.contains_key(&r.sum) => {
-                        return Err(Error::Invalid(format!("{}'s {name} is at least {}'s sum {}, which it doesn't have", def.name, other.name, r.sum)));
+                for (r, side) in sum.at_least.iter().map(|r| (r, "least")).chain(sum.at_most.iter().map(|r| (r, "most"))) {
+                    match self.schema.models.get(&r.model) {
+                        None => return Err(Error::UndefinedReference { model: def.name.clone(), references: format!("table {} (the bound on its {name})", r.model) }),
+                        Some(other) if !other.sums.contains_key(&r.sum) => {
+                            return Err(Error::Invalid(format!("{}'s {name} is at {side} {}'s sum {}, which it doesn't have", def.name, other.name, r.sum)));
+                        }
+                        Some(_) => {}
                     }
-                    Some(_) => {}
                 }
             }
             let _ = id;

@@ -366,7 +366,8 @@ impl App {
     /// quorum), starts the mail worker and the users, does the [`App::on_start`] work, builds
     /// the router with `router`, adds `/up`, and serves it. Returns once it serves.
     pub async fn start(self, config: Config, router: impl FnOnce(&Context) -> Result<axum::Router, String>) -> Result<Running> {
-        let secret: Arc<[u8]> = std::fs::read(&config.secret_file).map_err(|e| format!("{}: {e}", config.secret_file.display()))?.into();
+        config.check()?;
+        let secret: Arc<[u8]> = config.read_secret()?.into();
         let models = self.models()?;
         let i18n = self.i18n()?;
 
@@ -428,6 +429,9 @@ impl App {
             };
             if c.base_url.is_none() {
                 c.base_url = config.base_url.clone();
+            }
+            if let Some(needed) = config.auth.admins_need_2fa {
+                c.admins_need_2fa = needed;
             }
             c
         };
@@ -581,8 +585,8 @@ impl App {
         });
         // The cluster's DNS, as this node answers it, lists this node first while it serves (as
         // `/up` judges), and last while it doesn't, so visitors are sent to one that does. Once
-        // it hasn't served for a few seconds, its live pages are told to leave, and new ones
-        // refused, until it serves again.
+        // it hasn't served for a few seconds, its live pages are told to leave as soon as another
+        // node can take them, and meanwhile say that changes can't be saved, until it serves again.
         let serving = {
             let (db, stopped, pages) = (db.clone(), stopping(), context.sessions.pages().clone());
             tokio::spawn(async move {

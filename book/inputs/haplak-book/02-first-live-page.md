@@ -21,7 +21,7 @@ It installs in seconds, because it doesn't depend on the framework: the framewor
 compiled the first time you build your application.
 
 ::: {.note title="Draft"}
-This book is about Haplak 0.5.0. If that version isn't on crates.io yet, build the creator
+This book is about Haplak 0.6.0. If that version isn't on crates.io yet, build the creator
 from the workspace instead (`cargo build -p haplak-cli`), and give `haplak new` the
 framework's checkout: `--path ../haplak`. Everything else in this chapter is the same.
 :::
@@ -101,7 +101,7 @@ building shop...
 run.sh: wrote .haplak/dev/n0.json
 run.sh: wrote .haplak/dev/secret (mode 0600)
 run.sh: wrote .haplak/dev/node-secret (mode 0600)
-run.sh: serving until Ctrl-C; type stop N, start N, status or open N
+run.sh: serving until Ctrl-C; type stop N, start N, kill N, status or open N
 n0 | serving http://127.0.0.1:8080
 ```
 
@@ -121,7 +121,7 @@ n0 | stopped
 
 The node's data stays in `.haplak/dev/` between runs, so anything the shop stores is still
 there next time, as it would be in production. `./run.sh --fresh` starts again from
-nothing.
+nothing (but for the shop's secret, so a page you left open in the browser can reconnect).
 
 `dev.json` says how many nodes to run. The starter runs one:
 

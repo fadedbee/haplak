@@ -6,10 +6,9 @@
     <.navigate :if={@may_add} to={&haplak::auth::paths::invite()}>{t("demo-add-people")}</.navigate>
     <.navigate :if={@admin} to={&haplak::auth::paths::users()}>{t("demo-users")}</.navigate>
     <a :if={@admin} href={haplak::export::web::PATH} download="">{t("demo-export")}</a>
-    <form method="post" action={haplak::auth::paths::logout()}>
-      <input type="hidden" name="_csrf_token" value={@csrf}>
+    <.form action={haplak::auth::paths::logout()}>
       <button>{t("demo-logout")}</button>
-    </form>
+    </.form>
   </nav>
   <nav :if={@user.is_none()}>
     <.navigate to={&haplak::auth::paths::login()}>{t("demo-login")}</.navigate>

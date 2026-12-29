@@ -110,8 +110,9 @@ session, with their own check:
 ```{.rust include="ch08/src/admin.rs" anchor="require"}
 ```
 
-A visitor who isn't logged in is sent to log in; a customer who isn't an admin is refused,
-with a 403. The admin pages are the product form, and a new stock page:
+It starts with Chapter 7's check, `require_user`, which sends a visitor who isn't logged in to
+log in, and otherwise keeps the user on the page's context, where `ctx.get::<User>()` finds
+them. Then a customer who isn't an admin is refused, with a 403. The admin pages are the product form, and a new stock page:
 
 ```{.rust include="ch08/src/pages/mod.rs" anchor="admin"}
 ```
@@ -121,8 +122,9 @@ with a 403. The admin pages are the product form, and a new stock page:
 
 The product form saves in its own `handle_event` (Chapter 5), so this check covers saving
 too: an event reaches only a page that has mounted, and these pages mount only for an admin.
-The check runs as a page mounts, so an admin who loses the role keeps a form that's already
-open until the page next connects.
+Nor does an admin who loses the role keep a form that's already open: haplak-auth closes their
+pages, on every node, as it does when a session ends (Chapter 7). Their session is still good,
+so their ordinary pages come straight back, and only the admin pages are refused.
 
 Stock taking moves off the product pages, where customers could see it, to the stock page.
 It lists every product, the fewest in the shop first, so what needs ordering is at the top:

@@ -64,7 +64,8 @@ Its template is a real HTML form:
 field's problem beneath it, if it has one. The stock is asked for only when the product is
 new: after that, it's changed by stock taking (Chapter 4). `<.form_problem>` shows a problem with the form
 as a whole. `phx-change="check"` sends an event each time a field changes, and
-`phx-submit="save"` when the form is sent.
+`phx-submit="save"` when the form is sent. Each sends all of the form's text, which may be up to
+1 MiB, unless the app says otherwise (`SocketLimits`, Appendix E).
 
 A problem is shown only once the admin has *touched* its field (changed it, or tried to
 save the form), so a new, empty form isn't covered in complaints before anyone has typed

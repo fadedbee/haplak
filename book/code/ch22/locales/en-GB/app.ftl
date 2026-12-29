@@ -154,7 +154,6 @@ app-basket-total = Total: { $total }
 app-basket-held =
     We're keeping these for you: nobody else can take them while they're in
     your basket.
-app-admins-only = Only the shop's admins may see that page.
 
 ## Checking out
 

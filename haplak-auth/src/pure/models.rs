@@ -85,6 +85,13 @@ impl User {
         !self.disabled && registered_at == self.registered_at && generation >= self.session_generation
     }
 
+    /// Whether a session for user `id`, who registered at `registered_at`, must have been issued
+    /// from another database than this user's. Ids are given out in order, so within one
+    /// database nobody with this user's id, or a later one, registered before them.
+    pub fn rules_out(&self, id: u64, registered_at: ClusterTime) -> bool {
+        self.id <= id && self.registered_at > registered_at
+    }
+
     /// What to call them, on their own pages and to admins: their display name, else their
     /// username, else their address.
     pub fn name(&self) -> &str {
@@ -249,6 +256,17 @@ mod tests {
         assert!(ann.accepts(at(1_000), 0) && bob.accepts(at(2_000), 0));
         assert!(!bob.accepts(at(1_000), 0), "Ann's session");
         assert!(!bob.accepts(at(1_000), 9), "whatever its generation");
+    }
+
+    #[test]
+    fn an_earlier_user_who_registered_later_shows_a_session_is_from_another_database() {
+        // The database was started afresh at 2 000: its first user registered then.
+        let first = User { registered_at: at(2_000), ..user(1, "admin") };
+        assert!(first.rules_out(8, at(1_000)), "user 8 of the old one");
+        assert!(first.rules_out(1, at(1_000)), "its first user");
+        assert!(!first.rules_out(1, at(2_000)) && !first.rules_out(8, at(3_000)), "users of this one");
+        let later = User { registered_at: at(3_000), ..user(9, "ann") };
+        assert!(!later.rules_out(8, at(2_500)), "someone registered before them, as they should have");
     }
 
     #[test]

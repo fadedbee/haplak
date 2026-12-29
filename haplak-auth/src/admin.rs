@@ -6,10 +6,11 @@
 //! only if `AuthConfig::users_register` or `AuthConfig::invitations` says so. An admin can't
 //! disable themselves, or stop being an admin, so a cluster always keeps the admin who acts.
 
-use crate::auth::{Auth, LoginWith, Refused, Registration, charge_signup, hash, insert_user, settings_in};
+use crate::auth::{Auth, LoginWith, Refused, Registration, charge_signup, insert_user, settings_in};
+use crate::journal::Event;
 use crate::pure::checks::generated_password;
 use crate::pure::models::{AuthSettings, InviteUsed, TwoFactor, User, UserIndex};
-use crate::pure::paths;
+use crate::pure::{paths, site};
 use crate::pure::tokens::{invite_token, read_invite};
 use haplak_db::{ClusterTime, Committed, Error, Freshness, Id, Ref};
 use haplak_view::{Lang, Message, msg};
@@ -140,13 +141,16 @@ impl Auth {
         written.map_err(Refused::from_write)
     }
 
-    /// The site's address, for links: `AuthConfig::base_url`, else `http://` and `host`.
-    pub fn base_url(&self, host: Option<&str>) -> String {
-        match (&self.config.base_url, host) {
-            (Some(b), _) => b.trim_end_matches('/').to_string(),
-            (None, Some(h)) => format!("http://{h}"),
-            (None, None) => String::new(),
+    /// The site's address, for links: [`AuthConfig::base_url`], else `http://` and the `host` a
+    /// request names, if that's this machine (`localhost:8080`). `None`: nobody has said what it
+    /// is, so no link can be made, and the journal says what to set. (Any other `host` is only
+    /// what somebody claims: a link made from it, in someone else's email, could lead anywhere.)
+    pub fn base_url(&self, host: Option<&str>) -> Option<String> {
+        let url = site::base_url(self.config.base_url.as_deref(), host);
+        if url.is_none() {
+            self.tell(Event::NoBaseUrl);
         }
+        url
     }
 
     /// An invitation link made by `by`, which registers one person, for a week, even while
@@ -228,7 +232,7 @@ impl Auth {
         }
         let password = (action == UserAction::NewPassword).then(random_password);
         let new_hash = match &password {
-            Some(p) => Some(hash(p).await?),
+            Some(p) => Some(self.hash(p).await?),
             None => None,
         };
         let notice = match (action, lang) {
@@ -300,7 +304,7 @@ impl Auth {
             return Ok(None);
         }
         let password = random_password();
-        let hashed = hash(&password).await.map_err(|r| match r {
+        let hashed = self.hash(&password).await.map_err(|r| match r {
             Refused::Unavailable(e) => e,
             _ => Error::Encode("hashing the first user's password".into()),
         })?;

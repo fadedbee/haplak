@@ -84,7 +84,13 @@ again:
 With email on (it came with the `auth` feature), haplak-auth's account page lets a customer
 give an address. Setting it queues an email with a link, in the same transaction, through the
 outbox of Chapter 9; following the link confirms the address. Only a confirmed address gets
-password resets, so a mistyped address can't receive one.
+password resets, so a mistyped address can't receive one. As whoever has the address can reset
+the password, changing or removing it asks for the current password, and sends a note to the
+confirmed address that it replaces.
+
+A link has to name the site, and a request's `Host` header is only what somebody claims. So
+links are made from the config's `base_url`, which `haplak deploy` writes for you. Without
+one, a node makes links only for a browser on its own machine, as when you use `run.sh`.
 
 "Forgot your password?" asks for a username or an address, and answers the same whether or
 not there's such an account, so it can't be used to find out who shops here. The reset link
@@ -219,7 +225,8 @@ Be plain about this in your privacy notice, because some of it isn't obvious:
 - **Emails already delivered** are in the customer's mailbox and the mail servers' logs.
 - **Copies outside the cluster:** backups, exports (Chapter 15), log archives (if you turn
   them on), and anything a node wrote to its own logs or journal (with no mail server
-  configured, Chapter 9's emails, addresses and all, go to the node's log).
+  configured, a line for each of Chapter 9's emails, its address included, goes to the
+  node's log, and on your own machine the whole email).
 - **Pages already open** keep showing what they had until they're reloaded.
 
 ## Summary

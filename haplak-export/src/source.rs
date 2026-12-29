@@ -81,11 +81,11 @@ impl Blobs for Items<'_> {
         let Some((_, mut file)) = opened else {
             return Err(format!("blob {hex} isn't held on this node yet (it is being fetched): export again shortly"));
         };
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::private::directory(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let to = dir.join(hex);
         if !to.exists() {
             let tmp = dir.join(format!("{hex}.part"));
-            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            let mut out = crate::private::file(&tmp).map_err(|e| e.to_string())?;
             std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &to).map_err(|e| e.to_string())?;
         }

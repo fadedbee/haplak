@@ -3,12 +3,12 @@
 use haplak_imap::pure::types::{Changes, Flags, MailboxInfo, Meta, Special};
 use haplak_imap::{Config, Copied, Problem, Quota, Refused, Server, Store, Stored, Timeouts, Tls, serve};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 
@@ -79,11 +79,15 @@ struct Shared {
     account: Arc<Mutex<Account>>,
     changes: Arc<watch::Sender<u64>>,
     revoked: Arc<AtomicBool>,
+    /// How many messages' bytes have been asked for.
+    served: Arc<AtomicUsize>,
+    /// Bytes of literals that may be on their way at once.
+    room: Arc<Semaphore>,
 }
 
 impl Shared {
     fn new() -> Shared {
-        Shared { account: Arc::new(Mutex::new(Account::new())), changes: Arc::new(watch::channel(0).0), revoked: Arc::new(AtomicBool::new(false)) }
+        Shared { account: Arc::new(Mutex::new(Account::new())), changes: Arc::new(watch::channel(0).0), revoked: Arc::new(AtomicBool::new(false)), served: Arc::new(AtomicUsize::new(0)), room: Arc::new(Semaphore::new(200_000)) }
     }
 
     fn changed(&self) {
@@ -176,6 +180,7 @@ impl Store for Mail {
     }
 
     async fn message(&mut self, mailbox: u32, uid: u32) -> Result<Option<Vec<u8>>, Problem> {
+        self.shared.served.fetch_add(1, Ordering::SeqCst);
         self.look(|a| Ok(a.by_id(mailbox)?.messages.iter().find(|(m, _)| m.uid == uid).map(|(_, b)| b.clone())))
     }
 
@@ -241,6 +246,11 @@ impl Store for Mail {
         let _ = self.seen.changed().await;
     }
 
+    fn room(&mut self, bytes: u32) -> Option<Box<dyn Send>> {
+        let taken = self.shared.room.clone().try_acquire_many_owned(bytes).ok()?;
+        Some(Box::new(taken))
+    }
+
     async fn still(&mut self) -> bool {
         !self.shared.revoked.load(Ordering::SeqCst)
     }
@@ -257,6 +267,10 @@ fn certificate(name: &str) -> (Arc<ServerConfig>, RootCertStore) {
 }
 
 async fn server(tls: Tls, plain_login: bool) -> (SocketAddr, Shared) {
+    server_with(tls, plain_login, Timeouts::default()).await
+}
+
+async fn server_with(tls: Tls, plain_login: bool, timeouts: Timeouts) -> (SocketAddr, Shared) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let shared = Shared::new();
@@ -267,7 +281,7 @@ async fn server(tls: Tls, plain_login: bool) -> (SocketAddr, Shared) {
             let (tls, users) = (tls.clone(), users.clone());
             tokio::spawn(async move {
                 let config = Config { append_limit: 100_000, plain_login };
-                let timeouts = Timeouts { idle_command: Duration::from_secs(5), ..Timeouts::default() };
+                let timeouts = Timeouts { idle_command: Duration::from_secs(5), ..timeouts };
                 let _ = serve(stream, peer.ip(), tls, &config, timeouts, users.as_ref()).await;
             });
         }
@@ -538,6 +552,157 @@ async fn literals_too_large_are_refused() {
     assert!(c.cmd("NOOP").await.contains("OK"));
     c.send("b2 APPEND INBOX {5000+}\r\n").await;
     assert!(c.line().await.starts_with("* BYE"));
+}
+
+#[tokio::test]
+async fn little_is_taken_before_login() {
+    let (addr, _) = server(Tls::None, true).await;
+    let (mut c, _) = Client::new(addr).await;
+    // Small enough to append, but nobody has logged in.
+    c.send("a1 LOGIN {50000}\r\n").await;
+    let refused = c.line().await;
+    assert!(refused.starts_with("a1 NO [TOOBIG]"), "refused before it's sent: {refused}");
+    // Nor does a long line, or many small literals, get in another way.
+    let long = "x".repeat(20_000);
+    c.send(&format!("a2 LOGIN ann@b.test {long}\r\n")).await;
+    assert!(c.line().await.contains("BAD"));
+    let small = format!("{{4000+}}\r\n{}", "x".repeat(4000));
+    c.send(&format!("a3 LOGIN {small} {small} {small}\r\n")).await;
+    assert!(c.line().await.starts_with("a3 BAD"));
+    c.send("a4 LOGIN {10}\r\n").await;
+    assert!(c.line().await.starts_with('+'));
+    c.send("ann@b.test {6}\r\n").await;
+    assert!(c.line().await.starts_with('+'));
+    c.send("secret\r\n").await;
+    assert!(c.until("a4").await.contains("OK [CAPABILITY"));
+}
+
+#[tokio::test]
+async fn commands_sent_with_the_login_are_answered() {
+    let (addr, _) = server(Tls::None, true).await;
+    let (mut c, _) = Client::new(addr).await;
+    c.send("a LOGIN {10+}\r\nann@b.test secret\r\nb SELECT INBOX\r\nc APPEND INBOX {5+}\r\nHello\r\nd NOOP\r\n").await;
+    for tag in ["a", "b", "c", "d"] {
+        let answer = c.until(tag).await;
+        assert!(answer.contains(&format!("{tag} OK")), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn logging_in_has_one_limit_in_all() {
+    let (addr, _) = server_with(Tls::None, true, Timeouts { login: Duration::from_millis(600), ..Timeouts::default() }).await;
+    // A little at a time, and without ever pausing.
+    for (bytes, pause) in [("x", 100), ("a NOOP\r\n", 0)] {
+        let (c, _) = Client::new(addr).await;
+        let began = std::time::Instant::now();
+        let (mut read, mut write) = tokio::io::split(c.io.into_inner());
+        let sending = tokio::spawn(async move {
+            while write.write_all(bytes.as_bytes()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+        });
+        let mut all = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tokio::io::AsyncReadExt::read_to_end(&mut read, &mut all)).await.expect("closed in time");
+        assert!(began.elapsed() >= Duration::from_millis(500), "{bytes:?}: {:?}", began.elapsed());
+        sending.abort();
+    }
+    // Nobody who has logged in is hurried.
+    let mut c = Client::logged_in(addr).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(c.cmd("NOOP").await.contains("OK"));
+}
+
+#[tokio::test]
+async fn literals_wait_for_room() {
+    let (addr, shared) = server_with(Tls::None, true, Timeouts { command: Duration::from_secs(2), ..Timeouts::default() }).await;
+    let (mut a, mut b, mut c) = (Client::logged_in(addr).await, Client::logged_in(addr).await, Client::logged_in(addr).await);
+    let body = "x".repeat(90_000);
+    for c in [&mut a, &mut b] {
+        c.send("x APPEND INBOX {90000}\r\n").await;
+        assert!(c.line().await.starts_with('+'));
+    }
+    c.send("x APPEND INBOX {90000}\r\n").await;
+    let refused = c.line().await;
+    assert!(refused.starts_with("x NO [LIMIT]"), "{refused}");
+    // Small ones need none, and the connection carries on.
+    assert!(c.append("INBOX", "()", "Hello").await.contains("OK [APPENDUID"));
+    // One finishes: there's room.
+    a.send(&format!("{body}\r\n")).await;
+    assert!(a.until("x").await.contains("OK [APPENDUID"));
+    assert!(c.append("INBOX", "()", &body).await.contains("OK [APPENDUID"));
+    // One stops half way, and is sent away: its room comes back.
+    b.send("half").await;
+    assert!(b.line().await.starts_with("* BYE"));
+    assert_eq!(b.line().await, "");
+    tokio::time::timeout(Duration::from_secs(5), shared.room.acquire_many(200_000)).await.expect("all given back").unwrap().forget();
+}
+
+#[tokio::test]
+async fn a_fetch_is_sent_as_it_is_made() {
+    let (addr, shared) = server_with(Tls::None, true, Timeouts { write: Duration::from_millis(500), ..Timeouts::default() }).await;
+    let large = message("Large", &"0123456789abcdef".repeat(1 << 16));
+    for _ in 0..60 {
+        shared.account.lock().unwrap().add("INBOX", Flags::default(), 1_700_000_000, large.clone().into_bytes()).unwrap();
+    }
+    // A client that doesn't read is sent away, long before every message has been looked at.
+    let mut idle = Client::logged_in(addr).await;
+    assert!(idle.cmd("SELECT INBOX").await.contains("60 EXISTS"));
+    idle.send("x FETCH 1:* (FLAGS BODY.PEEK[])\r\n").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let served = shared.served.load(Ordering::SeqCst);
+    assert!(served < 40, "{served} messages were read for a client that takes none");
+    let mut rest = Vec::new();
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut idle.io, &mut rest).await;
+    assert!(rest.len() < 60 * large.len(), "the connection was closed");
+    assert_eq!(shared.served.load(Ordering::SeqCst), served);
+
+    // One that is slow, but goes on reading, has them all.
+    let mut slow = Client::logged_in(addr).await;
+    slow.cmd("SELECT INBOX").await;
+    slow.send("x FETCH 1:20 (UID BODY.PEEK[])\r\n").await;
+    let mut took = 0;
+    let mut all = String::new();
+    while !all.ends_with("x OK FETCH done\r\n") {
+        let line = slow.line().await;
+        took += line.len();
+        if line.len() < 100 {
+            all.push_str(&line);
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(took > 20 * large.len());
+    assert_eq!(all.matches(&format!("BODY[] {{{}}}", large.len())).count(), 20, "{all}");
+    assert!(all.starts_with("* 1 FETCH (UID 1 BODY[]") && all.contains("* 20 FETCH (UID 20 BODY[]"), "{all}");
+}
+
+#[tokio::test]
+async fn an_item_asked_for_again_is_answered_once() {
+    let (addr, _) = server(Tls::None, true).await;
+    let mut c = Client::logged_in(addr).await;
+    c.append("INBOX", "()", &message("Once", "hello there")).await;
+    c.cmd("SELECT INBOX").await;
+    let all = c.cmd("FETCH 1 (BODY[] FLAGS BODY[] BODY.PEEK[] BODY[TEXT] BODY[TEXT]<0.5> FLAGS)").await;
+    assert_eq!((all.matches("BODY[] {").count(), all.matches("BODY[TEXT] {").count(), all.matches("BODY[TEXT]<0> ").count(), all.matches("FLAGS (").count()), (1, 1, 1, 1), "{all}");
+    assert!(all.contains("\\Seen"), "asking without PEEK counts as reading: {all}");
+}
+
+#[tokio::test]
+async fn any_pattern_and_any_name_will_do() {
+    let (addr, _) = server(Tls::None, true).await;
+    let mut c = Client::logged_in(addr).await;
+    let long = "a".repeat(200);
+    assert!(c.cmd(&format!("CREATE {long}")).await.contains("OK"));
+    // Each star tried again for every place would never end.
+    let answer = c.cmd(&format!("LIST \"\" \"{}b\"", "*a".repeat(100))).await;
+    assert!(answer.contains("OK") && !answer.contains("* LIST"), "{answer}");
+    assert!(c.cmd(&format!("LIST \"\" \"{}\"", "*a".repeat(100))).await.contains(&long));
+    assert!(c.cmd(&format!("LIST \"\" \"{}\"", "*".repeat(1025))).await.contains("BAD"));
+    // 日本語, whose fifth byte is inside a character.
+    assert!(c.cmd("CREATE &ZeVnLIqe-").await.contains("OK"));
+    assert!(c.cmd("LIST \"\" *").await.contains("&ZeVnLIqe-"));
+    assert!(c.cmd("LIST \"\" &ZeVnLIqe-").await.contains("* LIST"));
+    assert!(c.cmd("SELECT &ZeVnLIqe-").await.contains("OK"));
 }
 
 #[tokio::test]

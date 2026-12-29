@@ -2,7 +2,8 @@
 //!
 //! - **An address** is a field of the user's row, in lower case, unique, and finds the user.
 //!   Setting it (or registering with it) queues a confirmation email, in the same
-//!   transaction.
+//!   transaction. Changing or removing it asks for the password again, since a reset goes there,
+//!   and tells the address it was, if that was confirmed.
 //! - **Confirming** follows the link sent to it: a token for that user and a hash of that
 //!   address, so it confirms only the address it was sent to.
 //! - **A reset** is asked for by username or address; the page says the same whether or not
@@ -18,7 +19,7 @@
 //! The emails go through haplak-mail's outbox, tagged with the user (`user:42`, so
 //! forgetting them clears the emails too), in the language of the page that asked.
 
-use crate::auth::{Auth, LoginWith, Refused, hash};
+use crate::auth::{Auth, LoginWith, Refused};
 use crate::pure::checks::{check_password, parse_email};
 use crate::pure::models::User;
 use crate::pure::paths;
@@ -27,6 +28,7 @@ use haplak_db::{AgreedTime, Committed, Error, Freshness, Tx};
 use haplak_mail::Mail;
 use haplak_view::pure::token::Signer;
 use haplak_view::{Lang, Message, TextTemplate, msg};
+use std::net::IpAddr;
 
 #[derive(TextTemplate)]
 #[text_template("mail/confirm.txt")]
@@ -79,9 +81,10 @@ impl Auth {
         Some(Confirmation { signer: Signer::new(&self.secret), address, base: base.to_string(), app, lang: lang.clone(), now: self.db.now().unix_secs() as i64, mail })
     }
 
-    /// `me` sets their address: unconfirmed until they follow the link it is sent, in
-    /// `lang`. It replaces the address they had.
-    pub async fn set_email(&self, me: &User, typed: &str, lang: &Lang, base: &str) -> Result<Committed<User>, Refused> {
+    /// `me` sets their address, giving their password (`current`) again: unconfirmed until they
+    /// follow the link it is sent, in `lang`, on `base` (see [`Auth::base_url`]). It replaces the
+    /// address they had, which is told, if it was confirmed.
+    pub async fn set_email(&self, client: Option<IpAddr>, me: &User, current: &str, typed: &str, lang: &Lang, base: &str) -> Result<Committed<User>, Refused> {
         // With recovery addresses, the login address is the app's to give.
         if self.mail.is_none() || self.config.recovery_addresses {
             return Err(Refused::NotAllowed);
@@ -89,11 +92,16 @@ impl Auth {
         let address = parse_email(typed).map_err(Refused::Invalid)?;
         let with = User { email: Some(address.clone()), ..me.clone() };
         let confirmation = self.confirmation_parts(&with, Some((lang, base))).ok_or(Refused::NotAllowed)?;
+        self.check_password(client, me.id, current).await?;
+        let changed = self.notice_parts(lang, "email");
         let id = me.id;
         let written = self
             .db
             .write_async(move |tx| {
                 let mut u: User = tx.get::<User, _>(&id)?.filter(|u| !u.disabled).ok_or_else(|| haplak_db::refused("auth-not-allowed"))?;
+                if let Some(n) = changed.as_ref().filter(|_| u.email.as_ref() != Some(&address)) {
+                    n.queue(tx, &u)?; // to the one being replaced
+                }
                 u.email = Some(address.clone());
                 u.email_confirmed = false;
                 tx.update(u.clone())?;
@@ -104,12 +112,16 @@ impl Auth {
         written.map_err(Refused::from_write)
     }
 
-    /// `me` removes their address, and the emails about them not yet sent: not in an app
-    /// that logs in by email, nor if it is how they log in (they have no username).
-    pub async fn remove_email(&self, me: &User) -> Result<Committed<User>, Refused> {
-        if self.config.login_with == LoginWith::Email {
+    /// `me` removes their address, giving their password (`current`) again, and the emails about
+    /// them not yet sent: not in an app that logs in by email, nor if it is how they log in (they
+    /// have no username). The address is told (in `lang`), if it was confirmed.
+    pub async fn remove_email(&self, client: Option<IpAddr>, me: &User, current: &str, lang: Option<&Lang>) -> Result<Committed<User>, Refused> {
+        // With recovery addresses, the login address is the app's to give, and to take.
+        if self.config.login_with == LoginWith::Email || self.config.recovery_addresses {
             return Err(Refused::NotAllowed);
         }
+        self.check_password(client, me.id, current).await?;
+        let changed = lang.and_then(|l| self.notice_parts(l, "email"));
         let id = me.id;
         let written = self
             .db
@@ -118,10 +130,13 @@ impl Auth {
                 if u.username.is_none() {
                     return Err(haplak_db::refused("auth-identifier-needed"));
                 }
+                haplak_mail::forget(tx, &u.mail_tag())?;
+                if let Some(n) = &changed {
+                    n.queue(tx, &u)?;
+                }
                 u.email = None;
                 u.email_confirmed = false;
                 tx.update(u.clone())?;
-                haplak_mail::forget(tx, &u.mail_tag())?;
                 Ok(u)
             })
             .await;
@@ -206,7 +221,7 @@ impl Auth {
         if password != confirm {
             return Err(Refused::Invalid(msg!("auth-passwords-differ")));
         }
-        let new_hash = hash(password).await?;
+        let new_hash = self.hash(password).await?;
         let confirms = self.config.login_with == LoginWith::Email && !self.config.recovery_addresses && link.is_none();
         let written = self
             .db

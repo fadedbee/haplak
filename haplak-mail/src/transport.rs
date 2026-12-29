@@ -71,16 +71,27 @@ impl Transport for Smtp {
     }
 }
 
-/// Writes each email to standard error (the node's journal), for an operator to pass on:
-/// what a node without a mail server does.
+/// Writes a line about each email to standard error (the node's journal), and its text too if
+/// asked: what a node without a mail server does.
 pub struct Journal {
     /// Starts each line (`n0`).
     pub tag: String,
+    /// Writes each email's text too. It may hold a link that lets whoever reads it into an
+    /// account, so this is for development.
+    pub text: bool,
+}
+
+impl Journal {
+    /// What is written of `mail`.
+    fn entry(&self, mail: &Outgoing) -> String {
+        let what = format!("{}: mail {} to {}: {}", self.tag, mail.message_id, mail.to, mail.subject);
+        if self.text { format!("{what}\n{}", mail.text) } else { format!("{what} (no mail server is configured, so it went no further; mail.print_text would show its text here)") }
+    }
 }
 
 impl Transport for Journal {
     fn send(&self, mail: &Outgoing) -> Result<Option<String>, SendError> {
-        eprintln!("{}: mail {} to {}: {}\n{}", self.tag, mail.message_id, mail.to, mail.subject, mail.text);
+        eprintln!("{}", self.entry(mail));
         Ok(None)
     }
 }
@@ -111,5 +122,27 @@ impl Transport for Memory {
         let mut sent = self.sent.lock().expect("memory transport lock");
         sent.push(mail.clone());
         Ok(Some(format!("memory-{}", sent.len())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_journal_holds_a_mails_text_only_if_asked() {
+        let mail = Outgoing {
+            message_id: "<1@shop>".into(),
+            from: "shop@example.com".into(),
+            to: "ann@example.com".into(),
+            subject: "Choose a new password".into(),
+            text: "https://shop.example.com/reset?token=abc".into(),
+            html: None,
+        };
+        let entry = |text| Journal { tag: "n0".into(), text }.entry(&mail);
+        assert!(entry(false).starts_with("n0: mail <1@shop> to ann@example.com: Choose a new password (no mail server"));
+        assert_eq!((entry(false).lines().count(), entry(false).contains("token")), (1, false));
+        assert_eq!(entry(true), "n0: mail <1@shop> to ann@example.com: Choose a new password\nhttps://shop.example.com/reset?token=abc");
+        assert!(!MailConfig::default().print_text);
     }
 }

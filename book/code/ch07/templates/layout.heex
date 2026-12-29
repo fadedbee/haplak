@@ -12,10 +12,9 @@
   <nav :if={@user.is_some()}>
     <span>{t("app-signed-in", name = @user.unwrap_or(""))}</span>
     <a href={haplak::auth::paths::account()}>{t("app-account")}</a>
-    <form method="post" action={haplak::auth::paths::logout()}>
-      <input type="hidden" name="_csrf_token" value={@csrf}>
+    <.form action={haplak::auth::paths::logout()}>
       <button>{t("app-logout")}</button>
-    </form>
+    </.form>
   </nav>
   <nav :if={@user.is_none()}>
     <a href={haplak::auth::paths::login()}>{t("app-login")}</a>

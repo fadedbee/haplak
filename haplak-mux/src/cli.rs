@@ -67,6 +67,9 @@ fn run() -> Result<(), String> {
             for r in mux.table().routes() {
                 eprintln!("haplak-mux: {} ({}{})", r.package, r.zone, r.names.iter().map(|n| format!(", {n}")).collect::<String>());
             }
+            if let Some(why) = serve::too_few_files(&config) {
+                eprintln!("haplak-mux: {why}");
+            }
             tokio::runtime::Runtime::new().map_err(|e| e.to_string())?.block_on(serve::serve(mux, listeners))
         }
         Some(Cmd::Check { file }) => {

@@ -18,7 +18,7 @@
 //!     balance_pence: i64,
 //!     #[export(skip)]                                // personal: left out of exports
 //!     phone: String,
-//!     #[secret]                                      // the data console never shows it
+//!     #[secret]                                      // never shown by the data console, or exported
 //!     pin_hash: String,
 //!     opened_at: AgreedTime,                         // filled in as the write commits
 //!     #[deadline]                                    // the app's handler runs once it passes
@@ -103,7 +103,8 @@
 //! Every node refuses a write that would take a total past its type. A `u128` or an `i128` is
 //! refused (nothing is wider, so two rows could overflow its total), and so are floats (a total
 //! would depend on the order of adding), and `usize` and `isize` (whose size depends on the
-//! machine). A field with a bound (`#[at_least(..)]`) is a sum too, so the same goes for it.
+//! machine). A field with a bound (`#[at_least(..)]`, `#[at_most(..)]`) is a sum too, so the same goes
+//! for it.
 //!
 //! It generates `OrderSum`, with one constant per sum, for `tx.sum(..)` and
 //! `tx.sum_by(.., &day)`. As for an index, a new version can't change what a sum adds up or how
@@ -459,6 +460,8 @@ struct SumAttr {
     /// `#[at_least(OtherSum::name)]`: each row's value is at least that sum, for the group
     /// that is the row.
     at_least: Option<syn::Path>,
+    /// `#[at_most(OtherSum::name)]`: likewise, at most that sum.
+    at_most: Option<syn::Path>,
 }
 
 /// What a sum adds up.
@@ -532,7 +535,7 @@ fn field_sum(field: &Ident, ty: &Type, by: Option<Ident>, name: Option<Ident>) -
         Some(by) => format_ident!("{}_by_{}", plain(field), plain(by)),
         None => format_ident!("{}", plain(field)),
     });
-    Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::Field(field.clone(), optional), of, total, at_least: None })
+    Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::Field(field.clone(), optional), of, total, at_least: None, at_most: None })
 }
 
 /// A sum from the model's line.
@@ -545,7 +548,7 @@ fn model_sum(args: SumArgs, at: &syn::MetaList, types: &[(Ident, Type)]) -> syn:
         }
         (None, Some(path)) => {
             let constant = name.ok_or_else(|| syn::Error::new_spanned(at, "a sum of what a function makes needs a `name = \"..\"`"))?;
-            Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::By(path), of: "i64", total: "i128", at_least: None })
+            Ok(SumAttr { name: plain(&constant), constant, by, value: SumValue::By(path), of: "i64", total: "i128", at_least: None, at_most: None })
         }
         (Some(_), Some(_)) => Err(syn::Error::new_spanned(at, "a sum is of a field (`of = ..`), or of what a function makes of the row (`value = ..`): not both")),
         (None, None) => Err(syn::Error::new_spanned(at, "say what the sum adds up: `of = field`, or `value = fn`")),
@@ -991,15 +994,22 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
             } else if a.path().is_ident("blob") {
                 blobs.push(fident.clone());
                 is_blob = true;
-            } else if a.path().is_ident("at_least") {
+            } else if a.path().is_ident("at_least") || a.path().is_ident("at_most") {
                 // A bound: the field is a sum of its own (each row's value, and the table's
-                // total), which may never be less than the other model's sum for this row.
-                let bound: syn::Path = a.parse_args().map_err(|e| syn::Error::new(e.span(), "expected #[at_least(OtherModelSum::sum_by_reference)]: a sum grouped by a reference to this model"))?;
+                // total), which may never be less (or more) than the other model's sum for this
+                // row. A field with one of each is one sum.
+                let upper = a.path().is_ident("at_most");
+                let expected = format!("expected #[at_{}(OtherModelSum::sum_by_reference)]: a sum grouped by a reference to this model", if upper { "most" } else { "least" });
+                let bound: syn::Path = a.parse_args().map_err(|e| syn::Error::new(e.span(), expected))?;
                 if option_inner(&field.ty).is_some() {
                     return Err(syn::Error::new_spanned(&field.ty, "a bounded field is a whole number, not an Option: every row has a value to compare"));
                 }
                 let mut s = field_sum(&fident, &field.ty, None, None)?;
-                s.at_least = Some(bound);
+                let other = sums.iter().position(|o: &SumAttr| o.name == s.name && if upper { o.at_least.is_some() && o.at_most.is_none() } else { o.at_most.is_some() && o.at_least.is_none() });
+                if let Some(at) = other {
+                    s = sums.remove(at);
+                }
+                *(if upper { &mut s.at_most } else { &mut s.at_least }) = Some(bound);
                 sums.push(s);
             } else if a.path().is_ident("sum") {
                 let mut args = SumArgs::default();
@@ -1380,11 +1390,12 @@ fn expand(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> syn
         });
         let of = format_ident!("{}", s.of.to_uppercase());
         // The other sum, checked to be grouped by a reference to this model.
-        let at_least = match &s.at_least {
+        let bound = |to: &Option<syn::Path>| match to {
             Some(path) => quote!(::core::option::Option::Some(#db::bound_of::<#ident, _, _>(#path))),
             None => quote!(::core::option::Option::None),
         };
-        quote!((::std::string::String::from(#n), #db::SumDef { by: #by, over: #over, building: false, of: #db::IntType::#of, at_least: #at_least }))
+        let (at_least, at_most) = (bound(&s.at_least), bound(&s.at_most));
+        quote!((::std::string::String::from(#n), #db::SumDef { by: #by, over: #over, building: false, of: #db::IntType::#of, at_least: #at_least, at_most: #at_most }))
     });
     let sum_values = sums.iter().map(|s| {
         let n = &s.name;
@@ -1687,6 +1698,14 @@ mod tests {
         refused(none(), quote!(#[sum] n: u128), "not a u128");
         refused(none(), quote!(#[sum] n: Option<i128>), "not an i128");
         refused(none(), quote!(#[at_least(LineSum::n_by_t)] n: u128), "not a u128");
+        refused(none(), quote!(#[at_most(LineSum::n_by_t)] n: Option<i64>), "not an Option");
+        refused(none(), quote!(#[at_most] n: i64), "expected #[at_most(");
+        refused(none(), quote!(#[at_most(ASum::n)] #[at_most(BSum::n)] n: i64), "two sums are called \"n\"");
+        // One of each is one sum, with both.
+        for both in [quote!(#[at_least(ASum::n)] #[at_most(BSum::n)] n: i64), quote!(#[at_most(BSum::n)] #[at_least(ASum::n)] n: i64)] {
+            let out = model(none(), both).unwrap();
+            assert!(out.contains("bound_of :: < T , _ , _ > (ASum :: n)") && out.contains("bound_of :: < T , _ , _ > (BSum :: n)"), "{out}");
+        }
         refused(none(), quote!(#[sum] n: f64), "floats");
         refused(none(), quote!(#[sum] n: String), "whole number");
         refused(none(), quote!(#[sum(by = colour)] n: i64), "none called \"colour\"");

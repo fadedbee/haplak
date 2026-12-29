@@ -60,7 +60,7 @@ impl LiveView<()> for Counter {
     }
 
     fn render(&self, ctx: &LiveContext<()>) -> Rendered {
-        Page { count: self.count, name: &self.name, ticks: self.ticks }.render(ctx.lang())
+        ctx.render(&Page { count: self.count, name: &self.name, ticks: self.ticks })
     }
 }
 

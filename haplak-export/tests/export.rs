@@ -9,6 +9,7 @@ mod common;
 use haplak_db::{Database, Freshness};
 use haplak_export::{ExportOptions, Format, StreamItem};
 use common::*;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 fn export_to_string(f: impl FnOnce(&mut Vec<u8>) -> Result<haplak_export::Summary, haplak_export::Error>) -> (String, haplak_export::Summary) {
@@ -242,6 +243,68 @@ fn refusals_name_what_is_wrong() {
     let (text, s) = export_to_string(|w| haplak_export::snapshot(&db, &opts, w));
     assert_eq!(s.models, vec!["Account".to_string()]);
     assert!(!text.contains("\"Event\""));
+    db.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[haplak_db::model(table_id = 5, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Member {
+    #[primary_key]
+    id: u64,
+    name: String,
+    #[secret]
+    password_hash: String,
+}
+
+/// Its key is secret, so its rows can't be told apart without it.
+#[haplak_db::model(table_id = 6, version = 1)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Pass {
+    #[secret]
+    #[primary_key]
+    code: String,
+    member: u64,
+}
+
+#[test]
+fn only_a_backup_holds_secrets() {
+    let dir = temp_dir("secrets");
+    let known = || haplak_db::Models::new().define::<Member>().unwrap().define::<Pass>().unwrap();
+    let db = open(&dir.join("a"), free_port(), known());
+    let from = db.snapshot().unwrap().next_slot();
+    let ann = Member { id: 1, name: "Ann".into(), password_hash: "$argon2id$hash".into() };
+    let pass = Pass { code: "open-sesame".into(), member: 1 };
+    let (row, card) = (ann.clone(), pass.clone());
+    db.write(move |tx| {
+        tx.put(row.clone())?;
+        tx.put(card.clone())
+    })
+    .unwrap();
+
+    for format in [Format::Json, Format::Mariadb, Format::Postgres] {
+        let opts = ExportOptions::new(format);
+        let (whole, s) = export_to_string(|w| haplak_export::snapshot(&db, &opts, w));
+        let (changes, c) = export_to_string(|w| haplak_export::changes(&db, from, &opts, w));
+        for (text, s) in [(&whole, &s), (&changes, &c)] {
+            assert!(text.contains("Ann") && !text.contains("argon2id") && !text.contains("open-sesame"), "{format:?}: {text}");
+            assert_eq!((s.models.as_slice(), s.left_out.as_slice()), (["Member".to_string()].as_slice(), ["Pass".to_string()].as_slice()), "{format:?}");
+        }
+        assert!(format == Format::Json || !whole.contains("password_hash"), "nor is there a column for it: {whole}");
+        let named = ExportOptions { models: vec!["Pass".into()], ..ExportOptions::new(format) };
+        let e = haplak_export::snapshot(&db, &named, &mut Vec::new()).unwrap_err().to_string();
+        assert!(e.contains("Pass") && e.contains("--backup"), "{e}");
+    }
+
+    let backup = dir.join("backup.jsonl");
+    let opts = ExportOptions { backup: true, blobs_dir: Some(dir.join("backup.jsonl.blobs")), ..ExportOptions::new(Format::Json) };
+    let s = haplak_export::snapshot(&db, &opts, &mut std::fs::File::create(&backup).unwrap()).unwrap();
+    assert_eq!((s.models.len(), s.left_out.len()), (2, 0));
+    db.shutdown().unwrap();
+    let db = open(&dir.join("b"), free_port(), known());
+    haplak_export::import_json(&db, &backup).unwrap();
+    assert_eq!(db.read(Freshness::Local, |tx| tx.all::<Member>()).unwrap(), [ann]);
+    assert_eq!(db.read(Freshness::Local, |tx| tx.all::<Pass>()).unwrap(), [pass]);
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

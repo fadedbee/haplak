@@ -365,7 +365,7 @@ impl haplak_db::Model for Huge {
         &[]
     }
     fn sum_defs() -> Vec<(String, haplak_db::SumDef)> {
-        vec![("n".into(), haplak_db::SumDef { by: None, over: None, building: false, of: haplak_db::IntType::U128, at_least: None })]
+        vec![("n".into(), haplak_db::SumDef { by: None, over: None, building: false, of: haplak_db::IntType::U128, at_least: None, at_most: None })]
     }
     fn sum_values(&self) -> std::collections::BTreeMap<String, haplak_db::Amount> {
         [("n".to_string(), self.n.into())].into()

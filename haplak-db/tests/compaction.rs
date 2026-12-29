@@ -1,4 +1,4 @@
-//! Compaction on a three-node cluster in one process (the compaction plan's step 4): the
+//! Compaction on a three-node cluster in one process: the
 //! nodes compact their logs once their databases are durable and agreed; a node stopped
 //! for longer than the retained tail, restarted, installs a peer's snapshot and agrees;
 //! and a node whose database file was deleted rebuilds it the same way. Large commands

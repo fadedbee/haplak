@@ -36,7 +36,7 @@ impl LiveView<App> for Private {
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -152,4 +152,32 @@ pub async fn post_with(addr: SocketAddr, cookie: &str, path: &str, form: &[(&str
 pub fn id_of(app: &App, name: &str) -> u64 {
     let name = name.to_string();
     app.auth.db.read(haplak_db::Freshness::Latest, move |tx| tx.get_by(haplak_auth::pure::models::UserIndex::username, &name)).unwrap().map(|u: haplak_auth::User| u.id).expect("such a user")
+}
+
+/// Request headers carrying `cookie`.
+pub fn cookie_header(cookie: &str) -> axum::http::HeaderMap {
+    [(axum::http::header::COOKIE, cookie.parse().unwrap())].into_iter().collect()
+}
+
+/// A form posted by a client that says it asked `host`: where it is sent on to.
+pub async fn post_as_host(addr: SocketAddr, host: &str, cookie: Option<&str>, path: &str, form: &[(&str, &str)]) -> String {
+    let token = csrf(addr, "/login").await;
+    let mut fields = vec![("_csrf_token", token.as_str())];
+    fields.extend_from_slice(form);
+    let reply = as_host(addr, host, "POST", cookie, path, &haplak_view::testing::urlencode(&fields)).await;
+    let location = reply.lines().find_map(|l| l.strip_prefix("location: ")).unwrap_or_else(|| panic!("no redirect: {reply}"));
+    location.to_string()
+}
+
+/// A request that says it is to `host`: the whole reply.
+pub async fn as_host(addr: SocketAddr, host: &str, method: &str, cookie: Option<&str>, path: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cookie = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+    let length = body.len();
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{cookie}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\n\r\n{body}");
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tcp.read_to_string(&mut reply).await.unwrap();
+    reply
 }

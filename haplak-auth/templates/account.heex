@@ -6,22 +6,20 @@
 <section :if={@may_rename} id="username">
   <h2>{t("auth-username-heading")}</h2>
   <p class="muted">{t("auth-username-change-help")}</p>
-  <form method="post" action={paths::account_username()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form action={paths::account_username()}>
     <label>{t("auth-field-username")} <input name="username" value={@username.as_deref().unwrap_or("")} maxlength="32" autocomplete="username"></label>
     <button>{t("auth-username-button")}</button>
-  </form>
+  </.form>
 </section>
 
 <h2>{t("auth-change-password")}</h2>
-<form method="post" action={paths::account_password()} phx-change="validate" phx-submit="change" phx-trigger-action={@trigger}>
-  <input type="hidden" name="_csrf_token" value={&@csrf}>
+<.form action={paths::account_password()} phx-change="validate" phx-submit="change" phx-trigger-action={@trigger}>
   <.form_problem form={&@form}/>
   <.input form={&@form} name="current" label={t("auth-field-current-password")} type="password" required autocomplete="current-password"/>
   <.input form={&@form} name="password" label={t("auth-field-new-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
   <button>{t("auth-change-password-button")}</button>
-</form>
+</.form>
 
 <section :if={@totp} id="two-factor">
   <h2>{t("auth-2fa-heading")}</h2>
@@ -38,15 +36,15 @@
     <span :if={@email_confirmed}>{t("auth-email-confirmed")}</span>
     <span :if={!@email_confirmed}>{t("auth-email-unconfirmed")}</span>
   </p>
-  <form method="post" action={paths::account_email()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form action={paths::account_email()}>
     <label>{t("auth-field-email")} <input type="email" name="email" required maxlength="254" autocomplete="email"></label>
+    <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
     <button>{t("auth-email-button")}</button>
-  </form>
-  <form :if={@email.is_some() && @may_remove_email} method="post" action={paths::account_email_remove()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  </.form>
+  <.form :if={@email.is_some() && @may_remove_email} action={paths::account_email_remove()}>
+    <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
     <button>{t("auth-email-remove-button")}</button>
-  </form>
+  </.form>
 </section>
 
 <section :if={@recovery_on} id="recovery">
@@ -57,17 +55,15 @@
     <span :if={@recovery_confirmed}>{t("auth-email-confirmed")}</span>
     <span :if={!@recovery_confirmed}>{t("auth-email-unconfirmed")}</span>
   </p>
-  <form method="post" action={paths::account_recovery()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form action={paths::account_recovery()}>
     <label>{t("auth-field-recovery")} <input type="email" name="email" required maxlength="254" autocomplete="email"></label>
     <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
     <button>{t("auth-email-button")}</button>
-  </form>
-  <form :if={@recovery.is_some()} method="post" action={paths::account_recovery_remove()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  </.form>
+  <.form :if={@recovery.is_some()} action={paths::account_recovery_remove()}>
     <label>{t("auth-field-current-password")} <input type="password" name="current" required autocomplete="current-password"></label>
     <button>{t("auth-email-remove-button")}</button>
-  </form>
+  </.form>
 </section>
 
 <section :if={!@links.is_empty()} id="links">
@@ -80,7 +76,6 @@
 
 <h2>{t("auth-sessions")}</h2>
 <p class="muted">{t("auth-logout-everywhere-help")}</p>
-<form method="post" action={paths::logout_everywhere()}>
-  <input type="hidden" name="_csrf_token" value={&@csrf}>
+<.form action={paths::logout_everywhere()}>
   <button>{t("auth-logout-everywhere-button")}</button>
-</form>
+</.form>

@@ -13,7 +13,7 @@
 
 use haplak::auth::{Auth, HasAuth, User};
 use haplak::db::Freshness;
-use haplak::view::{Assets, Catalogue, Live, LiveContext, LiveSession, LiveView, Page, Params, Refusal, Rendered, Template, escape};
+use haplak::view::{Assets, Catalogue, Live, LiveContext, LiveSession, LiveView, Page, Params, Refusal, Rendered, escape};
 use std::sync::{Arc, LazyLock};
 
 /// The app's name, as people see it (in emails).
@@ -84,7 +84,7 @@ impl LiveView<App> for Home {
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -96,7 +96,6 @@ struct Layout<'a> {
     /// Whether to link to the users page, and to adding people.
     admin: bool,
     may_add: bool,
-    csrf: &'a str,
     node: u16,
     inner: Rendered,
 }
@@ -108,7 +107,7 @@ fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     let user = me.as_ref().map(|u| u.name());
     let admin = me.as_ref().is_some_and(|u| u.admin);
     let may_add = me.as_ref().is_some_and(|u| auth.may_invite(u) || auth.may_register_others(u));
-    Layout { user, admin, may_add, csrf: ctx.csrf_token(), node: ctx.state().node, inner }.render(ctx.lang())
+    ctx.render(&Layout { user, admin, may_add, node: ctx.state().node, inner })
 }
 
 /// The HTML page around everything, with the stylesheet.
@@ -138,17 +137,8 @@ pub fn router(ctx: &haplak::Context) -> Result<haplak::axum::Router, String> {
         .live_session(pages)
         .live_session(users);
     // The admin download: an export of the database, for admins only.
-    let guard: haplak::export::web::Guard = {
-        let (app, sessions) = (app.clone(), ctx.sessions.clone());
-        Arc::new(move |parts| {
-            use haplak::axum::response::IntoResponse;
-            match app.auth.current(&sessions.read(&parts.headers)) {
-                Some(u) if u.admin => Ok(()),
-                Some(_) => Err((haplak::axum::http::StatusCode::FORBIDDEN, "admins only").into_response()),
-                None => Err(haplak::axum::response::Redirect::to(&haplak::auth::paths::login()).into_response()),
-            }
-        })
-    };
+    let auth = ctx.auth.clone();
+    let guard: haplak::export::web::Guard = Arc::new(move |parts| auth.check_admin(&parts.headers));
     let export = haplak::export::web::router(ctx.db.clone(), guard);
     let routes = haplak::auth::web::router(app, &live).merge(ASSETS.router()).merge(export);
     Ok(live.router_with(routes))

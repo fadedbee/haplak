@@ -88,7 +88,7 @@ impl LiveView<App> for BasketPage {
     // ANCHOR_END: event
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

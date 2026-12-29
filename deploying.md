@@ -23,9 +23,10 @@ cd haplak/book/code/ch22
   random password, and `run.sh` prints it ("registered the first user, admin, with password
   … (change it on the account page)"). Log in with it to reach the stock, users and
   invitation pages.
-- **While it serves,** type `stop 1` or `start 1` to stop or restart a node, `status` to
-  see each node's state, or `open 2` to open node 2 in a browser. Ctrl-C stops them all,
-  and checks that their databases are identical.
+- **While it serves,** type `stop 1` or `start 1` to stop or restart a node, `kill 1` to
+  end one without warning, as a crash would, `status` to see each node's state, or `open 2`
+  to open node 2 in a browser. Ctrl-C stops them all, and checks that their databases are
+  identical.
 - **Data:** the nodes keep their data in `.haplak/dev/` between runs. `./run.sh --fresh`
   starts again empty.
 

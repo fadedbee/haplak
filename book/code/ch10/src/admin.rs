@@ -1,17 +1,19 @@
 //! Who may use the shop's own admin pages: its admins.
 
 use crate::App;
-use haplak::msg;
-use haplak::view::{Refusal, Session};
+use haplak::prelude::*;
+use haplak::view::Session;
 
 // ANCHOR: require
 /// An `on_mount` check for the admin pages: a visitor who isn't logged in
 /// is sent to log in, and one who isn't an admin is refused.
-pub fn require_admin(session: &Session, app: &App) -> Result<(), Refusal> {
-    match app.auth.current(session) {
-        None => Err(Refusal::Redirect(haplak::auth::paths::login())),
+pub async fn require_admin(
+    ctx: &mut LiveContext<App>,
+) -> Result<(), Refusal> {
+    haplak::auth::require_user(ctx).await?;
+    match ctx.get::<User>() {
         Some(user) if user.admin => Ok(()),
-        Some(_) => Err(Refusal::Status(403, msg!("app-admins-only"))),
+        _ => Err(Refusal::Status(403, msg!("app-admins-only"))),
     }
 }
 // ANCHOR_END: require

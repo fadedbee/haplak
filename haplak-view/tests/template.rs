@@ -2,7 +2,7 @@
 
 use haplak_view::pure::client::ClientTree;
 use haplak_view::pure::rendered::diff;
-use haplak_view::{Flash, Forms, Lang, Message, Params, Rendered, Template};
+use haplak_view::{Flash, Form, Forms, Lang, Message, Params, RenderContext, Rendered, Template};
 
 #[derive(Template)]
 #[template("tests/badge.heex")]
@@ -49,7 +49,7 @@ fn templates_render_to_html_with_values_escaped() {
     let mut items = vec![item(1, "apple <green>", 3), item(2, "hidden", 0)];
     items[0].class = Some("fruit");
     items[1].shown = false;
-    let html = List { title: "Fruit & veg".into(), items, query: "a\"b".into(), busy: true }.render(&Lang::default()).to_html();
+    let html = List { title: "Fruit & veg".into(), items, query: "a\"b".into(), busy: true }.render(&RenderContext::new(&Lang::default())).to_html();
     assert_eq!(
         html,
         "<h1 class=\"title\">Fruit &amp; veg</h1>\n<ul>\n<li class=\"fruit\">apple &lt;green&gt;: <span class=\"badge\">3</span></li>\n</ul>\n\n\
@@ -57,20 +57,34 @@ fn templates_render_to_html_with_values_escaped() {
          <a href=\"/items/Fruit &amp; veg\" data-phx-link=\"redirect\" data-phx-link-state=\"push\" class=\"more\" title=\"Fruit &amp; veg\">More & more</a>\n\
          <style>p { color: red }</style>"
     );
-    let empty = List { title: "x".into(), items: vec![], query: String::new(), busy: false }.render(&Lang::default()).to_html();
+    let empty = List { title: "x".into(), items: vec![], query: String::new(), busy: false }.render(&RenderContext::new(&Lang::default())).to_html();
     assert!(empty.contains("<p>Nothing yet.</p>") && empty.contains("<input name=\"q\" value=\"\">"), "{empty}");
+}
+
+#[derive(Template)]
+#[template("tests/links.heex")]
+struct Links {
+    quietly: bool,
+}
+
+#[test]
+fn links_can_replace_where_they_are_in_the_browser_s_history() {
+    let html = |quietly| Links { quietly }.render(&RenderContext::new(&Lang::default())).to_html();
+    let a = r#"<a href="/a" data-phx-link="redirect" data-phx-link-state="replace">A</a>"#;
+    assert_eq!(html(true), format!(r#"{a} <a href="/b" data-phx-link="patch" data-phx-link-state="replace" class="b">B</a>"#));
+    assert_eq!(html(false), format!(r#"{a} <a href="/b" data-phx-link="patch" data-phx-link-state="push" class="b">B</a>"#));
 }
 
 #[test]
 fn components_take_fields_and_an_inner_block() {
-    assert_eq!(UsesCard { body: "<b>".into() }.render(&Lang::default()).to_html(), "<section><h2>Hello</h2><p>&lt;b&gt;</p></section>");
+    assert_eq!(UsesCard { body: "<b>".into() }.render(&RenderContext::new(&Lang::default())).to_html(), "<section><h2>Hello</h2><p>&lt;b&gt;</p></section>");
 }
 
 #[test]
 fn renders_of_the_same_template_diff_to_what_changed() {
     let a = List { title: "F".into(), items: vec![item(1, "apple", 1), item(2, "banana", 2)], query: String::new(), busy: false };
     let b = List { title: "F".into(), items: vec![item(2, "banana", 5), item(3, "cherry", 0)], query: String::new(), busy: false };
-    let (ra, rb) = (a.render(&Lang::default()), b.render(&Lang::default()));
+    let (ra, rb) = (a.render(&RenderContext::new(&Lang::default())), b.render(&RenderContext::new(&Lang::default())));
     let d = diff(&ra, &rb).expect("a change");
     // The page's statics are not resent; banana is sent as moved (from 1 to
     // 0) with its new count, and cherry whole.
@@ -80,7 +94,7 @@ fn renders_of_the_same_template_diff_to_what_changed() {
     let mut client = ClientTree::new(ra.to_json());
     client.merge(d);
     assert_eq!(client.to_html(), rb.to_html());
-    assert_eq!(diff(&rb, &b.render(&Lang::default())), None, "nothing changed");
+    assert_eq!(diff(&rb, &b.render(&RenderContext::new(&Lang::default()))), None, "nothing changed");
 }
 
 #[derive(Template)]
@@ -101,7 +115,7 @@ fn built_in_form_components_and_let() {
     let mut flash = Flash::new();
     flash.put("error", Message::new("Try again"));
     let kinds = vec![("deposit", "Paid in, £"), ("withdraw", "Paid out, £")];
-    let html = FormsPage { flash: &flash, kinds, forms: &forms }.render(&Lang::default()).to_html();
+    let html = FormsPage { flash: &flash, kinds, forms: &forms }.render(&RenderContext::new(&Lang::default())).to_html();
     assert_eq!(
         html,
         "<p class=\"error\" role=\"alert\" phx-click=\"lv:clear-flash\" phx-value-key=\"error\">Try again</p>\n\
@@ -114,6 +128,37 @@ fn built_in_form_components_and_let() {
          <input name=\"memo\" value=\"hi\" maxlength=\"200\">\n</form>\n\
          <p>2 forms</p>"
     );
+}
+
+#[derive(Template)]
+#[template("tests/posts.heex")]
+struct Posts<'a> {
+    save: String,
+    id: Option<&'a str>,
+    fixed: bool,
+    form: &'a Form,
+}
+
+#[test]
+fn a_form_with_an_action_posts_the_pages_token() {
+    let (lang, form) = (Lang::default(), Form::with(&[("name", "Ann")]));
+    let cx = RenderContext::new(&lang).with_csrf_token("tok");
+    let page = |save: &str, fixed| Posts { save: save.into(), id: Some("a"), fixed, form: &form }.render(&cx).to_html();
+    let rest = "<form method=\"get\" action=\"/search\"><input name=\"q\"></form>\n<form phx-submit=\"save\"><input name=\"name\" value=\"Ann\"></form>";
+    assert_eq!(
+        page("/save?a&b", true),
+        format!(
+            "<form method=\"post\" action=\"/save?a&amp;b\" class=\"card\" phx-change=\"validate\" id=\"a\"><input type=\"hidden\" name=\"_csrf_token\" value=\"tok\"><button>Save</button></form>\n\
+             <form method=\"post\" action=\"/fixed\" enctype=\"multipart/form-data\"><input type=\"hidden\" name=\"_csrf_token\" value=\"tok\">a</form>\n{rest}"
+        )
+    );
+    let elsewhere = page("https://pay.example/", false);
+    assert!(elsewhere.contains("action=\"https://pay.example/\"") && !elsewhere.contains("tok"), "another site isn't given it: {elsewhere}");
+
+    // A later render sends only what changed, not the token again.
+    let renamed = |id| Posts { save: "/save".into(), id: Some(id), fixed: true, form: &form }.render(&cx);
+    let sent = diff(&renamed("a"), &renamed("b")).unwrap().to_string();
+    assert!(sent.contains('b') && !sent.contains("tok"), "{sent}");
 }
 
 fn parse_count(s: &str) -> Result<u32, Message> {
@@ -161,12 +206,12 @@ struct Translated {
 fn templates_render_in_the_viewers_language_and_zone() {
     let i18n = haplak_view::I18n::with_numbering(&[haplak_view::CATALOGUE], "en-GB", &[("ar", "arab")]).unwrap();
     let page = Translated { amount: haplak_view::Money::gbp(123_456), when: "2026-11-27T23:30:00Z".parse().unwrap(), count: 1500 };
-    let en = page.render(&i18n.lang("en-GB", haplak_view::TimeZone::UTC)).to_html();
+    let en = page.render(&RenderContext::new(&i18n.lang("en-GB", haplak_view::TimeZone::UTC))).to_html();
     assert_eq!(en, "<p>ready: £1,234.56, 27 Nov 2026, 23:30:00, 1,500</p>\n<p title=\"1,500 kB\">stored</p>");
     let paris = haplak_view::TimeZone::get("Europe/Paris").unwrap();
-    let fr = page.render(&i18n.lang("fr", paris)).to_html();
+    let fr = page.render(&RenderContext::new(&i18n.lang("fr", paris))).to_html();
     assert!(fr.starts_with("<p>prêt: 1\u{202f}234,56 £, 28 nov. 2026, 00:30:00"), "{fr}");
-    let ar = page.render(&i18n.lang("ar", haplak_view::TimeZone::UTC)).to_html();
+    let ar = page.render(&RenderContext::new(&i18n.lang("ar", haplak_view::TimeZone::UTC))).to_html();
     assert!(ar.contains("١٬٥٠٠") && ar.contains("تم الحفظ"), "{ar}");
     // msg! checks the key and its arguments at build time.
     assert_eq!(haplak_view::msg!("view-size-mb", n = 3u64), haplak_view::Message::new("view-size-mb").arg("n", 3u64));
@@ -185,6 +230,6 @@ struct OwnedArgs {
 fn fields_that_are_not_copy_can_be_message_arguments() {
     let i18n = haplak_view::I18n::builtin();
     let page = OwnedArgs { sign: "-".into(), amount: "4.20" };
-    assert_eq!(page.render(&i18n.lang("en-GB", haplak_view::TimeZone::UTC)).to_html(), "<p>-£4.20</p>");
+    assert_eq!(page.render(&RenderContext::new(&i18n.lang("en-GB", haplak_view::TimeZone::UTC))).to_html(), "<p>-£4.20</p>");
     assert_eq!(page.sign, "-", "still the template's");
 }

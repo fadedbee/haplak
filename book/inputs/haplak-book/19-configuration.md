@@ -184,6 +184,13 @@ which `run.sh` shows. That's the default whenever no mail server is configured, 
 never needs one to run. Each email is still sent once, by one node, exactly as in
 production; only its last step differs.
 
+On your own machine the journal shows each email whole, so you can follow the links in it:
+`cluster-config` writes `"mail": {"print_text": true}` into the configs of a cluster that no
+other machine can reach. Elsewhere a node without a mail server writes only a line for each
+email, saying who it was to and its subject, since a link to choose a new password is as good
+as the password to whoever reads the log. A node refuses to start with `print_text` on
+anywhere but on your own machine, or on a domain that begins `staging-` (Chapter 20).
+
 To send real email, give the config a `mail` object:
 
 ```{.rust include="ch19/tests/settings.rs" anchor="mail"}
@@ -208,7 +215,7 @@ The same binary runs everywhere; what differs is its configs:
 | Nodes | 3 processes, one machine | in the test's process; or 3 processes | one per machine |
 | Data | `.haplak/dev/`, kept | a temporary directory; `.haplak/check/` | `/var/lib/haplak/shop/` |
 | Secrets | made by `cluster-config` | a fixed test secret; made | made by `deploy init` |
-| Email | the journal | kept in memory, for asserting | an SMTP server |
+| Email | the journal, whole | kept in memory, for asserting | an SMTP server |
 | Pages | HTTP on 8080 to 8082 | HTTP on free ports | HTTPS on 443, through haplak-mux |
 
 Keeping the code the same is what makes the tests worth having: the shop that passed them is

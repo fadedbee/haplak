@@ -10,8 +10,9 @@ use crate::pure::i18n::Lang;
 use haplak_message::Message;
 use crate::pure::params::Params;
 use crate::pure::rendered::Rendered;
-use std::any::Any;
-use std::collections::BTreeMap;
+use crate::pure::template::{RenderContext, Template};
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
@@ -45,12 +46,30 @@ impl Refusal {
 pub enum Nav {
     /// Another live view in the same `live_session`, over the same socket.
     Navigate(String),
+    /// As `Navigate`, taking the place of the current URL in the browser's history.
+    ReplaceNavigate(String),
     /// The same view, at another URL (it sees it in `handle_params`).
     Patch(String),
     /// As `Patch`, taking the place of the current URL in the browser's history.
-    Replace(String),
+    ReplacePatch(String),
     /// A full page load.
     Redirect(String),
+}
+
+impl Nav {
+    /// What the client does with its history: `push` or `replace`.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Nav::ReplaceNavigate(_) | Nav::ReplacePatch(_) => "replace",
+            Nav::Navigate(_) | Nav::Patch(_) | Nav::Redirect(_) => "push",
+        }
+    }
+
+    pub(crate) fn into_url(self) -> String {
+        match self {
+            Nav::Navigate(to) | Nav::ReplaceNavigate(to) | Nav::Patch(to) | Nav::ReplacePatch(to) | Nav::Redirect(to) => to,
+        }
+    }
 }
 
 /// A cloneable handle for sending a view messages from elsewhere (another
@@ -94,6 +113,8 @@ pub struct LiveContext<S> {
     pub(crate) session: Session,
     pub(crate) connected: bool,
     pub(crate) url: String,
+    /// The route's action (see [`LiveSession::live_action`](crate::LiveSession::live_action)).
+    pub(crate) action: &'static str,
     pub(crate) flash: Flash,
     pub(crate) lang: Lang,
     pub(crate) title: Option<String>,
@@ -115,11 +136,13 @@ pub struct LiveContext<S> {
     pub(crate) who: crate::pure::rate::Who,
     /// Events for the page's hooks, sent with the next render.
     pub(crate) events: Vec<(String, serde_json::Value)>,
+    /// What `on_mount` (or the view) keeps here, one value of each type.
+    pub(crate) store: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
 impl<S> LiveContext<S> {
     pub(crate) fn new(state: Arc<S>, session: Session, url: String, flash: Flash, lang: Lang, mailbox: Option<Mailbox>) -> Self {
-        LiveContext { state, session, connected: mailbox.is_some(), url, flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new() }
+        LiveContext { state, session, connected: mailbox.is_some(), url, action: "", flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new(), store: HashMap::new() }
     }
 
     /// For tests of views: a connected context with no socket behind it.
@@ -133,6 +156,19 @@ impl<S> LiveContext<S> {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Keeps `value` for as long as this page is mounted, in place of any other of its type:
+    /// what the live session's `on_mount` has loaded, say, for the view and the layout to
+    /// [`get`](Self::get) rather than load again.
+    pub fn put<T: Any + Send + Sync>(&mut self, value: T) {
+        self.store.insert(TypeId::of::<T>(), Box::new(value));
+    }
+
+    /// The value of type `T` that was [`put`](Self::put) here, if one was: it's as it was then,
+    /// so a page that must follow its changes watches the database.
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.store.get(&TypeId::of::<T>())?.downcast_ref()
     }
 
     /// The client's address (of the WebSocket, once connected), if the
@@ -206,6 +242,14 @@ impl<S> LiveContext<S> {
         &self.url
     }
 
+    /// Which of its view's routes the page is at, by the name
+    /// [`live_action`](crate::LiveSession::live_action) gave it (`"edit"`), or `""` for one from
+    /// [`live`](crate::LiveSession::live). A patch may change it, so read it in `handle_params`
+    /// and `render`, rather than keep what it was in `mount`.
+    pub fn action(&self) -> &'static str {
+        self.action
+    }
+
     pub fn flash(&self) -> &Flash {
         &self.flash
     }
@@ -214,8 +258,13 @@ impl<S> LiveContext<S> {
         self.flash.put(kind, message);
     }
 
-    /// The viewer's locale and time zone: pass it to
-    /// [`Template::render`](crate::Template::render).
+    /// Renders a template for this page, in the viewer's language, with the page's CSRF token
+    /// for its `<.form>`s: a live view's `render` is `ctx.render(self)`.
+    pub fn render(&self, template: &impl Template) -> Rendered {
+        template.render(&RenderContext::new(&self.lang).with_csrf_token(&self.csrf))
+    }
+
+    /// The viewer's locale and time zone.
     pub fn lang(&self) -> &Lang {
         &self.lang
     }
@@ -250,10 +299,21 @@ impl<S> LiveContext<S> {
         std::mem::take(&mut self.events)
     }
 
+    /// Goes to another live page: its view is mounted, even if it's this one.
     pub fn push_navigate(&mut self, to: impl Into<String>) {
         self.nav = Some(Nav::Navigate(to.into()));
     }
 
+    /// As [`push_navigate`](LiveContext::push_navigate), but the new page takes the place of this
+    /// one in the browser's history: for leaving a page that "back" shouldn't return to (a
+    /// message just deleted, a checkout once the order is placed).
+    pub fn replace_navigate(&mut self, to: impl Into<String>) {
+        self.nav = Some(Nav::ReplaceNavigate(to.into()));
+    }
+
+    /// Goes to another URL of this view, keeping its state: `handle_params` sees the new one.
+    /// It may be of any route this view has in the same `live_session`; to any other view, this
+    /// is a [`push_navigate`](LiveContext::push_navigate).
     pub fn push_patch(&mut self, to: impl Into<String>) {
         self.nav = Some(Nav::Patch(to.into()));
     }
@@ -263,7 +323,7 @@ impl<S> LiveContext<S> {
     /// that follows what is being done (a draft saved as it is typed, a filter as it is
     /// moved).
     pub fn replace_patch(&mut self, to: impl Into<String>) {
-        self.nav = Some(Nav::Replace(to.into()));
+        self.nav = Some(Nav::ReplacePatch(to.into()));
     }
 
     pub fn redirect(&mut self, to: impl Into<String>) {
@@ -275,8 +335,9 @@ impl<S> LiveContext<S> {
         self.nav.as_ref()
     }
 
-    /// A CSRF token for a plain HTTP form on this page, as its hidden
-    /// `_csrf_token` field; the route checks it with [`crate::csrf_valid`].
+    /// This page's CSRF token, which `<.form>` puts in the forms that post to plain HTTP
+    /// routes, as their hidden `_csrf_token` field; the route checks it with
+    /// [`crate::csrf_valid`].
     pub fn csrf_token(&self) -> &str {
         &self.csrf
     }
@@ -350,7 +411,9 @@ pub trait LiveView<S: Send + Sync + 'static>: Sized + Send + 'static {
     /// the HTTP render and again for the connected mount.
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal>;
 
-    /// After `mount`, and whenever the URL is patched.
+    /// After `mount`, and whenever the URL is patched, perhaps to another of this view's routes
+    /// ([`LiveContext::action`]). A patch runs neither `mount` nor the session's `on_mount`, so
+    /// whatever depends on the URL (whether they may see what it names, say) belongs here.
     async fn handle_params(&mut self, _ctx: &mut LiveContext<S>, _params: &Params) {}
 
     /// A `phx-click`, `phx-change`, `phx-submit` (and so on) event.
@@ -390,6 +453,8 @@ impl<S: Send + Sync + 'static, V: LiveView<S>> AnyView<S> for V {
 /// Mounts one kind of view.
 #[async_trait::async_trait]
 pub(crate) trait Factory<S: Send + Sync + 'static>: Send + Sync {
+    /// Which kind it is.
+    fn view(&self) -> TypeId;
     async fn mount(&self, ctx: &mut LiveContext<S>, params: &Params) -> Result<Box<dyn AnyView<S>>, Refusal>;
 }
 
@@ -397,6 +462,10 @@ pub(crate) struct ViewFactory<V>(pub std::marker::PhantomData<fn() -> V>);
 
 #[async_trait::async_trait]
 impl<S: Send + Sync + 'static, V: LiveView<S>> Factory<S> for ViewFactory<V> {
+    fn view(&self) -> TypeId {
+        TypeId::of::<V>()
+    }
+
     async fn mount(&self, ctx: &mut LiveContext<S>, params: &Params) -> Result<Box<dyn AnyView<S>>, Refusal> {
         Ok(Box::new(V::mount(ctx, params).await?))
     }

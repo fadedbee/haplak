@@ -41,7 +41,7 @@ fn skipped_fields_and_blobs_go_into_exports_only_for_a_backup_and_come_back_on_i
     let mut sql = Vec::new();
     haplak_export::snapshot(&db, &ExportOptions::new(Format::Postgres), &mut sql).unwrap();
     let sql = String::from_utf8(sql).unwrap();
-    assert!(!sql.contains("07000") && !sql.contains("\"phone\"") && sql.contains(&hex), "{sql}");
+    assert!(!sql.contains("07000 111222") && !sql.contains("\"phone\"") && sql.contains(&hex), "{sql}");
 
     // A backup: the phone, and the file copied beside the export.
     let mut opts = ExportOptions::new(Format::Postgres);
@@ -78,6 +78,37 @@ fn skipped_fields_and_blobs_go_into_exports_only_for_a_backup_and_come_back_on_i
     let other = open(&dir.join("c"), free_port(), with_docs());
     assert!(haplak_export::import_json(&other, &backup).is_err());
     other.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn only_its_owner_may_read_a_backup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("private");
+    let db = open(&dir, free_port(), with_docs());
+    let file = db.upload(&b"the file's content"[..]).unwrap();
+    db.write(move |tx| tx.insert(Doc { id: 1, file: file.clone() })).unwrap();
+    db.shutdown().unwrap();
+
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let (output, blobs) = (dir.join("b.jsonl"), dir.join("b.jsonl.blobs"));
+    let args = haplak_export::cli::ExportArgs { format: Format::Json, models: Vec::new(), since: None, backup: true, gzip: false, output: Some(output.clone()) };
+    let export = || haplak_export::cli::export(&args, &node_config(&dir, 1), &db_config(&dir), &with_docs()).unwrap();
+    export();
+    let blob = std::fs::read_dir(&blobs).unwrap().next().unwrap().unwrap().path();
+    assert_eq!((mode(&output), mode(&blobs), mode(&blob)), (0o600, 0o700, 0o600));
+
+    // Over an earlier one that anyone could read.
+    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).unwrap();
+    export();
+    assert_eq!((mode(&output), mode(&blobs)), (0o600, 0o700));
+    // A device stays as it is.
+    let null = std::path::Path::new("/dev/null");
+    let before = mode(null);
+    haplak_export::cli::export(&haplak_export::cli::ExportArgs { backup: false, output: Some(null.into()), ..args.clone() }, &node_config(&dir, 1), &db_config(&dir), &with_docs()).unwrap();
+    assert_eq!(mode(null), before);
     let _ = std::fs::remove_dir_all(dir);
 }
 

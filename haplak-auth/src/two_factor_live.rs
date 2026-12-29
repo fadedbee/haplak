@@ -6,7 +6,7 @@
 //! - [`TwoFactorLive`] (`/account/2fa`): turning it on (the password, then the QR code and a
 //!   first code, then the recovery codes, shown once), and off, and new recovery codes.
 
-use crate::auth::{HasAuth, Refused};
+use crate::auth::{HasAuth, Refused, page_user};
 use crate::pure::paths;
 use crate::pure::totp;
 use crate::live::form_with_problem;
@@ -16,7 +16,6 @@ use haplak_view::{Form, LiveContext, LiveView, Message, Params, Refusal, Rendere
 #[derive(Template)]
 #[template("login_code.heex")]
 pub struct LoginCodeLive {
-    csrf: String,
     form: Form,
 }
 
@@ -31,11 +30,11 @@ impl<S: HasAuth> LiveView<S> for LoginCodeLive {
         if params.value("problem") == "wrong" {
             form.set_problem(msg!("auth-code-wrong"));
         }
-        Ok(LoginCodeLive { csrf: ctx.csrf_token().to_string(), form })
+        Ok(LoginCodeLive { form })
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -75,8 +74,8 @@ impl TwoFactorLive {
 impl<S: HasAuth> LiveView<S> for TwoFactorLive {
     async fn mount(ctx: &mut LiveContext<S>, _params: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("auth-2fa-heading")));
+        let me = page_user(ctx).await?;
         let auth = ctx.state().auth();
-        let Some(me) = auth.user(ctx.session()).await else { return Err(Refusal::Redirect(paths::login())) };
         let row = auth.two_factor_of(me.id).filter(|t| t.confirmed);
         Ok(TwoFactorLive {
             on: row.is_some(),
@@ -141,6 +140,6 @@ impl<S: HasAuth> LiveView<S> for TwoFactorLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }

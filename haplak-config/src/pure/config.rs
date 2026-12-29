@@ -22,6 +22,50 @@ pub struct DevConfig {
     /// The address every node listens on.
     #[cfg_attr(feature = "cli", arg(long, default_value = "127.0.0.1"))]
     pub host: String,
+    /// Whether each node prints the whole text of the emails it sends, with their links, as
+    /// there is no mail server [default: true, if only this machine can reach `host`].
+    #[cfg_attr(feature = "cli", arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_mail_text: Option<bool>,
+    /// Whether admins must log in with a code from an app [default: as the app's code says].
+    /// It may be false only if only this machine can reach `host`.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "BOOL"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admins_need_2fa: Option<bool>,
+}
+
+impl DevConfig {
+    /// Refuses a cluster that can't work, or one that others can reach with a protection
+    /// switched off.
+    pub fn check(&self) -> Result<(), String> {
+        super::cluster::node_count_problem(self.nodes)?;
+        match switched_off(self.print_mail_text, self.admins_need_2fa) {
+            Some(setting) if !self.is_private() => Err(format!("{setting}: only for a cluster that no other machine can reach, and others can reach {}", self.host)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether only this machine can reach the nodes.
+    pub fn is_private(&self) -> bool {
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        host.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+    }
+
+    /// Whether the nodes print emails' text: as told, or if only this machine can reach them.
+    pub fn prints_mail_text(&self) -> bool {
+        self.print_mail_text.unwrap_or(self.is_private())
+    }
+}
+
+/// The first of the two protections that these settings switch off, as a flag.
+fn switched_off(print_mail_text: Option<bool>, admins_need_2fa: Option<bool>) -> Option<&'static str> {
+    if print_mail_text == Some(true) {
+        Some("--print-mail-text")
+    } else if admins_need_2fa == Some(false) {
+        Some("--admins-need-2fa false")
+    } else {
+        None
+    }
 }
 
 impl Default for DevConfig {
@@ -31,6 +75,8 @@ impl Default for DevConfig {
             base_port: 7400,
             http_base: 8080,
             host: "127.0.0.1".into(),
+            print_mail_text: None,
+            admins_need_2fa: None,
         }
     }
 }
@@ -117,6 +163,17 @@ pub struct DeployConfig {
     /// so a leaking staging build can't starve production on a shared host.
     #[cfg_attr(feature = "cli", arg(long, value_name = "SIZE", default_value = "1G"))]
     pub staging_memory_max: String,
+    /// Whether each node prints the whole text of the emails it sends, with their links, if
+    /// it has no mail server [default: false]. It may be true only if the zone begins
+    /// `staging-`.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub print_mail_text: Option<bool>,
+    /// Whether admins must log in with a code from an app [default: as the app's code says].
+    /// It may be false only if the zone begins `staging-`.
+    #[cfg_attr(feature = "cli", arg(long, value_name = "BOOL"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admins_need_2fa: Option<bool>,
 }
 
 impl Default for DeployConfig {
@@ -135,6 +192,8 @@ impl Default for DeployConfig {
             target: DEFAULT_TARGET.into(),
             host_targets: Vec::new(),
             staging_memory_max: "1G".into(),
+            print_mail_text: None,
+            admins_need_2fa: None,
         }
     }
 }
@@ -191,6 +250,14 @@ impl DeployConfig {
         if !crate::pure::route::valid_name(&self.zone) {
             return Err(format!(
                 "--zone {:?}: a domain, such as shop.example.com",
+                self.zone
+            ));
+        }
+        if let Some(setting) = switched_off(self.print_mail_text, self.admins_need_2fa)
+            && !is_staging(&self.zone)
+        {
+            return Err(format!(
+                "{setting}: only for a cluster whose zone begins {STAGING}, and {} doesn't",
                 self.zone
             ));
         }
@@ -291,9 +358,45 @@ pub fn staging_zone(production: &str) -> String {
     format!("{STAGING}{production}")
 }
 
+/// Whether `domain` is a staging cluster's: it begins `staging-`. That permits a protection to
+/// be switched off there; it never switches one off.
+pub fn is_staging(domain: &str) -> bool {
+    domain
+        .get(..STAGING.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(STAGING))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protections_are_switched_off_only_where_no_one_else_is() {
+        let dev = |host: &str, print, codes| DevConfig { host: host.into(), print_mail_text: print, admins_need_2fa: codes, ..DevConfig::default() };
+        for host in ["127.0.0.1", "127.0.0.2", "[::1]"] {
+            assert!(dev(host, None, None).prints_mail_text() && !dev(host, Some(false), None).prints_mail_text());
+            dev(host, Some(true), Some(false)).check().unwrap();
+        }
+        for host in ["0.0.0.0", "[::]", "192.168.1.2"] {
+            assert!(!dev(host, None, None).prints_mail_text());
+            dev(host, Some(false), Some(true)).check().unwrap();
+            assert!(dev(host, Some(true), None).check().unwrap_err().contains("--print-mail-text"));
+            assert!(dev(host, None, Some(false)).check().unwrap_err().contains("--admins-need-2fa"));
+        }
+
+        let deploy = |zone: &str, print, codes| {
+            DeployConfig { hosts: vec!["192.0.2.1".parse().unwrap()], zone: zone.into(), staging: true, acme: "staging".into(), agree_tos: true, print_mail_text: print, admins_need_2fa: codes, ..DeployConfig::default() }.check()
+        };
+        deploy("staging-shop.example", Some(true), Some(false)).unwrap();
+        // Neither the package nor Let's Encrypt's test server makes a zone a staging one.
+        for zone in ["shop.example", "shop.staging-x.example", "mystaging-shop.example", "staging.example"] {
+            deploy(zone, None, None).unwrap();
+            deploy(zone, Some(false), Some(true)).unwrap();
+            assert!(deploy(zone, Some(true), None).unwrap_err().contains(zone), "{zone}");
+            assert!(deploy(zone, None, Some(false)).unwrap_err().contains(zone), "{zone}");
+        }
+        assert!(is_staging("Staging-shop.example") && !is_staging("stag") && !is_staging("stagingé"));
+    }
 
     #[cfg(feature = "cli")]
     #[test]

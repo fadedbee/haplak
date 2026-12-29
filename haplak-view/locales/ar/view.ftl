@@ -31,6 +31,10 @@ view-reconnecting = جارٍ إعادة الاتصال…
 # drawn, with a button to reload it.
 view-updated = تم تحديث هذه الصفحة.
 view-reload = إعادة التحميل
+# Shown while a live page's server can't save changes, and no other server can take the page.
+view-limited = لا يمكن حفظ التغييرات الآن.
+# Shown while something clicked or sent has had no answer for a second.
+view-waiting = ما زلنا نحاول…
 
 view-upload-ready = جاهز
 view-upload-progress = { $percent }٪

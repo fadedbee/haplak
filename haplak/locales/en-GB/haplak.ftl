@@ -78,7 +78,6 @@ haplak-status-deadlines-more = { $n ->
     [one] And one more.
    *[other] And { $n } more.
  }
-haplak-status-forbidden = Only admins may see the cluster's status.
 haplak-size-bytes = { $n } bytes
 haplak-size-kb = { $n } KB
 haplak-size-mb = { $n } MB
@@ -113,7 +112,6 @@ haplak-data-secret = (secret)
 haplak-data-no-table = There is no table { $model }.
 haplak-data-no-row = There is no row { $key }.
 haplak-data-problem = That can't be shown: { $error }.
-haplak-data-forbidden = Only admins may look at the data.
 haplak-data-sums = Sums
 haplak-data-sum = Sum
 haplak-data-sum-group = Group
@@ -132,3 +130,7 @@ haplak-db-below-sum = There aren't enough: { $short ->
     [one] one more
    *[other] { $short } more
 } would be needed.
+haplak-db-above-sum = That's too many: { $over ->
+    [one] one more
+   *[other] { $over } more
+} than there can be.

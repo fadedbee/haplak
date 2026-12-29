@@ -27,6 +27,22 @@ pub struct MuxConfig {
     /// How long an app's DNS may take to answer a query over UDP.
     #[arg(long, value_name = "MS", default_value_t = 2000)]
     pub dns_timeout_ms: u64,
+    /// The most connections open at once. The next are closed. Each takes two open files, so
+    /// the service's LimitNOFILE must be over twice this.
+    #[arg(long, value_name = "N", default_value_t = 10_000)]
+    pub max_connections: usize,
+    /// The most connections open at once from one network: an IPv4 address, or an IPv6 /64.
+    #[arg(long, value_name = "N", default_value_t = 500)]
+    pub max_per_network: usize,
+    /// How long a connection may say nothing, either way, before it's closed. It must be longer
+    /// than an app's quietest connections stay quiet: 29 minutes, for a mail app waiting for new
+    /// mail.
+    #[arg(long, value_name = "MS", default_value_t = 3_600_000)]
+    pub idle_timeout_ms: u64,
+    /// The most DNS queries over UDP waiting for an app's answer at once. More are dropped, and
+    /// resolvers ask again.
+    #[arg(long, value_name = "N", default_value_t = 1000)]
+    pub max_dns_queries: usize,
     /// Where each app's `route.json` is: `<dir>/<package>/route.json`.
     #[arg(long, value_name = "DIR", default_value = "/etc/haplak")]
     pub routes_dir: PathBuf,
@@ -127,6 +143,7 @@ mod tests {
         assert_eq!(c.listen_ports.get(&25), Some(&"127.0.0.1:2525".parse().unwrap()), "kept beside the flags");
         let none = MuxConfig::from_matches(&dir.join("absent.json"), &Cli::command().get_matches_from(["mux"])).unwrap();
         assert_eq!(none, MuxConfig::default());
+        assert_eq!((none.max_connections, none.max_per_network, none.idle_timeout_ms, none.max_dns_queries), (10_000, 500, 3_600_000, 1000));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -160,21 +160,26 @@ browser post a form to yours, with their cookies. Two defences stop it here:
 - **The session cookie's `SameSite=Strict`,** which stops the browser sending it with a
   request that starts on another site. A forged form arrives without the customer's session,
   so it can't act on their basket, their orders or their account.
-- **Tokens.** Every page carries a token, signed with the cluster's secret, and every form
-  posts it back (`_csrf_token`). The routes refuse a form without a recent one, as you saw in
-  Chapter 6. The token shows that somebody was given one of the shop's pages lately, not who:
-  it isn't tied to a visitor, so another site could fetch a page for itself and copy the
-  token. It stops careless forgeries, and the cookie stops the rest.
+- **Tokens.** Every page carries a token, signed with the cluster's secret, and every
+  `<.form>` posts it back (`_csrf_token`). The routes refuse a form without a recent one, as
+  you saw in Chapter 6. The token shows that somebody was given one of the shop's pages
+  lately, not who: it isn't tied to a visitor, so another site could fetch a page for itself
+  and copy the token. It stops careless forgeries, and the cookie stops the rest.
 
 Live pages get a third: the WebSocket must come from a page on the same host (its `Origin`
 header), and carry a page's token, or haplak-view refuses it.
 
 ## Locking Out Password Guessers, and Rate Limits
 
-Someone trying passwords for `ann` meets two limits:
+Someone trying passwords for `ann` meets three limits:
 
-- **A lockout.** After five failed logins in a row from one network, that network is
-  locked out of logging in for an hour.
+- **A lockout.** After five failed logins from one network, that network is locked out of
+  logging in for an hour. Logging in forgives the failures against that account only, so
+  nobody can go on guessing at Ann's password by logging in to an account of their own in
+  between.
+- **A slower pace for strangers.** Someone with many networks to guess from gets twenty
+  failures in an hour. After that, a node looks at one login to Ann's account a minute from
+  networks that haven't logged in to it before. Ann isn't held up on a network she's used.
 - **Rate limits.** Logging in is limited to ten attempts a minute from a network,
   registering to five an hour, and the emails haplak-auth sends (for resets) to a couple an
   hour.
@@ -200,10 +205,17 @@ node learns of it, and every session carrying the old number is refused from the
 every node, without anyone having to find those sessions. Changing the password does the
 same, except for the session that changed it, which gets a new cookie.
 
+Pages that are already open don't escape it. The check runs as a page mounts, so each node
+also watches the users, as the catalogue watches its products (Chapter 4), and when someone's
+sessions end it closes the pages they have open there. A closed page connects again within a
+second or two, as any page does that has lost its node, so the check runs again, and sends it
+to log in. A page in a tab nobody is looking at does nothing more meanwhile, and goes there
+when it's next shown.
+
 ::: note
-A page that's already open when its session ends stays open until it's closed or reloaded:
-the check runs when a page mounts. Revoking pages that are already open is on haplak-view's
-list of things to do.
+"Log out", unlike "Log out everywhere", only forgets the session in that one browser: nothing
+is written, so no node hears of it. Other tabs already open in that browser stay as they are
+until they next load a page.
 :::
 
 The account page is for logged-in customers only, and a wrong password is turned away:

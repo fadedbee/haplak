@@ -6,12 +6,11 @@
 <section id="signups">
   <p :if={@open_signup}>{t("auth-signups-open")}</p>
   <p :if={!@open_signup}>{t("auth-signups-closed")}</p>
-  <form method="post" action={paths::users_signups()}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form action={paths::users_signups()}>
     <input type="hidden" name="open" value={if @open_signup { "false" } else { "true" }}>
     <button :if={@open_signup}>{t("auth-close-signups")}</button>
     <button :if={!@open_signup}>{t("auth-open-signups")}</button>
-  </form>
+  </.form>
 </section>
 <h2>{t("auth-users-heading")}</h2>
 <ul class="users">
@@ -21,8 +20,7 @@
     <span :if={u.disabled} class="tag">{t("auth-user-disabled")}</span>
     <span :if={u.two_factor} class="tag">{t("auth-user-2fa")}</span>
     <span :if={u.registered_by.is_some()} class="muted">{t("auth-user-registered-by", by = u.registered_by.as_deref().unwrap_or(""))}</span>
-    <form :if={!u.me} method="post" action={paths::users_update()} class="actions">
-      <input type="hidden" name="_csrf_token" value={&@csrf}>
+    <.form :if={!u.me} action={paths::users_update()} class="actions">
       <input type="hidden" name="user" value={u.id.to_string()}>
       <button :if={!u.disabled} name="action" value="disable">{t("auth-disable")}</button>
       <button :if={u.disabled} name="action" value="enable">{t("auth-enable")}</button>
@@ -31,6 +29,6 @@
       <button :if={u.two_factor} name="action" value="remove-2fa">{t("auth-remove-2fa")}</button>
       <button :if={@links} type="button" phx-click="password-link" phx-value-user={u.id.to_string()}>{t("auth-password-link")}</button>
       <button :if={!@links} type="button" phx-click="new-password" phx-value-user={u.id.to_string()}>{t("auth-new-password")}</button>
-    </form>
+    </.form>
   </li>
 </ul>

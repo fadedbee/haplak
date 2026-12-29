@@ -7,14 +7,18 @@
 
 use crate::pure::budget::Budget;
 use crate::pure::checks::{check_password, parse_email, parse_username};
-use crate::pure::lockout::Lockout;
+use crate::pure::lockout::{Account, Lockout, Wait};
 use crate::pure::models::{AuthSettings, InviteUsed, PasswordLink, PasswordLinkIndex, Recovery, SETTINGS_ID, TwoFactor, User, UserIndex};
 use crate::pure::paths;
-use crate::hash::{hash_password, verify_password};
+use crate::hash::{Checked, Hasher};
+use crate::journal::{Event, Journal};
 use haplak_db::{ClusterTime, Committed, Database, Error, Freshness, Id, Model, Ref, Tx};
 use haplak_view::pure::token::Signer;
-use haplak_view::{I18n, Message, Network, Rate, Refusal, Session, SessionCookie, msg};
+use haplak_view::{I18n, LiveContext, Message, Network, Rate, Refusal, Session, SessionCookie, msg};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +33,8 @@ pub const GEN_KEY: &str = "gen";
 /// afresh, or restored from an older backup, gives them out again, and a session from before
 /// must not log its holder in as whoever has the id now.
 pub const REGISTERED_KEY: &str = "reg";
+/// The id of the first user to register.
+const FIRST_ID: u64 = 1;
 /// A login waiting for its second factor: the user's id, and when their password was
 /// checked (ms). Not a login: no page counts it as one.
 pub const PENDING_KEY: &str = "pending";
@@ -39,7 +45,7 @@ pub const PENDING: Duration = Duration::from_secs(5 * 60);
 
 /// Whether `session`, which carries `user`'s id, is theirs and hasn't been ended (see
 /// [`User::accepts`]). One that doesn't say when its user registered is refused.
-fn accepts(user: &User, session: &Session) -> bool {
+pub(crate) fn accepts(user: &User, session: &Session) -> bool {
     let number = |key| session.get(key).and_then(|v| v.parse::<u64>().ok());
     number(REGISTERED_KEY).is_some_and(|registered| user.accepts(ClusterTime::from_unix_ms(registered), number(GEN_KEY).unwrap_or(0)))
 }
@@ -114,8 +120,9 @@ pub struct AuthConfig {
     /// Everyone who registers themselves or through an invitation, across the whole cluster
     /// (default 25 at once, then 100 a day).
     pub signup_budget: Budget,
-    /// The site's address, for links sent by email (`https://example.com`); without it, the
-    /// request's `Host`, over `http`.
+    /// The site's address (`https://example.com`), for the links that emails and invitations
+    /// hold. Without it, only someone using the node's own machine (at `localhost`, say) can have
+    /// one made: anyone else is told that links can't be sent.
     pub base_url: Option<String>,
     /// The site's name, in emails and authenticator apps (default `Haplak`).
     pub app_name: String,
@@ -129,10 +136,15 @@ pub struct AuthConfig {
     pub login_rates: Vec<Rate>,
     /// `POST /register`, per client network, on each node (default 5 an hour).
     pub register_rates: Vec<Rate>,
-    /// Failed logins in a row from one network before it is locked out (default 5), and for
-    /// how long, in ms (default an hour).
+    /// Failed logins from one network before it is locked out (default 5), and for how long, in
+    /// ms (default an hour). Logging in forgives those against that account, and no others; the
+    /// rest are forgotten after as long without another.
     pub lockout_failures: u32,
     pub lockout_ms: u64,
+    /// Failed logins to one account within an hour, from networks that haven't logged in to it
+    /// before, until only one a minute from such networks is looked at (default 20). Its owner
+    /// can go on logging in from a network they've used.
+    pub account_failures: u32,
 }
 
 impl Default for AuthConfig {
@@ -157,6 +169,7 @@ impl Default for AuthConfig {
             register_rates: vec![Rate::per_hour(5)],
             lockout_failures: 5,
             lockout_ms: 3_600_000,
+            account_failures: 20,
         }
     }
 }
@@ -171,8 +184,12 @@ pub struct Auth {
     pub(crate) signer: Signer,
     pub config: AuthConfig,
     pub(crate) lockout: Mutex<Lockout>,
+    pub(crate) hasher: Hasher,
+    pub(crate) journal: Journal,
     /// The messages emails are written in, once [`Auth::with_mail`] turns email on.
     pub(crate) mail: Option<Arc<I18n>>,
+    /// Whether the users are watched yet, to close the pages of those who lose their access.
+    following: AtomicBool,
 }
 
 /// An app's state holds an [`Auth`]: the pages and routes reach it through this.
@@ -188,7 +205,8 @@ pub enum Login {
     NeedsCode(Box<User>),
     /// The wrong identifier or password (the page never says which).
     Wrong,
-    /// Refused without checking: the client's network is locked out.
+    /// Refused without checking: the client's network is locked out, or the account is being
+    /// guessed at from many.
     LockedOut,
     /// The password is right, but the account has been disabled.
     Disabled,
@@ -206,7 +224,8 @@ pub enum Refused {
     Closed,
     /// The current password (or code) is wrong (or was changed meanwhile).
     Wrong,
-    /// Refused without checking: the client's network is locked out.
+    /// Refused without checking: the client's network is locked out, or the account is being
+    /// guessed at from many.
     LockedOut,
     /// Too many people have registered across the cluster lately (the sign-up budget).
     Busy,
@@ -307,8 +326,8 @@ pub fn remove_user(tx: &mut Tx, id: u64) -> Result<Option<User>, Error> {
 impl Auth {
     /// `secret` must be the one the app gives `Live::new` (the CSRF tokens' key).
     pub fn new(db: Arc<Database>, sessions: SessionCookie, secret: &[u8], config: AuthConfig) -> Auth {
-        let lockout = Mutex::new(Lockout::new(config.lockout_failures, Duration::from_millis(config.lockout_ms)));
-        Auth { db, sessions, secret: secret.to_vec(), signer: Signer::new(secret), config, lockout, mail: None }
+        let lockout = Mutex::new(Lockout::new(config.lockout_failures, Duration::from_millis(config.lockout_ms), config.account_failures));
+        Auth { db, sessions, secret: secret.to_vec(), signer: Signer::new(secret), config, lockout, hasher: Hasher::new(), journal: Journal::default(), mail: None, following: AtomicBool::new(false) }
     }
 
     /// Turns on email addresses and password resets, whose emails are written with `i18n`
@@ -324,11 +343,17 @@ impl Auth {
         self.mail.is_some()
     }
 
-    /// What an app does once its database is open, on every node: checks the config, refuses
+    /// What an app does once its database is open, on every node: has the open pages of whoever
+    /// loses their access closed from then on (their sessions ended, or they've stopped being an
+    /// admin; see [`haplak_view::OpenPages::close_where`]), checks the config, refuses
     /// a database made before user ids, finishes migrating the used invitations, then
     /// registers the first user if there is none ([`Auth::ensure_first_user`]), returning
     /// their password if this node did.
     pub async fn start(&self) -> Result<Option<String>, Error> {
+        // First, as the rest may wait for a majority.
+        if !self.following.swap(true, Ordering::SeqCst) {
+            crate::open_pages::follow(&self.db, self.sessions.pages().clone())?;
+        }
         if self.config.login_with != LoginWith::Username && !self.mail_enabled() {
             return Err(Error::Invalid("AuthConfig::login_with needs email: call Auth::with_mail".into()));
         }
@@ -381,52 +406,126 @@ impl Auth {
     /// does not exist. A user with a second factor is [`Login::NeedsCode`].
     pub async fn attempt_login(&self, client: Option<IpAddr>, identifier: &str, password: &str) -> Result<Login, Error> {
         let net = client.map(Network::of);
-        if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
-        {
+        let mut user = self.named(identifier, Freshness::Local).await?;
+        let account = |user: &Option<User>| Account::of(user.as_ref().map(|u| u.id), identifier);
+        if self.refuses(net, account(&user)) {
             return Ok(Login::LockedOut);
         }
-        let mut checked = None;
-        for freshness in [Freshness::Local, Freshness::Latest] {
-            let user = self.named(identifier, freshness).await?;
-            if user == checked {
-                continue; // the same row: the same answer
-            }
-            if let Some(u) = &user
-                && verify(password, &u.password_hash).await
-            {
-                if let Some(n) = net {
-                    self.lockout.lock().unwrap().succeeded(n);
-                }
-                if u.disabled {
-                    return Ok(Login::Disabled);
-                }
-                if self.has_two_factor(u.id).await? {
-                    return Ok(if cfg!(feature = "totp") { Login::NeedsCode(Box::new(u.clone())) } else { Login::CodeUnavailable });
-                }
-                return Ok(Login::Ok(Box::new(u.clone())));
-            }
-            checked = user;
+        let mut latest = user.is_none();
+        if latest {
+            user = self.named(identifier, Freshness::Latest).await?;
         }
-        self.failed(net)
+        let mut admitted = false;
+        loop {
+            match self.check(net, account(&user), &mut admitted, password, user.as_ref()).await? {
+                Checked::Refused => return Ok(Login::LockedOut),
+                Checked::Right => break,
+                Checked::Wrong => {
+                    let now = if latest { None } else { Some(self.named(identifier, Freshness::Latest).await?) };
+                    match now.filter(|now| *now != user) {
+                        Some(now) => (user, latest) = (now, true),
+                        None => return Ok(if self.failed(net, account(&user)) { Login::LockedOut } else { Login::Wrong }),
+                    }
+                }
+            }
+        }
+        let Some(u) = user else { return Ok(Login::Wrong) }; // (nobody's password is never right)
+        if u.disabled {
+            return Ok(Login::Disabled);
+        }
+        if self.has_two_factor(u.id).await? {
+            if !cfg!(feature = "totp") {
+                return Ok(Login::CodeUnavailable);
+            }
+            // Not in yet, so its failures aren't forgiven until the code is right too.
+            if let Some(n) = net {
+                self.lockout.lock().unwrap().recognise(n, Account::User(u.id), self.db.now());
+            }
+            return Ok(Login::NeedsCode(Box::new(u)));
+        }
+        self.succeeded(net, u.id);
+        Ok(Login::Ok(Box::new(u)))
     }
 
-    /// Whether failed logins from `client`'s network have locked it out, for an app that checks
-    /// passwords of its own (a protocol's, say): it should refuse without looking, and tell
-    /// [`Auth::note_login`] how each attempt went.
-    pub fn locked_out(&self, client: IpAddr) -> bool {
-        self.lockout.lock().unwrap().locked(Network::of(client), self.db.now()).is_some()
+    /// Whether an attempt to log in to `account` from `net` is refused unseen.
+    fn refuses(&self, net: Option<Network>, account: Account) -> bool {
+        let wait = net.and_then(|n| self.lockout.lock().unwrap().refuses(n, account, self.db.now()));
+        self.waits(wait, account)
     }
 
-    /// Counts an attempt to log in that the app itself checked, with those on the login page.
-    /// Whether the network is now locked out.
-    pub fn note_login(&self, client: IpAddr, succeeded: bool) -> bool {
-        let (net, mut lockout) = (Network::of(client), self.lockout.lock().unwrap());
+    fn waits(&self, wait: Option<Wait>, account: Account) -> bool {
+        if wait == Some(Wait::Account) {
+            self.tell(Event::AccountGuessedAt(account));
+        }
+        wait.is_some()
+    }
+
+    /// Whether `password` is `user`'s, for an attempt to log in to `account` from `net`: refused
+    /// unseen if either has had too many failures, unless this attempt was `admitted` before.
+    async fn check(&self, net: Option<Network>, account: Account, admitted: &mut bool, password: &str, user: Option<&User>) -> Result<Checked, Error> {
+        if !*admitted && self.refuses(net, account) {
+            return Ok(Checked::Refused);
+        }
+        let admit = || {
+            if !*admitted {
+                let wait = net.and_then(|n| self.lockout.lock().unwrap().admit(n, account, self.db.now()).err());
+                *admitted = !self.waits(wait, account);
+            }
+            *admitted
+        };
+        let checked = self.hasher.check(password, user.map(|u| u.password_hash.as_str()), admit).await;
+        if matches!(checked, Err(Error::Refused(_))) {
+            self.tell(Event::TooBusy);
+        }
+        checked
+    }
+
+    /// Whether an attempt from `client` to log in to `account` (a username or an address) should
+    /// be refused without looking, for an app that checks passwords of its own (a protocol's,
+    /// say): its network is locked out, or the account is being guessed at from many networks. If
+    /// not, the app looks, and tells [`Auth::note_login`] how the attempt went.
+    pub fn locked_out(&self, client: IpAddr, account: &str) -> bool {
+        self.refuses(Some(Network::of(client)), self.account(account))
+    }
+
+    /// Counts an attempt to log in to `account` that the app itself checked, with those on the
+    /// login page. Whether the network is now locked out.
+    pub fn note_login(&self, client: IpAddr, account: &str, succeeded: bool) -> bool {
+        let (net, account) = (Network::of(client), self.account(account));
         if succeeded {
-            lockout.succeeded(net);
+            self.lockout.lock().unwrap().succeeded(net, account, self.db.now());
             return false;
         }
-        lockout.failed(net, self.db.now()).is_some()
+        self.failed(Some(net), account)
+    }
+
+    /// The account that `typed` names, as this node knows.
+    fn account(&self, typed: &str) -> Account {
+        let user = match parse_email(typed) {
+            Ok(address) => self.db.read(Freshness::Local, move |tx| tx.get_by(UserIndex::email, &address)),
+            Err(_) => match parse_username(typed) {
+                Ok(name) => self.db.read(Freshness::Local, move |tx| tx.get_by(UserIndex::username, &name)),
+                Err(_) => Ok(None),
+            },
+        };
+        Account::of(user.ok().flatten().map(|u: User| u.id), typed)
+    }
+
+    /// User `id` has logged in from `net`, or otherwise shown who they are: that network's
+    /// failures against them are forgiven, and it's one they're known to use.
+    pub(crate) fn succeeded(&self, net: Option<Network>, id: u64) {
+        if let Some(n) = net {
+            self.lockout.lock().unwrap().succeeded(n, Account::User(id), self.db.now());
+        }
+    }
+
+    /// Counts a failed attempt. Whether the network is now locked out.
+    pub(crate) fn failed(&self, net: Option<Network>, account: Account) -> bool {
+        let locked = net.is_some_and(|n| self.lockout.lock().unwrap().failed(n, account, self.db.now()));
+        if locked {
+            self.tell(Event::NetworkLockedOut);
+        }
+        locked
     }
 
     /// Whether user `id` logs in with a code (a confirmed two-factor login), as the cluster
@@ -446,15 +545,6 @@ impl Auth {
         !self.db.read(Freshness::Local, move |tx| tx.get::<TwoFactor, _>(&Id::<User>::new(id))).ok().flatten().is_some_and(|t| t.confirmed)
     }
 
-    pub(crate) fn failed(&self, net: Option<Network>) -> Result<Login, Error> {
-        if let Some(n) = net
-            && self.lockout.lock().unwrap().failed(n, self.db.now()).is_some()
-        {
-            return Ok(Login::LockedOut);
-        }
-        Ok(Login::Wrong)
-    }
-
     /// A new user from what was typed, as the login mode asks, checked, with the password
     /// hashed (slow, and salted at random, so done before the write, whose closure may run
     /// more than once). No id yet.
@@ -464,7 +554,7 @@ impl Auth {
         if r.password != r.confirm {
             return Err(Refused::Invalid(msg!("auth-passwords-differ")));
         }
-        user.password_hash = hash(&r.password).await?;
+        user.password_hash = self.hash(&r.password).await?;
         Ok(user)
     }
 
@@ -544,26 +634,12 @@ impl Auth {
     /// (the caller gives this one a new cookie, for the returned row). A wrong current
     /// password counts as a failed login, towards the lockout.
     pub async fn change_password(&self, client: Option<IpAddr>, id: u64, current: &str, password: &str, confirm: &str) -> Result<Committed<User>, Refused> {
-        let net = client.map(Network::of);
-        if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
-        {
-            return Err(Refused::LockedOut);
-        }
         check_password(password).map_err(Refused::Invalid)?;
         if password != confirm {
             return Err(Refused::Invalid(msg!("auth-passwords-differ")));
         }
-        // The latest row: a password changed a moment ago on another node is the current one.
-        let user = self.find(id, Freshness::Latest).await.map_err(Refused::Unavailable)?;
-        let Some(user) = user else { return Err(Refused::Wrong) };
-        if !verify(current, &user.password_hash).await {
-            return match self.failed(net) {
-                Ok(Login::LockedOut) => Err(Refused::LockedOut),
-                _ => Err(Refused::Wrong),
-            };
-        }
-        let new_hash = hash(password).await?;
+        let user = self.confirmed(client, id, current).await?;
+        let new_hash = self.hash(password).await?;
         let checked = user.password_hash.clone();
         let written = self
             .db
@@ -584,25 +660,32 @@ impl Auth {
     /// Checks `id`'s password, as a login does (counted towards the lockout), without
     /// logging in: for pages that ask for it again.
     pub async fn check_password(&self, client: Option<IpAddr>, id: u64, password: &str) -> Result<(), Refused> {
-        let net = client.map(Network::of);
-        if let Some(n) = net
-            && self.lockout.lock().unwrap().locked(n, self.db.now()).is_some()
-        {
-            return Err(Refused::LockedOut);
-        }
-        let user = self.find(id, Freshness::Latest).await.map_err(Refused::Unavailable)?;
-        match user {
-            Some(u) if !u.disabled && verify(password, &u.password_hash).await => {
-                if let Some(n) = net {
-                    self.lockout.lock().unwrap().succeeded(n);
-                }
-                Ok(())
+        self.confirmed(client, id, password).await.map(|_| ())
+    }
+
+    /// User `id`, if `password` is theirs: see [`Auth::check_password`].
+    async fn confirmed(&self, client: Option<IpAddr>, id: u64, password: &str) -> Result<User, Refused> {
+        let (net, account) = (client.map(Network::of), Account::User(id));
+        // The latest row: a password changed a moment ago on another node is the current one.
+        let user = self.find(id, Freshness::Latest).await.map_err(Refused::Unavailable)?.filter(|u| !u.disabled);
+        let checked = self.check(net, account, &mut false, password, user.as_ref()).await.map_err(Refused::Unavailable)?;
+        match (checked, user) {
+            (Checked::Right, Some(user)) => {
+                self.succeeded(net, id);
+                Ok(user)
             }
-            _ => match self.failed(net) {
-                Ok(Login::LockedOut) => Err(Refused::LockedOut),
-                _ => Err(Refused::Wrong),
-            },
+            (Checked::Refused, _) => Err(Refused::LockedOut),
+            _ => Err(if self.failed(net, account) { Refused::LockedOut } else { Refused::Wrong }),
         }
+    }
+
+    /// An argon2id hash of `password`, once it's this one's turn.
+    pub(crate) async fn hash(&self, password: &str) -> Result<String, Refused> {
+        let hashed = self.hasher.hash(password).await;
+        if matches!(hashed, Err(Error::Refused(_))) {
+            self.tell(Event::TooBusy);
+        }
+        hashed.map_err(Refused::Unavailable)
     }
 
     /// Ends every session of user `id`'s, on every node, this one included ("log out
@@ -673,20 +756,56 @@ impl Auth {
 
     /// The session's user, unless this node knows that the session has been ended
     /// (`end_sessions`, or a new password). A local read, so it is quick, and it can be
-    /// called from haplak-view's synchronous hooks and layouts; a node that has not yet applied
-    /// the change goes on accepting the session until it does (milliseconds, usually).
+    /// called from a layout, which is synchronous; a node that has not yet applied
+    /// the change goes on accepting the session until it does (milliseconds, usually). So it
+    /// does for a user it doesn't have yet, unless the session is from another database.
     pub fn signed_in(&self, session: &Session) -> Option<Id<User>> {
         let id = Self::session_user(session)?;
         match self.local(id) {
             Some(u) if !accepts(&u, session) => None,
+            None if self.issued_elsewhere(id, session) => None,
             _ => Some(Id::new(id)),
         }
+    }
+
+    /// Whether this node can tell that `session`, for user `id`, was issued from a database
+    /// since wiped (as `./run.sh --fresh` does, keeping the secret) or replaced by a backup:
+    /// its user will never turn up here, so there's no point in waiting for them.
+    fn issued_elsewhere(&self, id: u64, session: &Session) -> bool {
+        let registered = session.get(REGISTERED_KEY).and_then(|v| v.parse().ok()).map(ClusterTime::from_unix_ms);
+        registered.is_some_and(|at| [FIRST_ID, id].into_iter().filter_map(|known| self.local(known)).any(|u| u.rules_out(id, at)))
     }
 
     /// The session's user, as this node's copy has them (`None` if it has no copy yet, or the
     /// session has been ended): quick and synchronous, for layouts deciding what to show.
     pub fn current(&self, session: &Session) -> Option<User> {
         self.local(Self::session_user(session)?).filter(|u| accepts(u, session))
+    }
+
+    /// Whether a request, by its `headers`, is from an admin who may use what is for admins: as
+    /// [`require_admin`] checks for live pages, for any other route. If not, the response to
+    /// send instead: a redirect to log in, or to set up logging in with a code, or a 403.
+    ///
+    /// ```ignore
+    /// let guard: haplak::export::web::Guard = Arc::new(move |parts| auth.check_admin(&parts.headers));
+    /// ```
+    #[allow(clippy::result_large_err)] // it's the response to send
+    pub fn check_admin(&self, headers: &HeaderMap) -> Result<(), Response> {
+        match self.admits(self.current(&self.sessions.read(headers)).as_ref()) {
+            Admits::Yes => Ok(()),
+            Admits::Elsewhere(page) => Err(Redirect::to(&page).into_response()),
+            Admits::No => Err(StatusCode::FORBIDDEN.into_response()),
+        }
+    }
+
+    /// The one rule for who may use what is for admins.
+    fn admits(&self, user: Option<&User>) -> Admits {
+        match user {
+            None => Admits::Elsewhere(paths::login()),
+            Some(user) if !user.admin => Admits::No,
+            Some(user) if self.needs_two_factor(user) => Admits::Elsewhere(paths::two_factor()),
+            Some(_) => Admits::Yes,
+        }
     }
 
     fn local(&self, id: u64) -> Option<User> {
@@ -700,11 +819,18 @@ impl Auth {
 
     /// The logged-in user, if the session has one: read on this node once it has applied
     /// as far as the session has seen, so a user registered on another node is found.
-    /// `None` if the session has been ended.
+    /// `None` if the session has been ended, or is from another database (then without
+    /// waiting, as that one may have gone much further than this).
     pub async fn user(&self, session: &Session) -> Option<User> {
-        let id = Self::session_user(session)?;
+        self.read_user(session).await.ok().flatten()
+    }
+
+    /// As [`Auth::user`], saying when the user couldn't be read (this node is too far behind).
+    async fn read_user(&self, session: &Session) -> Result<Option<User>, Error> {
+        let Some(id) = Self::session_user(session) else { return Ok(None) };
         let at = session.get(AT_KEY).and_then(|a| a.parse().ok()).unwrap_or(0);
-        self.find(id, Freshness::AtLeast(at)).await.ok().flatten().filter(|u| accepts(u, session))
+        let freshness = if self.issued_elsewhere(id, session) { Freshness::Local } else { Freshness::AtLeast(at) };
+        Ok(self.find(id, freshness).await?.filter(|u| accepts(u, session)))
     }
 
     pub(crate) fn csrf_valid(&self, token: &str) -> bool {
@@ -712,29 +838,70 @@ impl Auth {
     }
 }
 
-/// An argon2id hash of `password`, on the blocking pool (it is slow by design).
-pub(crate) async fn hash(password: &str) -> Result<String, Refused> {
-    let pw = password.to_string();
-    tokio::task::spawn_blocking(move || hash_password(&pw))
-        .await
-        .map_err(|e| Refused::Unavailable(Error::Stopped(e.to_string())))?
-        .map_err(|e| Refused::Unavailable(Error::Encode(e)))
+/// An `on_mount` for pages anyone may see: keeps the logged-in user, if there is one, for the
+/// view and the layout to have from `ctx.get::<User>()`. They're as they were when the page
+/// mounted: a new name shows on the next page. (Losing their access closes the page: see
+/// [`Auth::start`].)
+pub async fn load_user<S: HasAuth>(ctx: &mut LiveContext<S>) -> Result<(), Refusal> {
+    // A node too far behind to be sure shows the user as it has them, if it does.
+    let _ = keep_user(ctx).await;
+    Ok(())
 }
 
-pub(crate) async fn verify(password: &str, hash: &str) -> bool {
-    let (p, h) = (password.to_string(), hash.to_string());
-    tokio::task::spawn_blocking(move || verify_password(&p, &h)).await.unwrap_or(false)
-}
-
-/// An `on_mount` check for pages only a logged-in user may see: without a session, or with
-/// one that has been ended, the page refuses, redirecting to `/login`. (It runs whenever a
-/// page mounts, over HTTP or the WebSocket, so an ended session is refused on its next
-/// page; one already open stays until then.)
-pub fn require_user<S: HasAuth>(session: &Session, state: &S) -> Result<(), Refusal> {
-    match state.auth().signed_in(session) {
+/// An `on_mount` for pages only a logged-in user may see: keeps the user, as [`load_user`]
+/// does; without a session, or with one that has been ended, the page refuses, redirecting to
+/// `/login`. An app's own check (for admins, say) calls it first, then looks at the user.
+pub async fn require_user<S: HasAuth>(ctx: &mut LiveContext<S>) -> Result<(), Refusal> {
+    // Not sent to log in by a node that can't tell who they are.
+    keep_user(ctx).await.map_err(|_| Refusal::unavailable(msg!("auth-unavailable")))?;
+    match ctx.get::<User>() {
         Some(_) => Ok(()),
         None => Err(Refusal::Redirect(paths::login())),
     }
+}
+
+/// An `on_mount` for pages only an admin may see: as [`require_user`]; then anyone who isn't an
+/// admin is refused, and an admin who must log in with a code, but doesn't yet, is sent to set
+/// that up ([`AuthConfig::admins_need_2fa`]). For a route that isn't a live page, see
+/// [`Auth::check_admin`].
+pub async fn require_admin<S: HasAuth>(ctx: &mut LiveContext<S>) -> Result<(), Refusal> {
+    let me = page_user(ctx).await?;
+    match ctx.state().auth().admits(Some(&me)) {
+        Admits::Yes => Ok(()),
+        Admits::Elsewhere(page) => Err(Refusal::Redirect(page)),
+        Admits::No => Err(Refusal::Status(403, msg!("auth-forbidden"))),
+    }
+}
+
+/// Whether someone may use what is for admins.
+enum Admits {
+    Yes,
+    /// Not until they have been to this page.
+    Elsewhere(String),
+    No,
+}
+
+/// Keeps the session's user on the page, unless it has them already. An error: this node can't
+/// say who they are.
+async fn keep_user<S: HasAuth>(ctx: &mut LiveContext<S>) -> Result<(), Error> {
+    if ctx.get::<User>().is_some() {
+        return Ok(());
+    }
+    let auth = ctx.state().auth();
+    let user = match auth.read_user(ctx.session()).await {
+        Ok(user) => user,
+        Err(e) => Some(auth.current(ctx.session()).ok_or(e)?),
+    };
+    if let Some(user) = user {
+        ctx.put(user);
+    }
+    Ok(())
+}
+
+/// The user a page is for, whether or not the app's `on_mount` has kept them.
+pub(crate) async fn page_user<S: HasAuth>(ctx: &mut LiveContext<S>) -> Result<User, Refusal> {
+    require_user(ctx).await?;
+    ctx.get::<User>().cloned().ok_or_else(|| Refusal::Redirect(paths::login()))
 }
 
 /// Who a session belongs to, for haplak-view's error reports and rate limits (`Live::who`):

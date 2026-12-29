@@ -4,7 +4,7 @@
 
 mod common;
 
-use haplak_auth::AuthConfig;
+use haplak_auth::{AuthConfig, LoginWith};
 use haplak_mail::Memory;
 use common::*;
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ async fn an_address_is_confirmed_and_a_reset_works_once() {
     // Set on n0: a confirmation goes to it, in the page's language.
     let r = post_with(n[0], &ann, "/account/email", &[("email", "not an address")]).await;
     assert_eq!(r.location(), Some("/account?problem=email"));
-    let r = post_with(n[0], &ann, "/account/email", &[("email", "Ann@Example.com")]).await;
+    let r = post_with(n[0], &ann, "/account/email", &[("email", "Ann@Example.com"), ("current", "first horse")]).await;
     assert_eq!(r.location(), Some("/account?done=email-sent"), "{}", r.body);
     let (mail, confirm) = link_in_mail(&memory, 0).await;
     assert_eq!((mail.to.as_str(), mail.subject.as_str()), ("ann@example.com", "Confirm your email address for Haplak"), "in lower case");
@@ -62,7 +62,7 @@ async fn an_address_is_confirmed_and_a_reset_works_once() {
     // The address is unique, whatever its case.
     let r = post(n[1], "/register", &[("username", "bob"), ("password", "first horse"), ("confirm", "first horse")]).await;
     let bob = session_cookie(&r);
-    assert_eq!(post_with(n[1], &bob, "/account/email", &[("email", "ann@example.COM")]).await.location(), Some("/account?problem=in-use"));
+    assert_eq!(post_with(n[1], &bob, "/account/email", &[("email", "ann@example.COM"), ("current", "first horse")]).await.location(), Some("/account?problem=in-use"));
 
     // A reset, asked for by address on n1; nobody's gets none, and the page says the same.
     assert_eq!(post(n[1], "/forgot", &[("who", "nobody")]).await.location(), Some("/forgot?done=sent"));
@@ -87,14 +87,135 @@ async fn an_address_is_confirmed_and_a_reset_works_once() {
 
     // Removed: the address is gone from every node.
     let ann = session_cookie(&post(n[1], "/login", &[("username", "ann"), ("password", "second horse")]).await);
-    assert_eq!(post_with(n[1], &ann, "/account/email/remove", &[]).await.location(), Some("/account?done=email-removed"));
+    assert_eq!(post_with(n[1], &ann, "/account/email/remove", &[("current", "second horse")]).await.location(), Some("/account?done=email-removed"));
     for a in &apps {
         let user = a.auth.db.read(haplak_db::Freshness::Latest, |tx| tx.get_by(haplak_auth::pure::models::UserIndex::username, "ann")).unwrap().unwrap();
         assert_eq!(user.email, None);
     }
     // Now bob may have it.
-    assert_eq!(post_with(n[1], &bob, "/account/email", &[("email", "ann@example.com")]).await.location(), Some("/account?done=email-sent"));
+    assert_eq!(post_with(n[1], &bob, "/account/email", &[("email", "ann@example.com"), ("current", "first horse")]).await.location(), Some("/account?done=email-sent"));
 
+    workers.into_iter().for_each(haplak_mail::Deliverer::stop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// As many emails, and tries, as a test needs.
+fn unhurried() -> AuthConfig {
+    let often = vec![haplak_view::Rate::per_minute(600)];
+    AuthConfig { first_user: None, email_rates: often.clone(), login_rates: often.clone(), register_rates: often, ..AuthConfig::default() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_an_address_takes_the_password_and_tells_the_old_one() {
+    let memory = Memory::default();
+    let (dir, n, _apps, workers) = cluster_mail("email-change", AuthConfig { lockout_failures: 3, ..unhurried() }, Some(memory.clone())).await;
+    let ann = session_cookie(&post(n[0], "/register", &[("username", "ann"), ("password", "first horse"), ("confirm", "first horse")]).await);
+    let account = async |node: usize| http(n[node], "GET", "/account", Some(&ann), &[]).await.unwrap().body;
+    let set = async |address: &str, password: &str| {
+        let r = post_with(n[0], &ann, "/account/email", &[("email", address), ("current", password)]).await;
+        r.location().unwrap().to_string()
+    };
+    // Each form asks for it.
+    assert_eq!(account(0).await.matches("name=\"current\"").count(), 2, "the password's, and the address's");
+
+    assert_eq!(set("one@example.com", "first horse").await, "/account?done=email-sent");
+    let (_, confirm) = link_in_mail(&memory, 0).await;
+    assert_eq!(account(0).await.matches("name=\"current\"").count(), 3, "and the one that removes it");
+    // Replaced before it was confirmed: nobody is told.
+    assert_eq!(set("two@example.com", "first horse").await, "/account?done=email-sent");
+    let (mail, confirm_two) = link_in_mail(&memory, 1).await;
+    assert_eq!(mail.to, "two@example.com");
+    assert!(post(n[1], "/confirm-email", &[("token", &token_of(&confirm))]).await.location().unwrap().ends_with("problem=changed"));
+    assert_eq!(post(n[1], "/confirm-email", &[("token", &token_of(&confirm_two))]).await.location(), Some("/confirm-email?done=email-confirmed"));
+
+    // The wrong password changes nothing.
+    assert_eq!(set("thief@example.net", "a guess").await, "/account?problem=wrong");
+    let page = http(n[0], "GET", "/account?problem=wrong", Some(&ann), &[]).await.unwrap().body;
+    assert!(page.contains("two@example.com") && page.contains("That is not your current password."), "{page}");
+    // The right one does, and the address it was is told, with no link.
+    assert_eq!(set("three@example.com", "first horse").await, "/account?done=email-sent");
+    let told = async |after: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(m) = memory.sent().into_iter().skip(after).find(|m| m.subject.contains("has changed")) {
+                return m;
+            }
+            assert!(Instant::now() < until, "{:?}", memory.sent());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mail = told(2).await;
+    assert_eq!(mail.to, "two@example.com");
+    assert!(mail.text.contains("no longer the email address of your account") && !mail.text.contains("http"), "{}", mail.text);
+
+    // Removing it is the same.
+    let confirm = memory.sent().into_iter().find(|m| m.to == "three@example.com");
+    let confirm = match confirm {
+        Some(m) => m,
+        None => link_in_mail(&memory, 3).await.0,
+    };
+    let link = confirm.text.lines().find(|l| l.starts_with("http")).unwrap();
+    assert_eq!(post(n[1], "/confirm-email", &[("token", &token_of(link))]).await.location(), Some("/confirm-email?done=email-confirmed"));
+    let remove = async |password: &str| post_with(n[0], &ann, "/account/email/remove", &[("current", password)]).await.location().unwrap().to_string();
+    assert_eq!(remove("").await, "/account?problem=wrong");
+    assert!(account(0).await.contains("three@example.com"));
+    assert_eq!(remove("first horse").await, "/account?done=email-removed");
+    assert_eq!(told(4).await.to, "three@example.com");
+
+    // Wrong ones count as failed logins do.
+    for _ in 0..2 {
+        assert_eq!(set("thief@example.net", "a guess").await, "/account?problem=wrong");
+    }
+    assert_eq!(set("thief@example.net", "a guess").await, "/account?problem=locked");
+    assert_eq!(set("four@example.com", "first horse").await, "/account?problem=locked");
+    workers.into_iter().for_each(haplak_mail::Deliverer::stop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_leads_only_to_the_site() {
+    let memory = Memory::default();
+    let config = AuthConfig { login_with: LoginWith::Either, invitations: true, ..unhurried() };
+    let (dir, n, _apps, workers) = cluster_mail("email-host", config, Some(memory.clone())).await;
+    let evil = "evil.example";
+    let form = [("username", "ann"), ("email", "ann@example.com"), ("password", "first horse"), ("confirm", "first horse")];
+    // She registers, but nothing is sent, as the link would lead to whatever the request said.
+    assert_eq!(post_as_host(n[0], evil, None, "/register", &form).await, "/");
+    let ann = session_cookie(&post(n[0], "/login", &[("username", "ann"), ("password", "first horse")]).await);
+    // Whether or not there is such a user, the answer is the same.
+    for who in ["ann@example.com", "nobody@example.com"] {
+        assert_eq!(post_as_host(n[0], evil, None, "/forgot", &[("who", who)]).await, "/forgot?problem=no-links");
+    }
+    let page = http(n[0], "GET", "/forgot?problem=no-links", None, &[]).await.unwrap().body;
+    assert!(page.contains("been told the site"), "{page}");
+    let address = [("email", "new@example.com"), ("current", "first horse")];
+    assert_eq!(post_as_host(n[0], evil, Some(&ann), "/account/email", &address).await, "/account?problem=no-links");
+    let page = as_host(n[0], evil, "GET", Some(&ann), "/invite?make=1", "").await;
+    assert!(page.contains("been told the site") && !page.contains("token="), "{page}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(memory.sent().is_empty(), "{:?}", memory.sent());
+
+    // Someone at the machine itself needs no setting.
+    let port = n[0].port();
+    assert_eq!(post_as_host(n[0], &format!("localhost:{port}"), Some(&ann), "/account/email", &address).await, "/account?done=email-sent");
+    let (mail, _) = link_in_mail(&memory, 0).await;
+    assert!(mail.text.contains(&format!("http://localhost:{port}/confirm-email?token=")), "{}", mail.text);
+    workers.into_iter().for_each(haplak_mail::Deliverer::stop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_address_is_what_links_name() {
+    let memory = Memory::default();
+    let config = AuthConfig { login_with: LoginWith::Email, base_url: Some("https://shop.example/".into()), ..unhurried() };
+    let (dir, n, _apps, workers) = cluster_mail("email-base", config, Some(memory.clone())).await;
+    let form = [("email", "ann@example.com"), ("password", "first horse"), ("confirm", "first horse")];
+    assert_eq!(post_as_host(n[0], "evil.example", None, "/register", &form).await, "/");
+    assert_eq!(post_as_host(n[0], "evil.example", None, "/forgot", &[("who", "ann@example.com")]).await, "/forgot?done=sent");
+    link_in_mail(&memory, 1).await;
+    for mail in memory.sent() {
+        assert!(mail.text.contains("https://shop.example/") && !mail.text.contains("evil"), "{}", mail.text);
+    }
     workers.into_iter().for_each(haplak_mail::Deliverer::stop);
     let _ = std::fs::remove_dir_all(dir);
 }

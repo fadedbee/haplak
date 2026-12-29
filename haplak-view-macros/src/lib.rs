@@ -247,7 +247,7 @@ pub fn derive_template(input: TokenStream) -> TokenStream {
     match derive(&input) {
         Ok(ts) => ts.into(),
         Err(e) => with_stand_in(e, &input, "Template", |rv| quote! {
-            fn render(&self, _: &#rv::Lang) -> #rv::Rendered {
+            fn render(&self, _: &#rv::RenderContext) -> #rv::Rendered {
                 ::core::unreachable!("the template didn't compile")
             }
         }),
@@ -439,10 +439,10 @@ fn derive(input: &DeriveInput) -> syn::Result<Tokens> {
         // Generated: the template's own code is the person's, but not how it's laid out here.
         #[allow(warnings, clippy::all, clippy::pedantic, clippy::nursery)]
         impl #ig #rv::Template for #name #tg #wc {
-            fn render(&self, lang: &#rv::Lang) -> #rv::Rendered {
+            fn render(&self, cx: &#rv::RenderContext) -> #rv::Rendered {
                 // Rebuilds when the template changes.
                 const _: &[u8] = include_bytes!(#path_str);
-                let _ = lang;
+                let lang = cx.lang();
                 #body
             }
         }
@@ -805,6 +805,9 @@ impl Gen {
         if name == "input" {
             return self.input(el);
         }
+        if name == "form" {
+            return self.form(el);
+        }
         if name == "navigate" || name == "patch" {
             return self.link(el, name);
         }
@@ -845,7 +848,7 @@ impl Gen {
             let inner = self.block(&el.children)?;
             fields.push(quote! { inner: #inner });
         }
-        Ok(quote! { #rv::Dynamic::Nested(#rv::Template::render(&#ty { #(#fields),* }, lang)) })
+        Ok(quote! { #rv::Dynamic::Nested(#rv::Template::render(&#ty { #(#fields),* }, cx)) })
     }
 }
 
@@ -900,18 +903,20 @@ impl Gen {
                     static #id: &[&str] = &[#(#statics),*];
                     #rv::Rendered::new(#id, ::std::vec![#(#dyns),*])
                 },
-            }, lang))
+            }, cx))
         })
     }
 }
 
 impl Gen {
     /// `<.navigate to="/x" class="logo">inner</.navigate>`, and `<.patch>`
-    /// likewise: a live link, whose other attributes go on the `<a>`.
+    /// likewise: a live link, whose other attributes go on the `<a>`, but for
+    /// `replace` (or `replace={bool}`), which is about the browser's history.
     fn link(&mut self, el: &Element, name: &str) -> syn::Result<Tokens> {
         let rv = crate::krate();
         let ty: syn::Path = if name == "navigate" { syn::parse_quote!(#rv::Navigate) } else { syn::parse_quote!(#rv::Patch) };
         let mut to = None;
+        let mut replace = quote! { false };
         let mut b = Block::default();
         for a in &el.attrs {
             match a {
@@ -924,6 +929,16 @@ impl Gen {
                     let s = &v[1..v.len() - 1];
                     to = Some(quote! { #s });
                 }
+                Attr::Dynamic { name: n, expr, pos } if n == "replace" => {
+                    let e = self.placed(expr, pos)?;
+                    replace = quote! { #e };
+                }
+                Attr::Static { name: n, value } if n == "replace" => {
+                    if value.is_some() {
+                        return Err(self.error(&el.pos, format!("<.{name}>'s replace takes no text: write replace, or replace={{...}} with a bool")));
+                    }
+                    replace = quote! { true };
+                }
                 _ => self.extra(&mut b, a)?,
             }
         }
@@ -934,12 +949,71 @@ impl Gen {
         Ok(quote! {
             #rv::Dynamic::Nested(#rv::Template::render(&#ty {
                 to: #to,
+                replace: #replace,
                 attrs: {
                     static #id: &[&str] = &[#(#statics),*];
                     #rv::Rendered::new(#id, ::std::vec![#(#dyns),*])
                 },
                 inner: #inner,
-            }, lang))
+            }, cx))
+        })
+    }
+
+    /// `<.form action={paths::login()} class="login">inner</.form>`: a form
+    /// that posts to `action`, with the page's CSRF token, unless its `method`
+    /// is another.  Its other attributes go on the `<form>`.
+    fn form(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let method = el.attrs.iter().find_map(|a| match a {
+            Attr::Static { name, value } if name == "method" => Some(value.as_deref().map_or("", |v| &v[1..v.len() - 1])),
+            Attr::Dynamic { name, .. } if name == "method" => Some("{"),
+            _ => None,
+        });
+        if method == Some("{") {
+            return Err(self.error(&el.pos, "<.form>'s method must be text, as only a post carries a CSRF token"));
+        }
+        let posts = method.is_none_or(|m| m.eq_ignore_ascii_case("post")) && el.attrs.iter().any(|a| matches!(a, Attr::Static { name, .. } | Attr::Dynamic { name, .. } if name == "action"));
+        let mut action = quote! { ::std::option::Option::None };
+        let mut b = Block::default();
+        for a in &el.attrs {
+            match a {
+                Attr::Dynamic { name, .. } if name.starts_with(':') => {}
+                Attr::Static { name, .. } if posts && name == "method" => {}
+                Attr::Dynamic { name, expr, pos } if posts && name == "action" => {
+                    let e = self.placed(expr, pos)?;
+                    action = quote! { ::std::option::Option::Some(::std::string::ToString::to_string(&(#e))) };
+                }
+                Attr::Static { name, value } if posts && name == "action" => {
+                    let s = value.as_deref().map_or("", |v| &v[1..v.len() - 1]);
+                    action = quote! { ::std::option::Option::Some(::std::string::String::from(#s)) };
+                }
+                _ => {
+                    if let Attr::Static { name, value: Some(v) } = a
+                        && READ_ATTRS.contains(&name.as_str())
+                    {
+                        self.check_text(v, &el.pos)?;
+                    }
+                    self.extra(&mut b, a)?;
+                }
+            }
+        }
+        for c in &el.children {
+            if let Node::Text(t) = c {
+                self.check_text(t, &el.pos)?;
+            }
+        }
+        let inner = if el.self_closed { quote! { #rv::Rendered::fixed(&[""]) } } else { self.block(&el.children)? };
+        let (statics, dyns) = b.finish();
+        let id = self.statics_ident();
+        Ok(quote! {
+            #rv::Dynamic::Nested(#rv::Template::render(&#rv::FormElement {
+                action: #action,
+                attrs: {
+                    static #id: &[&str] = &[#(#statics),*];
+                    #rv::Rendered::new(#id, ::std::vec![#(#dyns),*])
+                },
+                inner: #inner,
+            }, cx))
         })
     }
 

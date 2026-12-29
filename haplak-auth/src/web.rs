@@ -33,7 +33,7 @@ use axum::extract::{Form, State};
 use axum::http::{Extensions, HeaderMap};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::post;
-use haplak_view::{Lang, Live};
+use haplak_view::{Lang, Live, Network};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -89,12 +89,26 @@ fn problem(r: &Refused) -> &'static str {
     }
 }
 
-/// The language emails asked for by this request are written in, and the site's address.
-fn mail_context(auth: &Auth, headers: &HeaderMap) -> Option<(Lang, String)> {
+/// The language emails asked for by this request are written in, with email on.
+fn mail_lang(auth: &Auth, headers: &HeaderMap) -> Option<Lang> {
     let i18n = auth.mail.as_ref()?;
-    let lang = haplak_view::request_lang(i18n, &auth.sessions.read(headers), headers, None);
-    let host = headers.get(axum::http::header::HOST).and_then(|h| h.to_str().ok());
-    Some((lang, auth.base_url(host)))
+    Some(haplak_view::request_lang(i18n, &auth.sessions.read(headers), headers, None))
+}
+
+/// The site's address, for links in the emails this request asks for, if it is known.
+fn base_url(auth: &Auth, headers: &HeaderMap) -> Option<String> {
+    auth.base_url(headers.get(axum::http::header::HOST).and_then(|h| h.to_str().ok()))
+}
+
+/// What a new user's confirmation email needs: without the site's address, none is sent.
+fn confirming(auth: &Auth, headers: &HeaderMap) -> Option<(Lang, String)> {
+    let lang = mail_lang(auth, headers)?;
+    Some((lang, base_url(auth, headers)?))
+}
+
+/// The network a request came from.
+fn network(ext: &Extensions) -> Option<Network> {
+    haplak_view::client_addr(ext).map(|a| Network::of(a.ip()))
 }
 
 /// The user a request's session belongs to, if it is still good.
@@ -106,9 +120,11 @@ fn back(to: &str, problem: &str) -> Response {
     Redirect::to(&format!("{to}?problem={problem}")).into_response()
 }
 
-/// Logs a user in, or for one with a second factor, starts a login waiting for a code.
-async fn logged_in(auth: &Auth, headers: &HeaderMap, user: &User, at: u64) -> Response {
+/// Logs a user in, or for one with a second factor, starts a login waiting for a code. Where
+/// they are is a network they're known to use from now on.
+async fn logged_in(auth: &Auth, headers: &HeaderMap, ext: &Extensions, user: &User, at: u64) -> Response {
     let session = auth.sessions.read(headers);
+    auth.succeeded(network(ext), user.id);
     if auth.has_two_factor(user.id).await.unwrap_or(true) {
         return (auth.pending_cookie(&session, user), Redirect::to(&paths::login_code())).into_response();
     }
@@ -161,7 +177,7 @@ async fn login_code<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap,
         return back(&paths::login_code(), "expired");
     }
     let client = haplak_view::client_addr(&ext).map(|a| a.ip());
-    let lang = mail_context(auth, &headers).map(|(l, _)| l);
+    let lang = mail_lang(auth, &headers);
     match auth.check_code(client, id, &f.code, lang.as_ref()).await {
         Ok(c) => (auth.cookie(&session, &c.value, c.slot), Redirect::to(&auth.config.home)).into_response(),
         Err(r) => back(&paths::login_code(), problem(&r)),
@@ -190,14 +206,14 @@ impl RegistrationForm {
     }
 }
 
-async fn register<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<RegistrationForm>) -> Response {
+async fn register<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<RegistrationForm>) -> Response {
     let auth = state.auth();
     if !auth.csrf_valid(&f.csrf) {
         return back(&paths::register(), "expired");
     }
-    let mail = mail_context(auth, &headers);
+    let mail = confirming(auth, &headers);
     match auth.register(&f.registration(), mail.as_ref().map(|(l, b)| (l, b.as_str()))).await {
-        Ok(c) => (auth.cookie(&auth.sessions.read(&headers), &c.value, c.slot), Redirect::to(&auth.config.home)).into_response(),
+        Ok(c) => logged_in(auth, &headers, &ext, &c.value, c.slot).await,
         Err(r) => back(&paths::register(), problem(&r)),
     }
 }
@@ -333,7 +349,7 @@ async fn update_user<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap
     if action == UserAction::NewPassword {
         return back(&paths::users(), "invalid");
     }
-    let lang = mail_context(auth, &headers).map(|(l, _)| l);
+    let lang = mail_lang(auth, &headers);
     match auth.update_user(&by, id, action, lang.as_ref()).await {
         Ok(_) => Redirect::to(&format!("{}?done=updated", paths::users())).into_response(),
         Err(r) => back(&paths::users(), problem(&r)),
@@ -350,7 +366,7 @@ async fn register_someone<S: HasAuth>(State(state): State<Arc<S>>, headers: Head
     if !auth.csrf_valid(&f.csrf) {
         return back(&paths::invite(), "expired");
     }
-    let mail = mail_context(auth, &headers);
+    let mail = confirming(auth, &headers);
     match auth.register_by(&by, &f.registration(), mail.as_ref().map(|(l, b)| (l, b.as_str()))).await {
         Ok(_) => Redirect::to(&format!("{}?done=registered", paths::invite())).into_response(),
         Err(r) => back(&paths::invite(), problem(&r)),
@@ -382,7 +398,7 @@ struct RegistrationFields {
     confirm: String,
 }
 
-async fn join<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<Joining>) -> Response {
+async fn join<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<Joining>) -> Response {
     let auth = state.auth();
     let again = |problem: &str| Redirect::to(&format!("{}?token={}&problem={problem}", paths::join(), haplak_view::encode(&f.token))).into_response();
     if !auth.csrf_valid(&f.csrf) {
@@ -390,48 +406,16 @@ async fn join<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(
     }
     let r = &f.registration;
     let registration = Registration { username: r.username.clone(), email: r.email.clone(), display_name: r.display_name.clone(), password: r.password.clone(), confirm: r.confirm.clone() };
-    let mail = mail_context(auth, &headers);
+    let mail = confirming(auth, &headers);
     match auth.join(&f.token, &registration, mail.as_ref().map(|(l, b)| (l, b.as_str()))).await {
-        Ok(c) => (auth.cookie(&auth.sessions.read(&headers), &c.value, c.slot), Redirect::to(&auth.config.home)).into_response(),
+        Ok(c) => logged_in(auth, &headers, &ext, &c.value, c.slot).await,
         Err(r) => again(problem(&r)),
     }
 }
 
+/// Sets an address, or a recovery address, or removes one (then without `email`).
 #[derive(Deserialize)]
 struct EmailForm {
-    #[serde(rename = "_csrf_token", default)]
-    csrf: String,
-    #[serde(default)]
-    email: String,
-}
-
-async fn set_email<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<EmailForm>) -> Response {
-    let auth = state.auth();
-    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
-    if !auth.csrf_valid(&f.csrf) {
-        return back(&paths::account(), "expired");
-    }
-    let Some((lang, base)) = mail_context(auth, &headers) else { return back(&paths::account(), "forbidden") };
-    match auth.set_email(&me, &f.email, &lang, &base).await {
-        Ok(_) => Redirect::to(&format!("{}?done=email-sent", paths::account())).into_response(),
-        Err(r) => back(&paths::account(), problem(&r)),
-    }
-}
-
-async fn remove_email<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<Logout>) -> Response {
-    let auth = state.auth();
-    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
-    if !auth.csrf_valid(&f.csrf) {
-        return back(&paths::account(), "expired");
-    }
-    match auth.remove_email(&me).await {
-        Ok(_) => Redirect::to(&format!("{}?done=email-removed", paths::account())).into_response(),
-        Err(r) => back(&paths::account(), problem(&r)),
-    }
-}
-
-#[derive(Deserialize)]
-struct RecoveryForm {
     #[serde(rename = "_csrf_token", default)]
     csrf: String,
     #[serde(default)]
@@ -440,13 +424,43 @@ struct RecoveryForm {
     current: String,
 }
 
-async fn set_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<RecoveryForm>) -> Response {
+async fn set_email<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<EmailForm>) -> Response {
     let auth = state.auth();
     let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
     if !auth.csrf_valid(&f.csrf) {
         return back(&paths::account(), "expired");
     }
-    let Some((lang, base)) = mail_context(auth, &headers) else { return back(&paths::account(), "forbidden") };
+    let Some(lang) = mail_lang(auth, &headers) else { return back(&paths::account(), "forbidden") };
+    let Some(base) = base_url(auth, &headers) else { return back(&paths::account(), "no-links") };
+    let client = haplak_view::client_addr(&ext).map(|a| a.ip());
+    match auth.set_email(client, &me, &f.current, &f.email, &lang, &base).await {
+        Ok(_) => Redirect::to(&format!("{}?done=email-sent", paths::account())).into_response(),
+        Err(r) => back(&paths::account(), problem(&r)),
+    }
+}
+
+async fn remove_email<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<EmailForm>) -> Response {
+    let auth = state.auth();
+    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
+    if !auth.csrf_valid(&f.csrf) {
+        return back(&paths::account(), "expired");
+    }
+    let lang = mail_lang(auth, &headers);
+    let client = haplak_view::client_addr(&ext).map(|a| a.ip());
+    match auth.remove_email(client, &me, &f.current, lang.as_ref()).await {
+        Ok(_) => Redirect::to(&format!("{}?done=email-removed", paths::account())).into_response(),
+        Err(r) => back(&paths::account(), problem(&r)),
+    }
+}
+
+async fn set_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<EmailForm>) -> Response {
+    let auth = state.auth();
+    let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
+    if !auth.csrf_valid(&f.csrf) {
+        return back(&paths::account(), "expired");
+    }
+    let Some(lang) = mail_lang(auth, &headers) else { return back(&paths::account(), "forbidden") };
+    let Some(base) = base_url(auth, &headers) else { return back(&paths::account(), "no-links") };
     let client = haplak_view::client_addr(&ext).map(|a| a.ip());
     match auth.set_recovery(client, &me, &f.current, &f.email, &lang, &base).await {
         Ok(_) => Redirect::to(&format!("{}?done=email-sent", paths::account())).into_response(),
@@ -454,13 +468,13 @@ async fn set_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMa
     }
 }
 
-async fn remove_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<RecoveryForm>) -> Response {
+async fn remove_recovery<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<EmailForm>) -> Response {
     let auth = state.auth();
     let Some(me) = acting(auth, &headers).await else { return Redirect::to(&paths::login()).into_response() };
     if !auth.csrf_valid(&f.csrf) {
         return back(&paths::account(), "expired");
     }
-    let lang = mail_context(auth, &headers).map(|(l, _)| l);
+    let lang = mail_lang(auth, &headers);
     let client = haplak_view::client_addr(&ext).map(|a| a.ip());
     match auth.remove_recovery(client, &me, &f.current, lang.as_ref()).await {
         Ok(_) => Redirect::to(&format!("{}?done=recovery-removed", paths::account())).into_response(),
@@ -515,7 +529,8 @@ async fn forgot<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, For
     if !auth.csrf_valid(&f.csrf) {
         return back(&paths::forgot(), "expired");
     }
-    let Some((lang, base)) = mail_context(auth, &headers) else { return back(&paths::forgot(), "forbidden") };
+    let Some(lang) = mail_lang(auth, &headers) else { return back(&paths::forgot(), "forbidden") };
+    let Some(base) = base_url(auth, &headers) else { return back(&paths::forgot(), "no-links") };
     match auth.forgot(&f.who, &lang, &base).await {
         // The same whether or not there is such an account.
         Ok(()) => Redirect::to(&format!("{}?done=sent", paths::forgot())).into_response(),
@@ -535,7 +550,7 @@ struct Reset {
     confirm: String,
 }
 
-async fn reset<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form(f): Form<Reset>) -> Response {
+async fn reset<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, ext: Extensions, Form(f): Form<Reset>) -> Response {
     let auth = state.auth();
     if !auth.csrf_valid(&f.csrf) {
         return back_with_token(&paths::reset(), &f.token, "expired");
@@ -543,7 +558,7 @@ async fn reset<S: HasAuth>(State(state): State<Arc<S>>, headers: HeaderMap, Form
     match auth.reset_password(&f.token, &f.password, &f.confirm).await {
         // Every other session has ended; this one starts, with the new password (and, for a
         // user with a second factor, waits for a code: a reset never removes it).
-        Ok(c) => logged_in(auth, &headers, &c.value, c.slot).await,
+        Ok(c) => logged_in(auth, &headers, &ext, &c.value, c.slot).await,
         Err(r) => back_with_token(&paths::reset(), &f.token, problem(&r)),
     }
 }

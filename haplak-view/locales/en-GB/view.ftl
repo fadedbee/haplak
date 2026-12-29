@@ -30,6 +30,10 @@ view-reconnecting = Reconnecting…
 # drawn, with a button to reload it.
 view-updated = This page has been updated.
 view-reload = Reload
+# Shown while a live page's server can't save changes, and no other server can take the page.
+view-limited = Changes can't be saved just now.
+# Shown while something clicked or sent has had no answer for a second.
+view-waiting = Still trying…
 
 view-upload-ready = ready
 view-upload-progress = { $percent }%

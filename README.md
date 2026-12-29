@@ -1,11 +1,10 @@
 # Haplak
 
 > [!WARNING]
-> **Haplak is a new framework, and it doesn't yet work.** Please check back in a month or two.
+> **Haplak is a new framework.** Before version 1.0.0 there is no guarantee of data format compatibility between versions and it is not suitable for production systems.
 
 **Haplak** (Highly Available, Pragmatic Live App Kit) builds fault-tolerant web applications
-in one Rust binary. Run it on three machines or five, and the application carries on while any
-one of them is down (any two, with five), with nothing to fail over.
+in one Rust binary. Run it on three servers or five, and the application carries on so long as more than half are still working.
 
 A web application that must keep running when a machine fails usually needs a small crowd of
 systems around it: a load balancer, a reverse proxy, a database with its replicas and
@@ -16,8 +15,8 @@ application:
 
 - **Live pages,** written in Rust, served to the unmodified Phoenix LiveView JavaScript
   client: no single-page app, and no API to keep in step with it.
-- **A replicated database,** inside the binary: typed models, serialisable transactions,
-  secondary keys, checked references, serial keys, files beside the rows, and migrations by
+- **A replicated type-safe database,** inside the binary: typed models, serialisable transactions,
+  secondary keys, checked references, serial keys, blobs, and migrations by
   model version.
 - **Consensus** (QuePaxa) deciding every change, so every node holds the same data, and any
   node serves any request.
@@ -36,15 +35,15 @@ Haplak makes two choices that rule it out for whole kinds of application:
 - **Every node holds everything.** The whole database must fit on each machine, and adding
   machines doesn't make room for more.
 - **Every change waits for a majority, and stops without one.** Each write costs a round trip
-  to most of the nodes, and while too few of them are up, changes are refused.
+  to the majority of the nodes.  When less than half are up, changes are refused.
 
 For the many applications whose data fits on one machine (a shop, a booking system, an
 internal tool, a club's site), that buys an application that stays up through a lost machine,
-a botched deployment on one node, or a data centre's power cut, run by one person.
+a botched deployment on one node, or a data centre's power cut.
 
 ## Getting started
 
-Haplak needs a recent stable Rust (it's developed on 1.97, with edition 2024). Install its
+Haplak needs a recent stable Rust (it's developed on 1.100, with edition 2024). Install its
 command-line tool from crates.io, and create an app:
 
 ```console
@@ -83,7 +82,7 @@ the others carry on serving.
 | `haplak-tls` | Let's Encrypt certificates for each node, validated through the cluster's DNS |
 | `haplak-message` | A translatable message, shared by the database and the pages |
 | `haplak-config` | Every node's config file, for a cluster on one machine or on many |
-| `haplak-cli` | The creator: `haplak new`, `haplak check-pure`, `haplak deploy init` and `haplak package` |
+| `haplak-cli` | The user project tool: `haplak new`, `haplak check-pure`, `haplak deploy init` and `haplak package` |
 | `haplak-mux` | Many apps on one host: forwards ports 443, 80 and 53 to each by name, decrypting nothing |
 | `haplak-smtp`, `haplak-imap`, `haplak-pop3`, `haplak-jmap` | Mail protocols, for apps that are mail servers, with storage left to the app |
 | `haplak-demo` | The smallest app on Haplak, and a check of a real local cluster |
@@ -97,7 +96,13 @@ Apps that depend on haplak get clap from crates.io, unpatched.
 Haplak is young, and written first for its author's own applications. Its crates are
 published before 1.0.0, but until 1.0.0 there is no backward compatibility: models, configs
 and APIs may change between versions, and an upgrade may lose data (a new version may need a
-fresh data directory).
+fresh data directory). [CHANGELOG.md](CHANGELOG.md) says what changed in each release, and how to
+upgrade to it.
+
+Version numbers will obey the rules of [Semantic Versioning](https://semver.org) from 1.0.0, the
+first release for production. Until then, only the minor and patch numbers change: a new minor
+version (0.5 to 0.6) may break apps, configs and data, and a new patch version (0.6.0 to 0.6.1)
+breaks nothing. Each crate has a version of its own, but `haplak-cli` always has `haplak`'s.
 
 A book, *Building Fault-Tolerant Web Applications with Haplak*, builds a whole shop on it,
 from its first page to a cluster on the internet. It's a draft, free to read:

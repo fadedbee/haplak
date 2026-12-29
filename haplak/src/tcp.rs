@@ -2,9 +2,8 @@
 //! ([`Context::serve_tcp`]), and whatever runs in the background ([`Context::run`]).
 
 use crate::app::{Context, STOP_GRACE};
-pub use crate::pure::open::TcpLimits;
-use crate::pure::open::Open;
-use haplak_view::Network;
+use haplak_config::{Counted, Full, Network, Open, Seldom};
+pub use haplak_config::TcpLimits;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -76,7 +75,8 @@ impl Context {
     /// port 0).
     ///
     /// Behind haplak-mux (the config's `proxy_protocol`), the connection's PROXY header has
-    /// been read, and the address is the one it gives. Connections past `limits` are closed at
+    /// been read, and the address is the one it gives; `addr` must then be a loopback one.
+    /// Connections past `limits` are closed at
     /// once. When the app stops, no more are accepted, and those open have [`STOP_GRACE`] to
     /// finish ([`Context::stopped`] tells a handler); then they are dropped.
     ///
@@ -94,12 +94,16 @@ impl Context {
         H: Fn(TcpStream, SocketAddr) -> F + Send + Sync + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
+        if self.config.proxy_protocol {
+            crate::config::behind_a_proxy("the address of each port the app serves", addr)?;
+        }
         let err = |e: std::io::Error| format!("listening on {addr}: {e}");
         let listener = std::net::TcpListener::bind(addr).map_err(err)?;
         listener.set_nonblocking(true).map_err(err)?;
         let listener = tokio::net::TcpListener::from_std(listener).map_err(err)?;
         let bound = listener.local_addr().map_err(err)?;
         let (handler, open, proxy) = (Arc::new(handler), Arc::new(Mutex::new(Open::default())), self.config.proxy_protocol);
+        let (seldom, node) = (Arc::new(Seldom::default()), self.node);
         let mut stopped = self.services.stopped.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -114,7 +118,7 @@ impl Context {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
-                let (handler, open) = (handler.clone(), open.clone());
+                let (handler, open, seldom) = (handler.clone(), open.clone(), seldom.clone());
                 connections.spawn(async move {
                     let client = if proxy {
                         match tokio::time::timeout(crate::serving::HEADER_TIMEOUT, crate::serving::read_header(&mut stream, peer)).await {
@@ -124,7 +128,15 @@ impl Context {
                     } else {
                         peer
                     };
-                    let Some(_counted) = Counted::enter(open, Network::of(client.ip()), &limits) else { return };
+                    let _counted = match Counted::enter(&open, Network::of(client.ip()), &limits) {
+                        Ok(counted) => counted,
+                        Err(full) => {
+                            return seldom.tell(full, || match full {
+                                Full::InAll => eprintln!("n{node}: {bound}: closing new connections, as {} are open", limits.total),
+                                Full::Network => eprintln!("n{node}: {bound}: closing new connections from a network that has {} open", limits.per_network),
+                            });
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     handler(stream, client).await;
                 });
@@ -134,24 +146,5 @@ impl Context {
         });
         self.services.running.lock().expect("services lock").push(task);
         Ok(bound)
-    }
-}
-
-/// A connection counted while this lives (so one whose handler panics is uncounted too).
-struct Counted {
-    open: Arc<Mutex<Open>>,
-    net: Network,
-}
-
-impl Counted {
-    fn enter(open: Arc<Mutex<Open>>, net: Network, limits: &TcpLimits) -> Option<Counted> {
-        let entered = open.lock().expect("open lock").enter(net, limits);
-        entered.then_some(Counted { open, net })
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.open.lock().expect("open lock").leave(self.net);
     }
 }

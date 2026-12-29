@@ -78,7 +78,6 @@ haplak-status-deadlines-more = { $n ->
     [one] Et une autre.
    *[other] Et { $n } autres.
  }
-haplak-status-forbidden = Seuls les administrateurs peuvent voir l'état de la grappe.
 haplak-size-bytes = { $n } octets
 haplak-size-kb = { $n } Ko
 haplak-size-mb = { $n } Mo
@@ -114,7 +113,6 @@ haplak-data-secret = (secret)
 haplak-data-no-table = Il n'y a pas de table { $model }.
 haplak-data-no-row = Il n'y a pas de ligne { $key }.
 haplak-data-problem = Impossible de l'afficher : { $error }.
-haplak-data-forbidden = Seuls les administrateurs peuvent voir les données.
 haplak-data-sums = Sommes
 haplak-data-sum = Somme
 haplak-data-sum-group = Groupe
@@ -133,3 +131,7 @@ haplak-db-below-sum = Il n'y en a pas assez : { $short ->
     [one] il en manque un
    *[other] il en manque { $short }
 }.
+haplak-db-above-sum = C'est trop : { $over ->
+    [one] un de plus
+   *[other] { $over } de plus
+} que possible.

@@ -1,6 +1,6 @@
 [package]
 name = "haplak-jmap"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 description = "JMAP for mail servers (RFC 8620, 8621, 8887 and 9425): method calls, result references and Email properties as pure code, axum routes with push, and storage left to the caller"
 license = "MIT OR Apache-2.0"

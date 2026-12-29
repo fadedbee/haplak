@@ -66,7 +66,7 @@ impl LiveView<App> for ProductForm {
     // ANCHOR_END: event
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 

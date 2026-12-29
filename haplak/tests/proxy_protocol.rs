@@ -46,7 +46,27 @@ async fn the_client_is_the_one_the_header_names() {
     }))
     .unwrap();
     let who = |_: &haplak::Context| Ok(Router::new().route("/who", get(|r: Request| async move { haplak::view::client_addr(r.extensions()).map(|a| a.to_string()).unwrap_or_default() })));
-    let node = haplak::App::new(Models::new()).start(config, who).await.unwrap();
+    // Where other machines could send a header of their own, it won't start; nor will it with a
+    // secret that anyone could guess.
+    let refused = async |change: &dyn Fn(&mut haplak::Config)| {
+        let mut config = config.clone();
+        change(&mut config);
+        match haplak::App::new(Models::new()).start(config, who).await {
+            Ok(_) => panic!("it started"),
+            Err(e) => e.to_string(),
+        }
+    };
+    let e = refused(&|c| c.http = "0.0.0.0:0".parse().unwrap()).await;
+    assert!(e.contains("proxy_protocol needs http"), "{e}");
+    std::fs::write(dir.join("short"), "secret\n").unwrap();
+    let e = refused(&|c| c.secret_file = dir.join("short")).await;
+    assert!(e.contains("short: the secret is only 6 bytes long"), "{e}");
+    let serves = |ctx: &haplak::Context| {
+        let e = ctx.serve_tcp("0.0.0.0:0".parse().unwrap(), haplak::TcpLimits::default(), |_, _| async {}).unwrap_err();
+        assert!(e.contains("loopback"), "{e}");
+        who(ctx)
+    };
+    let node = haplak::App::new(Models::new()).start(config.clone(), serves).await.unwrap();
     let addr = node.addr;
 
     // The address in the header, IPv4 or IPv6, is the client's.

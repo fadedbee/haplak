@@ -2,7 +2,7 @@
 //! test client as the JavaScript client would drive it.
 
 use haplak_view::testing::{LiveClient, Outcome, http, page_ticket};
-use haplak_view::{Form, Leave, Live, Rehome, Message, LiveContext, LiveSession, LiveView, Mailbox, Params, Refusal, Rendered, Session, SessionCookie, Template};
+use haplak_view::{Form, Leave, Live, Rehome, Message, LiveContext, LiveSession, LiveView, Mailbox, OpenPages, Params, Refusal, Rendered, Session, SessionCookie, SocketLimits, Template, csrf_valid};
 use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,8 @@ use std::time::Duration;
 struct Demo {
     counters: Mutex<Vec<Mailbox>>,
     reports: haplak_view::MemoryReporter,
+    /// Whom `only_users` turns away, though they're logged in.
+    barred: Mutex<Vec<String>>,
 }
 
 /// A letter that makes the counter panic.
@@ -72,7 +74,7 @@ impl LiveView<Demo> for Counter {
     }
 
     fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
-        CounterPage { count: self.count }.render(ctx.lang())
+        ctx.render(&CounterPage { count: self.count })
     }
 }
 
@@ -121,7 +123,51 @@ impl LiveView<Demo> for FormView {
     }
 
     fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
-        FormPage { info: ctx.flash().info().map(|m| ctx.t(m)), saved: self.saved.as_deref(), form: &self.form }.render(ctx.lang())
+        ctx.render(&FormPage { info: ctx.flash().info().map(|m| ctx.t(m)), saved: self.saved.as_deref(), form: &self.form })
+    }
+}
+
+/// One view with several routes, which shows where it was mounted, and where it is now.
+#[derive(Template)]
+#[template("tests/shelf.heex")]
+struct Shelf {
+    mounted: String,
+    action: &'static str,
+    id: String,
+    typed: String,
+}
+
+#[haplak_view::async_trait]
+impl LiveView<Demo> for Shelf {
+    async fn mount(ctx: &mut LiveContext<Demo>, _: &Params) -> Result<Self, Refusal> {
+        Ok(Shelf { mounted: format!("{:?}", ctx.action()), action: "", id: String::new(), typed: String::new() })
+    }
+
+    async fn handle_params(&mut self, ctx: &mut LiveContext<Demo>, params: &Params) {
+        (self.action, self.id) = (ctx.action(), params.value("id").to_string());
+        // An item that has gone, one that has moved, and one that's always moving.
+        match self.id.as_str() {
+            "gone" => ctx.replace_navigate("/shelf/1/count"),
+            "moved" => ctx.push_patch("/shelf/8"),
+            "restless" => ctx.push_patch(ctx.url().to_string()),
+            _ => {}
+        }
+    }
+
+    async fn handle_event(&mut self, ctx: &mut LiveContext<Demo>, event: &str, params: &Params) {
+        let to = params.value("to").to_string();
+        match event {
+            "type" => self.typed = to,
+            "patch" => ctx.push_patch(to),
+            "replace-patch" => ctx.replace_patch(to),
+            "navigate" => ctx.push_navigate(to),
+            "replace-navigate" => ctx.replace_navigate(to),
+            _ => {}
+        }
+    }
+
+    fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
+        ctx.render(self)
     }
 }
 
@@ -142,7 +188,7 @@ impl LiveView<Demo> for Private {
     }
 
     fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
-        PrivatePage { user: &self.user }.render(ctx.lang())
+        ctx.render(&PrivatePage { user: &self.user })
     }
 }
 
@@ -167,7 +213,7 @@ impl LiveView<Demo> for Connections {
     }
 
     fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -191,7 +237,29 @@ fn logged_in(user: &str) -> String {
     set.split(';').next().unwrap().to_string()
 }
 
+/// Who a private page is for, kept by [`only_users`] for its layout.
+struct Who(String);
+
+/// Lets in whoever is logged in, unless they've been barred since.
+async fn only_users(ctx: &mut LiveContext<Demo>) -> Result<(), Refusal> {
+    // (Awaits, as one reading a database would.)
+    tokio::task::yield_now().await;
+    match ctx.session().get("user").cloned() {
+        Some(user) if ctx.state().barred.lock().unwrap().contains(&user) => Err(Refusal::Status(403, Message::new("view-error-title"))),
+        Some(user) => {
+            ctx.put(Who(user));
+            Ok(())
+        }
+        None => Err(Refusal::Redirect("/counter".into())),
+    }
+}
+
 async fn serve() -> (SocketAddr, Arc<Demo>) {
+    let (addr, state, _) = serve_with_pages().await;
+    (addr, state)
+}
+
+async fn serve_with_pages() -> (SocketAddr, Arc<Demo>, OpenPages) {
     let state = Arc::new(Demo::default());
     let live = Live::new(state.clone(), SECRET)
         .session_cookie(sessions())
@@ -199,13 +267,22 @@ async fn serve() -> (SocketAddr, Arc<Demo>) {
         .who(|s: &Session| s.get("user").cloned())
         .live_session(LiveSession::new("public").live::<Counter>("/counter").live::<FormView>("/form").live::<Connections>("/connections"))
         .live_session(
+            LiveSession::new("shelves")
+                .live::<Shelf>("/shelf")
+                // Before "/shelf/new", which has its path all the same.
+                .live_action::<Shelf>("/shelf/{id}", "show")
+                .live_action::<Shelf>("/shelf/new", "new")
+                .live::<Counter>("/shelf/{id}/count"),
+        )
+        .live_session(
             LiveSession::new("private")
-                .on_mount(|s: &Session, _: &Demo| if s.contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/counter".into())) })
-                .layout(|ctx: &LiveContext<Demo>, inner| Shell { user: ctx.session().get("user").map_or("", String::as_str), inner }.render(ctx.lang()))
+                .on_mount(only_users)
+                .layout(|ctx: &LiveContext<Demo>, inner| ctx.render(&Shell { user: ctx.get::<Who>().map_or("", |w| &w.0), inner }))
                 .live::<Private>("/private"),
         );
     // The node's name, for error pages (haplak gives it).
     live.pages().set_node("ev");
+    let pages = live.pages().clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     // The app's own routes: one panics, one answers with a bare status, one says why.
@@ -219,7 +296,7 @@ async fn serve() -> (SocketAddr, Arc<Demo>) {
         .route("/gone", axum::routing::get(|| async { axum::http::StatusCode::GONE }))
         .route("/busy", axum::routing::get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy\n") }));
     tokio::spawn(async move { axum::serve(listener, live.router_with(more)).await });
-    (addr, state)
+    (addr, state, pages)
 }
 
 #[tokio::test]
@@ -260,6 +337,8 @@ async fn the_first_render_is_a_whole_page_with_the_tokens_to_join_by() {
     let css = http(addr, "GET", &href[..href.find('"').unwrap()], None, &[]).await.unwrap();
     assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
     assert!(css.body.contains("[data-phx-main].phx-client-error + .haplak-reconnecting { display: block;"), "{}", css.body);
+    // And puts its text in place of a "Served by" line's.
+    assert!(css.body.contains(".haplak-served-by::after {\n  content: var(--haplak-reconnecting);"), "{}", css.body);
     // And one, hidden, for when the page joins a node of another build.
     assert!(page.body.contains("<div class=\"haplak-updated\" role=\"status\" aria-live=\"polite\" hidden>This page has been updated. <button type=\"button\">Reload</button></div>"), "{}", page.body);
     // live_session checks run over HTTP too.
@@ -334,6 +413,67 @@ async fn navigation_carries_flash_and_forms_validate_as_you_type() {
 }
 
 #[tokio::test]
+async fn a_patch_between_a_view_s_routes_keeps_the_page() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/shelf", None).await.unwrap();
+    let patched = |to: &str| Outcome::Patched(to.to_string());
+    c.click("type", &[("to", "socks")]).await.unwrap();
+    // From a link, and from the server.
+    assert_eq!(c.patch("/shelf/7?x=1").await.unwrap(), patched("/shelf/7?x=1"));
+    assert!(c.html().contains("Mounted at &quot;&quot;, now show 7, typed socks"), "{}", c.html());
+    assert_eq!(c.click("patch", &[("to", "/shelf/new")]).await.unwrap(), patched("/shelf/new"));
+    assert!(c.html().contains("now new , typed socks"), "fixed text has the path before a parameter: {}", c.html());
+    assert_eq!(c.click("replace-patch", &[("to", "/shelf")]).await.unwrap(), patched("/shelf"));
+    assert!(c.html().contains("now  , typed socks"), "{}", c.html());
+    assert_eq!(c.history().collect::<Vec<_>>(), ["/shelf/7?x=1", "/shelf"]);
+
+    // Its first render, and its joining, are at the same route.
+    let page = http(addr, "GET", "/shelf/new", None, &[]).await.unwrap();
+    assert!(page.body.contains("Mounted at &quot;new&quot;, now new ,"), "{}", page.body);
+    let new = LiveClient::connect(addr, "/shelf/new", None).await.unwrap();
+    assert!(new.html().contains("Mounted at &quot;new&quot;, now new ,"), "{}", new.html());
+
+    // Another view's route is navigated to, and so is its own when asked; another live
+    // session's is loaded in full.
+    assert_eq!(c.click("navigate", &[("to", "/shelf/9")]).await.unwrap(), Outcome::Navigated("/shelf/9".into()));
+    assert!(c.html().contains("Mounted at &quot;show&quot;, now show 9, typed </p>"), "{}", c.html());
+    assert_eq!(c.click("patch", &[("to", "/form")]).await.unwrap(), Outcome::Redirected("/form".into()));
+    let mut c = LiveClient::connect(addr, "/shelf", None).await.unwrap();
+    assert_eq!(c.patch("/shelf/9/count").await.unwrap(), Outcome::Navigated("/shelf/9/count".into()));
+    assert!(c.html().contains("Count: <b>0</b>"), "{}", c.html());
+}
+
+#[tokio::test]
+async fn a_page_that_is_replaced_is_not_gone_back_to() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/shelf", None).await.unwrap();
+    c.click("navigate", &[("to", "/shelf/1")]).await.unwrap();
+    assert_eq!(c.click("replace-navigate", &[("to", "/shelf/2")]).await.unwrap(), Outcome::Navigated("/shelf/2".into()));
+    assert_eq!((c.url(), c.history().collect::<Vec<_>>()), ("/shelf/2", vec!["/shelf"]));
+    // So too when a patch turns out to be for another view.
+    assert_eq!(c.click("replace-patch", &[("to", "/shelf/2/count")]).await.unwrap(), Outcome::Navigated("/shelf/2/count".into()));
+    assert_eq!((c.url(), c.history().collect::<Vec<_>>()), ("/shelf/2/count", vec!["/shelf"]));
+}
+
+#[tokio::test]
+async fn where_handle_params_goes_on_to_is_followed() {
+    let (addr, _) = serve().await;
+    let mut c = LiveClient::connect(addr, "/shelf", None).await.unwrap();
+    // The page passed through isn't gone back to, whether a link or the server went there.
+    assert_eq!(c.patch("/shelf/moved").await.unwrap(), Outcome::Patched("/shelf/8".into()));
+    assert!(c.html().contains("now show 8,"), "{}", c.html());
+    assert_eq!(c.click("patch", &[("to", "/shelf/moved")]).await.unwrap(), Outcome::Patched("/shelf/8".into()));
+    assert_eq!(c.history().collect::<Vec<_>>(), ["/shelf/8", "/shelf"]);
+    // One that goes on for ever is stopped.
+    assert_eq!(c.click("patch", &[("to", "/shelf/restless")]).await.unwrap(), Outcome::Patched("/shelf/restless".into()));
+    assert!(c.html().contains("now show restless,"), "{}", c.html());
+    // On to another view: the page left can still be gone back to, as the click added to the
+    // history, though handle_params would replace where it was.
+    assert_eq!(c.click("patch", &[("to", "/shelf/gone")]).await.unwrap(), Outcome::Navigated("/shelf/1/count".into()));
+    assert_eq!(c.history().next(), Some("/shelf/restless"));
+}
+
+#[tokio::test]
 async fn another_live_session_needs_a_full_page_load() {
     let (addr, _) = serve().await;
     let ann = logged_in("ann");
@@ -344,6 +484,23 @@ async fn another_live_session_needs_a_full_page_load() {
     // layout is part of the live render.
     let p = LiveClient::connect(addr, "/private", Some(&ann)).await.unwrap();
     assert!(p.html().contains("<main><p class=\"who\">Logged in as ann</p><p>Hello, ann.</p></main>"), "{}", p.html());
+}
+
+/// The value of the page's `_csrf_token` field.
+fn form_token(html: &str) -> &str {
+    html.split("name=\"_csrf_token\" value=\"").nth(1).unwrap().split('"').next().unwrap()
+}
+
+#[tokio::test]
+async fn a_form_carries_a_token_its_route_accepts() {
+    let (addr, _) = serve().await;
+    let first = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+    assert!(csrf_valid(SECRET, form_token(&first)), "on the page as first served");
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    let live = c.html();
+    assert!(csrf_valid(SECRET, form_token(&live)), "and once live");
+    c.click("inc", &[("by", "2")]).await.unwrap();
+    assert_eq!(c.html(), live.replace("<b>0</b>", "<b>2</b>"), "an event leaves the token as it was");
 }
 
 #[tokio::test]
@@ -477,8 +634,9 @@ async fn a_page_drawn_by_another_build_is_told_so_when_it_joins() {
     assert!(!c.take_events().iter().any(|(e, _)| e == "haplak:stale"));
 }
 
-/// A node that is stopping, or can't serve, tells its pages to leave: each is sent why, then
-/// its socket is closed, spread over two seconds; new sockets are refused until it can serve.
+/// A node that can't serve tells its pages to leave, but they keep their sockets, as do new ones,
+/// until they find another node, or it serves again; one that is stopping tells them, then closes
+/// their sockets, spread over two seconds, and refuses new ones.
 #[tokio::test]
 async fn pages_told_to_leave_are_sent_why_and_new_ones_refused() {
     let state = Arc::new(Demo::default());
@@ -498,14 +656,25 @@ async fn pages_told_to_leave_are_sent_why_and_new_ones_refused() {
     assert_eq!(a.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
     assert_eq!(b.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
     assert!(began.elapsed() < Duration::from_millis(2500), "within the spread");
-    assert!(pages.closed(Duration::from_secs(1)).await, "both closed");
-    // Refused while told to leave, then taken again.
+    // Both still work, and a new page is taken, and told the same.
+    a.click("inc", &[("by", "1")]).await.unwrap();
+    assert!(a.html().contains("Count: <b>1</b>"), "{}", a.html());
+    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    assert_eq!(c.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
+    assert_eq!(pages.open(), 3);
+    // It serves again: they're told that they may stay.
+    pages.stay();
+    for page in [&mut a, &mut b, &mut c] {
+        page.told_to_stay(Duration::from_secs(1)).await.unwrap();
+    }
+    // Stopping, whether or not it could serve: each is told, and closed.
+    pages.leave(Leave::CannotServe);
+    assert_eq!(b.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
+    pages.leave(Leave::Stopping);
+    assert_eq!(b.told_to_leave(Duration::from_secs(5)).await.unwrap(), "stopping");
+    assert!(pages.closed(Duration::from_secs(3)).await, "all closed");
     let refused = LiveClient::connect(addr, "/counter", None).await.err().unwrap();
     assert!(refused.contains("503"), "{refused}");
-    pages.stay();
-    let mut c = LiveClient::connect(addr, "/counter", None).await.unwrap();
-    pages.leave(Leave::Stopping);
-    assert_eq!(c.told_to_leave(Duration::from_secs(5)).await.unwrap(), "stopping");
 }
 
 /// Shows the host the page is at, as links made from it would name it.
@@ -522,7 +691,7 @@ impl LiveView<Demo> for Where {
     }
 
     fn render(&self, ctx: &LiveContext<Demo>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -535,7 +704,7 @@ async fn a_socket_at_another_name_brings_its_session_in_a_ticket() {
     let state = Arc::new(Demo::default());
     let live = Live::new(state, SECRET).session_cookie(sessions()).live_session(LiveSession::new("public").live::<Where>("/where")).live_session(
         LiveSession::new("private")
-            .on_mount(|s: &Session, _: &Demo| if s.contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/where".into())) })
+            .on_mount(async |ctx: &mut LiveContext<Demo>| if ctx.session().contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/where".into())) })
             .live::<Private>("/private"),
     );
     live.pages().set_rehome(Rehome {
@@ -578,6 +747,70 @@ async fn a_socket_at_another_name_brings_its_session_in_a_ticket() {
     // page reloads, rather than show the wrong person's page.
     let refused = LiveClient::connect_moved(addr, "/where", None, "shop.example", "t2.live.shop.example", Some(&ticket)).await.err().unwrap();
     assert!(refused.contains("unauthorized"), "{refused}");
+}
+
+/// Asks as a page's script does, from a page at `origin`, whether to come to `host`: the status,
+/// the answer, and whether the page may read it.
+async fn ask(addr: SocketAddr, origin: &str, host: &str, question: &str) -> (u16, String, bool) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!("POST /live/ready HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", question.len());
+    tcp.write_all((head + question).as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    tcp.read_to_end(&mut raw).await.unwrap();
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let head = head.to_ascii_lowercase();
+    let readable = origin == format!("http://{host}") || head.contains(&format!("access-control-allow-origin: {origin}\r\n"));
+    (head.split(' ').nth(1).unwrap().parse().unwrap(), body.to_string(), readable)
+}
+
+/// A page asks over HTTP whether a node would take its socket: the answer is what the socket
+/// then finds, only the app's own pages may read it, and it says when a page is too old.
+#[tokio::test]
+async fn a_page_can_ask_whether_to_come_and_the_socket_agrees() {
+    let live = Live::new(Arc::new(Demo::default()), SECRET).session_cookie(sessions()).live_session(LiveSession::new("public").live::<Where>("/where"));
+    live.pages().set_rehome(Rehome { live: Some("live.shop.example".into()), names: vec!["shop.example".into()], ..Rehome::default() });
+    let pages = live.pages().clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, live.router()).await });
+    let page = http(addr, "GET", "/where", None, &[]).await.unwrap().body;
+    let csrf = page.split("csrf-token\" content=\"").nth(1).unwrap().split('"').next().unwrap();
+    let ticket = page_ticket(&page).unwrap();
+    let (own, here) = (format!("http://{addr}"), addr.to_string());
+    let come = |t: Option<&str>| serde_json::json!({"csrf": csrf, "ticket": t}).to_string();
+    let answer = |a: &str| (200, format!(r#"{{"ready":"{a}"}}"#), true);
+
+    // At the page's own address: its token decides, and no ticket is needed.
+    assert_eq!(ask(addr, &own, &here, &come(None)).await, answer("come"));
+    let old = haplak_view::pure::token::Signer::new(b"the secret before").sign("csrf", &serde_json::json!({}), 1_798_477_743);
+    for token in [old.as_str(), "forged", ""] {
+        assert_eq!(ask(addr, &own, &here, &serde_json::json!({"csrf": token}).to_string()).await, answer("old"), "{token}");
+    }
+    // At a fresh name: the ticket too, and the page there may read the answer. The socket agrees.
+    let (from, fresh) = ("http://shop.example", "t5.live.shop.example");
+    for (t, says) in [(Some(ticket.as_str()), "come"), (Some("forged"), "old"), (None, "old")] {
+        assert_eq!(ask(addr, from, fresh, &come(t)).await, answer(says), "{t:?}");
+        let socket = LiveClient::connect_moved(addr, "/where", None, "shop.example", fresh, t).await;
+        assert_eq!(socket.is_ok(), says == "come", "{t:?}");
+    }
+    // Another site, or a name that isn't the app's: refused, and not to be read.
+    for (from, to) in [("http://evil.example", here.as_str()), ("http://evil.example", fresh), (from, "staging.shop.example")] {
+        let (status, _, readable) = ask(addr, from, to, &come(Some(&ticket))).await;
+        assert_eq!((status, readable), (403, false), "{from} to {to}");
+    }
+    // Not a question, or too long a one.
+    assert_eq!(ask(addr, &own, &here, "hello").await.0, 400);
+    assert_eq!(ask(addr, &own, &here, &" ".repeat(9000)).await.0, 413);
+    // A node that can't serve, which would take the page; and one that's stopping.
+    pages.leave(Leave::CannotServe);
+    assert_eq!(ask(addr, &own, &here, &come(None)).await, answer("limited"));
+    assert!(LiveClient::connect(addr, "/where", None).await.is_ok());
+    pages.leave(Leave::Stopping);
+    assert_eq!(ask(addr, &own, &here, &come(None)).await, answer("away"));
+    pages.stay();
+    assert_eq!(ask(addr, &own, &here, &come(None)).await, answer("come"));
 }
 
 /// The node's figures, for `/metrics`: each socket that comes back after its page lost one, by
@@ -633,4 +866,178 @@ async fn a_heartbeat_is_answered_while_a_handler_is_busy() {
     c.click("inc", &[]).await.unwrap();
     assert!(began.elapsed() > Duration::from_millis(800), "behind the slow click, in turn");
     assert!(c.html().contains("1"), "{}", c.html());
+}
+
+/// Closing the pages of a session that has ended: only those, which do nothing more from then on,
+/// and `on_mount` decides what becomes of them as they connect again.
+#[tokio::test]
+async fn pages_whose_session_has_ended_are_closed_and_do_nothing_more() {
+    let (addr, state, pages) = serve_with_pages().await;
+    let (ann, bob) = (logged_in("ann"), logged_in("bob"));
+    let mut anns = LiveClient::connect(addr, "/private", Some(&ann)).await.unwrap();
+    // On a page anyone may see, too.
+    let mut counter = LiveClient::connect(addr, "/counter", Some(&ann)).await.unwrap();
+    let mut bobs = LiveClient::connect(addr, "/counter", Some(&bob)).await.unwrap();
+    let mut nobodys = LiveClient::connect(addr, "/counter", None).await.unwrap();
+    let letters = state.counters.lock().unwrap().iter().find(|m| m.send(Tick(0)).is_ok()).cloned().unwrap();
+    counter.click("inc", &[("by", "1")]).await.unwrap();
+
+    state.barred.lock().unwrap().push("ann".into());
+    // A page that was open is refused so that the browser loads it again at once, for the reason.
+    let mut again = LiveClient::connect(addr, "/private", Some(&logged_in("cyd"))).await.unwrap();
+    state.barred.lock().unwrap().push("cyd".into());
+    assert!(again.rejoin().await.unwrap_err().contains("\"reason\":\"unauthorized\""));
+    assert_eq!(http(addr, "GET", "/private", Some(&logged_in("cyd")), &[]).await.unwrap().status, 403);
+    let is_ann = |s: &Session| s.get("user").is_some_and(|u| u == "ann");
+    assert_eq!(pages.close_where(is_ann), 2);
+    // An event sent before the page hears of it has no answer.
+    counter.click_later("inc", &[("by", "1")]).await.unwrap();
+    let began = std::time::Instant::now();
+    assert_eq!(counter.told_to_leave(Duration::from_secs(5)).await.unwrap(), "ended");
+    assert!(began.elapsed() > Duration::from_millis(500), "a moment later, for a new cookie to arrive: {:?}", began.elapsed());
+    assert_eq!(anns.told_to_leave(Duration::from_secs(5)).await.unwrap(), "ended");
+    assert_eq!(letters.send(Tick(1)), Err(haplak_view::Gone), "its view has gone");
+
+    // The others carry on.
+    for c in [&mut bobs, &mut nobodys] {
+        c.click("inc", &[("by", "3")]).await.unwrap();
+        assert!(c.html().contains("Count: <b>3</b>"), "{}", c.html());
+    }
+    assert_eq!(pages.close_where(is_ann), 0, "no longer listed");
+    assert!(LiveClient::connect(addr, "/private", Some(&ann)).await.is_err(), "refused as it mounts again");
+    LiveClient::connect(addr, "/counter", Some(&ann)).await.unwrap();
+}
+
+/// A page's socket, driven by hand, from `client` (as a PROXY header, say, would give it).
+type Raw = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serves the counter with `limits`; each client's address is the one its `x-client` header says.
+async fn serve_limited(limits: SocketLimits) -> SocketAddr {
+    use axum::extract::{ConnectInfo, Request};
+    let live = Live::new(Arc::new(Demo::default()), SECRET).socket_limits(limits).live_session(LiveSession::new("public").live::<Counter>("/counter"));
+    let client = axum::middleware::from_fn(|mut req: Request, next: axum::middleware::Next| {
+        if let Some(ip) = req.headers().get("x-client").and_then(|v| v.to_str().ok()?.parse::<std::net::IpAddr>().ok()) {
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::new(ip, 1234)));
+        }
+        next.run(req)
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, live.router().layer(client)).await });
+    addr
+}
+
+/// What's between `before` and the next `"` in `page`.
+fn between(page: &str, before: &str) -> String {
+    let i = page.find(before).unwrap() + before.len();
+    page[i..i + page[i..].find('"').unwrap()].to_string()
+}
+
+async fn raw(addr: SocketAddr, page: &str, client: &str) -> Result<Raw, u16> {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
+    let mut req = format!("ws://{addr}/live/websocket?_csrf_token={}&vsn=2.0.0", between(page, "csrf-token\" content=\"")).into_client_request().unwrap();
+    req.headers_mut().insert("Origin", format!("http://{addr}").parse().unwrap());
+    req.headers_mut().insert("x-client", client.parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(Error::Http(r)) => Err(r.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Sends a message on `topic`, and gives the answer's status: `None` if the socket has closed.
+async fn tell(ws: &mut Raw, topic: &str, event: &str, payload: serde_json::Value) -> Option<String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Ws;
+    let _ = ws.send(Ws::Text(serde_json::json!(["1", "9", topic, event, payload]).to_string().into())).await;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("an answer") {
+            Some(Ok(Ws::Text(t))) => {
+                let reply: serde_json::Value = serde_json::from_str(&t).unwrap();
+                if reply[1] == "9" {
+                    return Some(reply[4]["status"].as_str().unwrap().to_string());
+                }
+            }
+            Some(Ok(Ws::Close(_))) | Some(Err(_)) | None => return None,
+            Some(Ok(_)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_socket_takes_messages_and_views_up_to_its_limits() {
+    let addr = serve_limited(SocketLimits { message_bytes: 10_000, views: 2, ..SocketLimits::default() }).await;
+    // Three pages, each with a view to join.
+    let mut views = Vec::new();
+    for _ in 0..3 {
+        let page = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+        let join = serde_json::json!({ "session": between(&page, "data-phx-session=\""), "url": format!("http://{addr}/counter"), "params": {} });
+        views.push((format!("lv:{}", between(&page, "<div id=\"")), join, page));
+    }
+    let mut ws = raw(addr, &views[0].2, "192.0.2.1").await.unwrap();
+    let mut said = Vec::new();
+    for (topic, join, _) in [&views[0], &views[1], &views[2], &views[0]] {
+        said.push(tell(&mut ws, topic, "phx_join", join.clone()).await.unwrap());
+    }
+    assert_eq!(said, ["ok", "ok", "error", "ok"], "a third is refused, and one joined may join again");
+    tell(&mut ws, &views[0].0, "phx_leave", serde_json::json!({})).await;
+    assert_eq!(tell(&mut ws, &views[2].0, "phx_join", views[2].1.clone()).await.as_deref(), Some("ok"), "in the room it left");
+
+    let form = |n: usize| serde_json::json!({ "type": "form", "event": "nothing", "value": format!("a={}", "x".repeat(n)) });
+    assert_eq!(tell(&mut ws, &views[1].0, "event", form(9_000)).await.as_deref(), Some("ok"));
+    assert_eq!(tell(&mut ws, &views[1].0, "event", form(11_000)).await, None, "closed");
+}
+
+#[tokio::test]
+async fn a_network_has_only_so_many_sockets() {
+    let addr = serve_limited(SocketLimits { per_network: 2, ..SocketLimits::default() }).await;
+    let page = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+    let ready = async |client: &str| {
+        let body = serde_json::json!({ "csrf": between(&page, "csrf-token\" content=\"") }).to_string();
+        let head = format!("POST /live/ready HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nx-client: {client}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        let mut said = String::new();
+        tcp.read_to_string(&mut said).await.unwrap();
+        said.contains("\"come\"")
+    };
+    let first = raw(addr, &page, "2001:db8::1").await.unwrap();
+    assert!(ready("2001:db8::9").await);
+    let _second = raw(addr, &page, "2001:db8::2").await.unwrap();
+    assert_eq!(raw(addr, &page, "2001:db8::3").await.err(), Some(429));
+    assert!(!ready("2001:db8::3").await, "nor is it told to come");
+    assert!(raw(addr, &page, "192.0.2.1").await.is_ok(), "another network");
+    let mut here = Vec::new();
+    for _ in 0..3 {
+        here.push(raw(addr, &page, "127.0.0.1").await.unwrap());
+    }
+    drop(first);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while raw(addr, &page, "2001:db8::3").await.is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "one has closed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// One that asks and asks, and never reads the answers.
+#[tokio::test]
+async fn a_client_that_stops_reading_is_cut_off() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as Ws;
+    let addr = serve_limited(SocketLimits { waiting: 8, ..SocketLimits::default() }).await;
+    let page = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+    let mut ws = raw(addr, &page, "192.0.2.1").await.unwrap();
+    // Each answer names its topic, so they fill what the system holds for the socket.
+    let topic = "t".repeat(200_000);
+    let ask = serde_json::json!(["1", "2", topic, "event", {}]).to_string();
+    let heartbeat = serde_json::json!([null, "2", "phoenix", "heartbeat", {}]).to_string();
+    let cut = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if ws.send(Ws::Text(ask.clone().into())).await.is_err() || ws.send(Ws::Text(heartbeat.clone().into())).await.is_err() {
+                return;
+            }
+        }
+    });
+    assert!(cut.await.is_ok(), "it was never cut off");
 }

@@ -32,9 +32,9 @@ the fields marked `#[export(skip)]` too, though never those marked `#[secret]`.
 |---|---|---|---|
 | `http` | `--http` | `127.0.0.1:8080` | Where to serve the pages. With `tls`, it only sends visitors to HTTPS, and answers `/up` and `/metrics` |
 | `https` | `--https` | `[::]:443` | Where to serve HTTPS, with `tls` |
-| `secret_file` | `--app-secret-file` | `secret` | The file holding the secret every node signs cookies and forms with (the same on every node) |
-| `base_url` | `--base-url` | the address a request came to | The site's address, for links in emails |
-| `proxy_protocol` | `--proxy-protocol` | off | Every HTTP and HTTPS connection starts with a PROXY protocol header giving the client's address, as haplak-mux sends; one without is refused |
+| `secret_file` | `--app-secret-file` | `secret` | The file holding the secret every node signs cookies and forms with (the same on every node), of at least 32 bytes |
+| `base_url` | `--base-url` | none | The site's address, for links in emails. Without it, links can be made only for a browser on the node's own machine (at `localhost`, say): set it if you open `run.sh`'s pages from another |
+| `proxy_protocol` | `--proxy-protocol` | off | Every HTTP and HTTPS connection starts with a PROXY protocol header giving the client's address, as haplak-mux sends; one without is refused. `http`, `https` and every port in `ports` must then be on a loopback address |
 | `rehome` | `--rehome` | `auto` | Whether a live page whose node has gone may move to another node: `auto` (with `node.dns` and `tls`), `true` (with `node.dns`, with or without HTTPS), `false`, or a list of every node's address (a cluster on one machine). With DNS, the certificate also carries `*.live.<zone>` |
 | `app` | the app's own | the app's defaults | The app's own settings (below) |
 
@@ -127,7 +127,7 @@ the command line has `--dns`.
 
 ## `mail`: Email
 
-Without `smtp_host`, emails go to each node's journal (Chapter 19).
+Without `smtp_host`, each email is a line in its node's journal (Chapter 19).
 
 | Key | Flag | Default | Meaning |
 |---|---|---|---|
@@ -137,6 +137,15 @@ Without `smtp_host`, emails go to each node's journal (Chapter 19).
 | `smtp_security` | `--mail-smtp-security` | `starttls` | `starttls` (port 587), `tls` (465) or `none` (25, for a server on the same machine) |
 | `smtp_username` | `--mail-smtp-username` | none | The name to log in to the server with |
 | `smtp_password_file` | `--mail-smtp-password-file` | none | The file holding its password |
+| `print_text` | `--mail-print-text` | off | Without a mail server, write each email's whole text to the journal: only for a cluster that no other machine can reach, or one whose `base_url` begins `staging-` |
+
+## `auth`: What a Cluster Changes of the App's Users
+
+The app sets haplak-auth's settings in its code (below). A config may change one of them:
+
+| Key | Flag | Default | Meaning |
+|---|---|---|---|
+| `admins_need_2fa` | `--admins-need-2fa` | as the app's code says | Whether admins must log in with a code (Chapter 21): `false` only for a cluster that no other machine can reach, or one whose `base_url` begins `staging-` |
 
 ## `tls`: HTTPS
 
@@ -178,6 +187,8 @@ secrets into `.haplak/dev/` (Chapters 2 and 4).
 | `base_port` | `--base-port` | `7400` | Node I's peer port is this plus I |
 | `http_base` | `--http-base` | `8080` | Node I serves its pages on this plus I |
 | `host` | `--host` | `127.0.0.1` | The address every node listens on |
+| `print_mail_text` | `--print-mail-text` | `true`, if only this machine can reach `host` | Whether the nodes write emails' whole text to the journal (`mail.print_text`) |
+| `admins_need_2fa` | `--admins-need-2fa` | as the app's code says | Whether admins must log in with a code (`auth.admins_need_2fa`): `false` only if only this machine can reach `host` |
 
 `cluster-config` also takes `--dir` (where to write), `--dev-config` (the file, `dev.json` by
 default) and `--cluster` (the cluster's name, by default the binary's).
@@ -202,6 +213,8 @@ from these (Chapter 20), and keeps them in its `deploy.json`.
 | `target` | `--target` | `x86_64-unknown-linux-musl` | The hosts' kind of machine: `x86_64-` or `aarch64-unknown-linux-musl` |
 | `host_targets` | `--host-target` | none | `IP=TARGET`: a host of another kind than `target` |
 | `staging_memory_max` | `--staging-memory-max` | `1G` | The most memory a `staging-` node may use |
+| `print_mail_text` | `--print-mail-text` | off | Have the nodes write emails' whole text to the journal (`mail.print_text`): only if the zone begins `staging-` |
+| `admins_need_2fa` | `--admins-need-2fa` | as the app's code says | Whether admins must log in with a code (`auth.admins_need_2fa`): `false` only if the zone begins `staging-` |
 
 `deploy init` also takes `--app` (the binary's name, by default from `Cargo.toml`) and
 `--dir` (the app's directory). `haplak package` reads `deploy.json` (`--staging` for
@@ -242,6 +255,10 @@ Each host's haplak-mux reads this file, if it's there; each field is also a flag
 | `fallback_proxy_protocol` | `--fallback-proxy-protocol` | off | Send the fallbacks a PROXY protocol header too |
 | `sniff_timeout_ms` | `--sniff-timeout-ms` | `5000` | How long a connection may take to say which name it's for |
 | `dns_timeout_ms` | `--dns-timeout-ms` | `2000` | How long an app's DNS may take to answer over UDP |
+| `max_connections` | `--max-connections` | `10000` | The most connections open at once, in all: the next are closed. Each takes two open files, so the service's `LimitNOFILE` (65,536) must be over twice this |
+| `max_per_network` | `--max-per-network` | `500` | The most connections open at once from one network: an IPv4 address, or an IPv6 /64 |
+| `idle_timeout_ms` | `--idle-timeout-ms` | `3600000` | How long a connection may say nothing, either way, before it's closed (an hour). Live pages say something every 30 seconds |
+| `max_dns_queries` | `--max-dns-queries` | `1000` | The most DNS queries over UDP waiting for an app's answer at once: more are dropped, and resolvers ask again |
 | `routes_dir` | `--routes-dir` | `/etc/haplak` | Where each app's `route.json` is |
 | `state_dir` | `--state-dir` | `/run/haplak-mux` | Where it keeps the last refused set of routes, for `status` |
 | `listen_https`, `listen_http`, `listen_dns` | `--listen-...` | `[::]:443`, `[::]:80`, `[::]:53` | Where to listen, unless systemd passes the sockets |
@@ -250,6 +267,21 @@ Each host's haplak-mux reads this file, if it's there; each field is also a flag
 `haplak-mux check FILE` says whether a route fits beside the host's others, `haplak-mux
 status` lists each route and whether its node answers, and `haplak-mux firewall [--apply]`
 prints (or applies, with ufw) the host's firewall rules.
+
+## `SocketLimits`: Live Pages, Set in Code
+
+How much the pages' sockets may ask of each node. An app that needs other limits sets them
+where it makes its `Live`: `.socket_limits(SocketLimits { message_bytes: 4 << 20,
+..Default::default() })`. A socket that goes past one is closed (or, for the last, refused). Its
+page connects again, waiting longer each time if that goes on, and the node's journal says which
+limit it was.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `message_bytes` | 1 MiB | The largest message a page may send, and so the most text in a form (Chapter 5). Uploads are sent in small pieces, so their size doesn't matter |
+| `views` | `100` | The most live views on one socket |
+| `waiting` | `256` | The most messages waiting for a browser that reads them slowly, or has stopped |
+| `per_network` | `200` | The most sockets open from one network (an IPv4 address, or an IPv6 /64): an office behind one address shares them. Those from the node's own machine aren't limited |
 
 ## `AuthConfig`: Users, Set in Code
 
@@ -264,7 +296,8 @@ Chapters 7, 8 and 21 show (`haplak::App::auth`).
 | `users_register`, `invitations` | `false` | Whether every user, not just admins, may register others, or make invitation links |
 | `admins_need_2fa` | `false` | Whether admins must log in with a code from an authenticator app (needs `auth-totp`; Chapter 21) |
 | `signup_budget` | 25 at once, then 100 a day | Self-registrations across the whole cluster |
-| `base_url` | the request's `Host` | The site's address, for links in emails |
+| `base_url` | the config's `base_url` | The site's address, for links in emails |
 | `app_name` | `Haplak` | The site's name, in emails and authenticator apps |
 | `login_rates`, `register_rates`, `email_rates` | 10 a minute; 5 an hour; 2 an hour and 10 a day | Rate limits per client network, on each node |
-| `lockout_failures`, `lockout_ms` | 5; an hour | Failed logins in a row from one network before it's locked out, and for how long |
+| `lockout_failures`, `lockout_ms` | 5; an hour | Failed logins from one network before it's locked out, and for how long |
+| `account_failures` | 20 | Failed logins to one account in an hour, from networks that haven't logged in to it before, until only one a minute from such networks is looked at |

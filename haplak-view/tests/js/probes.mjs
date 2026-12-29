@@ -48,7 +48,8 @@ function page() {
   };
   const window = { addEventListener: on("window") };
   const context = {
-    window, document, console,
+    window, document, console, URL,
+    location: { host: "shop.example", href: "https://shop.example/" },
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: "Europe/London" }) }) },
     Date: { now: () => now },
     setTimeout: (f, ms) => { timers.push({ at: now + ms, f }); return timers.length; },

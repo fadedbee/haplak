@@ -12,7 +12,7 @@ use crate::asset::Assets;
 use crate::pure::error::{Panic, Report, status_message, wants_page};
 use crate::error::{ErrorReporter, JournalReporter};
 use crate::panic::catching;
-use axum::body::HttpBody;
+use axum::body::{Bytes, HttpBody};
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::{self, Next};
 use crate::pure::flash::Flash;
@@ -20,6 +20,7 @@ use crate::pure::html::escape;
 use crate::pure::params::Params;
 use crate::pure::protocol::{ChanMsg, SERIALIZER_VSN};
 use crate::pure::rendered::{self, Rendered};
+use crate::pure::template::RenderContext;
 use crate::pure::rate::Rate;
 use crate::rate::{Limits, RateLimit};
 use crate::pure::route::{Pattern, path_and_query};
@@ -27,25 +28,29 @@ use crate::pure::token::{DEFAULT_MAX_AGE_SECS, Signer};
 use crate::pure::upload::{decode_binary, EntryMeta, EntryState};
 use crate::pure::i18n::{I18n, Lang};
 use crate::upload::{UploadChanged, UploadRef, UploadWriter, io_problem};
+use haplak_config::{Counted, Network, Open, Seldom, TcpLimits};
 use haplak_message::Message;
 use crate::live_view::{AnyView, Factory, Letter, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
 use crate::session_cookie::SessionCookie;
 use crate::pure::figures::{self, By};
-use crate::pure::leave;
+use crate::pure::leave::{self, Leave};
+use crate::pure::ready::{self, Ready};
 use crate::pure::rehome;
+use crate::pure::sockets::SocketLimits;
 use crate::pages::OpenPages;
 use axum::Router;
-use axum::extract::ConnectInfo;
+use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::extract::connect_info::Connected;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
 
@@ -69,20 +74,33 @@ const APP_JS: &str = include_str!("app.js");
 /// The notices that a page has lost its server ([`RECONNECTING_CLASS`]) and that it was drawn
 /// by another build ([`UPDATED_CLASS`]). The first is hidden until the client marks the page
 /// `phx-client-error` (its connection failed, and it's trying again), then shown after two
-/// seconds, so a moment's break doesn't flash it; the second until `app.js` unhides it. A file
+/// seconds, in the middle of the screen; the second until `app.js` unhides it. A "Served by" line
+/// ([`SERVED_BY_CLASS`]) says the same as the first, at once: its own text, which the client owns,
+/// is hidden, and the notice's drawn over it (`app.js` puts that in `--haplak-reconnecting`).
+/// Neither shows while the page is being left (`data-haplak-leaving`, which `app.js` sets). A file
 /// of its own, not a `<style>`, as the default Content-Security-Policy allows styles only from
-/// the site. An app's stylesheet may restyle `.haplak-reconnecting` and `.haplak-updated`.
+/// the site. An app's stylesheet may restyle `.haplak-reconnecting`, `.haplak-updated`, the notice
+/// that changes can't be saved, `.haplak-limited` ([`LIMITED_CLASS`]), and the one that a click or
+/// a form is still waiting for its answer, `.haplak-waiting` ([`WAITING_CLASS`]).
 const VIEW_CSS: &str = "\
-.haplak-reconnecting, .haplak-updated {
+.haplak-reconnecting, .haplak-updated, .haplak-limited, .haplak-waiting {
   display: none; position: fixed; z-index: 2147483647; inset-block-start: 0.75rem; inset-inline: 0;
   margin-inline: auto; width: max-content; max-width: calc(100% - 2rem); box-sizing: border-box;
   padding: 0.4rem 0.9rem; border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
   font: 0.9rem/1.3 system-ui, sans-serif; color: #fff; background: #333;
 }
-[data-phx-main].phx-client-error + .haplak-reconnecting { display: block; animation: haplak-reconnecting 0.2s 2s both; }
-[data-phx-main].phx-client-error .haplak-served-by { opacity: 0.4; transition: opacity 0.2s 2s; }
+.haplak-reconnecting, .haplak-waiting { inset-block: 0; margin-block: auto; height: max-content; pointer-events: none; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error + .haplak-reconnecting { display: block; animation: haplak-reconnecting 0.2s 2s both; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by { position: relative; visibility: hidden; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by::after {
+  content: var(--haplak-reconnecting); visibility: visible; white-space: nowrap;
+  position: absolute; inset-block-start: 0; inset-inline-start: 0;
+}
+[data-phx-main]:not(.phx-client-error):has(.phx-click-loading, .phx-submit-loading) ~ .haplak-waiting { display: block; animation: haplak-reconnecting 0.2s 1s both; }
 @keyframes haplak-reconnecting { from { opacity: 0; } to { opacity: 1; } }
-.haplak-updated:not([hidden]) { display: block; }
+.haplak-updated:not([hidden]), .haplak-limited:not([hidden]) { display: block; }
+.haplak-limited { pointer-events: none; }
+.haplak-updated:not([hidden]) + .haplak-limited { inset-block-start: 3.25rem; }
 .haplak-updated button {
   margin-inline-start: 0.6rem; padding: 0.1rem 0.7rem; border: 0; border-radius: 999px;
   font: inherit; color: #333; background: #fff; cursor: pointer;
@@ -94,9 +112,9 @@ const VIEW_CSS: &str = "\
 /// just as it did, though nothing on it works until the client reaches a node again.
 pub const RECONNECTING_CLASS: &str = "haplak-reconnecting";
 
-/// The class an app puts on its "Served by" line, in its layout (inside the live container):
-/// dimmed while the page has lost its node, as [`RECONNECTING_CLASS`]'s notice shows, since the
-/// node it names has gone.
+/// The class an app puts on its "Served by" line, in its layout (inside the live container).
+/// While the page has lost its node, the line shows [`RECONNECTING_CLASS`]'s text instead, at
+/// once, since the node it names has gone.
 pub const SERVED_BY_CLASS: &str = "haplak-served-by";
 
 /// The class of the notice put after [`RECONNECTING_CLASS`]'s, hidden until the page joins a
@@ -104,6 +122,17 @@ pub const SERVED_BY_CLASS: &str = "haplak-served-by";
 /// since the page was drawn). It says so, with a button to reload: the page still works (and
 /// keeps what was typed), but with the old scripts and styles until it's reloaded.
 pub const UPDATED_CLASS: &str = "haplak-updated";
+
+/// The class of the notice put after [`UPDATED_CLASS`]'s, shown while the page's node can't serve
+/// (it has no majority, say) and no other can take the page: the page still works, but changes
+/// can't be saved. It goes when the node serves again, or the page has moved to one that does.
+pub const LIMITED_CLASS: &str = "haplak-limited";
+
+/// The class of the notice put last, shown in the middle of the screen while something clicked, or
+/// a form that was sent, has had no answer for a second: a save waiting for a majority, say, or a
+/// slow payment. The client marks such an element until it's answered, and the stylesheet does the
+/// rest, so an app writes nothing for it.
+pub const WAITING_CLASS: &str = "haplak-waiting";
 
 /// The event a join's reply carries, as `phx:haplak:stale` on `window`, when the page was drawn
 /// by another build.
@@ -131,8 +160,18 @@ const FLASH_COOKIE: &str = "__phoenix_flash__";
 /// client, sending): heartbeats are answered before they queue.
 const IN_QUEUE: usize = 64;
 
+/// How many patches one callback may lead to: `handle_params` may patch again, which runs it
+/// again, so one that always does would never end. After these, the page stays where it is.
+const MAX_PATCHES: usize = 10;
+
 /// How long a closing socket may take to send what's left, before it's dropped.
 const FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long after its session has ended a page's socket closes, at the least (and at the most,
+/// twice this, spread as [`leave::delay`] says). The page does nothing meanwhile. A browser that
+/// has just been given a new session (a changed password's) needs the time for its new cookie to
+/// arrive, or its other tabs would connect again with the old one, and be sent to log in.
+const ENDED_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// When a socket is first pinged, for the round trip to its browser (`/metrics`), and how often
 /// after that: as often as the page's own heartbeat.
@@ -164,7 +203,23 @@ pub fn default_layout(page: &Page) -> String {
     )
 }
 
-type Hook<S> = Arc<dyn Fn(&Session, &S) -> Result<(), Refusal> + Send + Sync>;
+/// What [`LiveSession::on_mount`] takes: an async function given the page's context, such as
+/// `async fn require_admin(ctx: &mut LiveContext<App>) -> Result<(), Refusal>`. Nothing else need
+/// implement it.
+pub trait OnMount<'a, S: 'a>: Fn(&'a mut LiveContext<S>) -> Self::Checked + Send + Sync {
+    /// What the function returns, to be awaited.
+    type Checked: Future<Output = Result<(), Refusal>> + Send + 'a;
+}
+
+impl<'a, S: 'a, F, C> OnMount<'a, S> for F
+where
+    F: Fn(&'a mut LiveContext<S>) -> C + Send + Sync,
+    C: Future<Output = Result<(), Refusal>> + Send + 'a,
+{
+    type Checked = C;
+}
+
+type Hook<S> = Arc<dyn for<'a> Fn(&'a mut LiveContext<S>) -> BoxFuture<'a, Result<(), Refusal>> + Send + Sync>;
 type AppLayout<S> = Arc<dyn Fn(&LiveContext<S>, Rendered) -> Rendered + Send + Sync>;
 
 /// A group of routes a browser can navigate between over one socket, with
@@ -182,6 +237,7 @@ pub struct LiveSession<S> {
 
 struct Route<S> {
     pattern: Pattern,
+    action: &'static str,
     factory: Arc<dyn Factory<S>>,
 }
 
@@ -202,8 +258,25 @@ impl<S: Send + Sync + 'static> LiveSession<S> {
         self
     }
 
-    pub fn on_mount(mut self, hook: impl Fn(&Session, &S) -> Result<(), Refusal> + Send + Sync + 'static) -> Self {
-        self.on_mount = Some(Arc::new(hook));
+    /// A check, and any set-up its views share, run before each of them mounts: an async function
+    /// that refuses the page, or lets it mount, perhaps keeping what it has loaded for the view
+    /// and the layout ([`LiveContext::put`]):
+    ///
+    /// ```ignore
+    /// async fn require_admin(ctx: &mut LiveContext<App>) -> Result<(), Refusal> {
+    ///     haplak_auth::require_user(ctx).await?;
+    ///     match ctx.get::<User>() {
+    ///         Some(user) if user.admin => Ok(()),
+    ///         _ => Err(Refusal::Status(403, msg!("app-admins-only"))),
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// A page that's already open isn't asked again until it next mounts:
+    /// [`OpenPages::close_where`] makes it.
+    pub fn on_mount(mut self, hook: impl for<'a> OnMount<'a, S> + 'static) -> Self {
+        let hook: Hook<S> = Arc::new(move |ctx| Box::pin(hook(ctx)));
+        self.on_mount = Some(hook);
         self
     }
 
@@ -217,15 +290,28 @@ impl<S: Send + Sync + 'static> LiveSession<S> {
     }
 
     /// Serves view `V` at `path` (`/accounts/{number}`).
-    pub fn live<V: LiveView<S>>(mut self, path: &str) -> Self {
-        self.routes.push(Route { pattern: Pattern::new(path), factory: Arc::new(ViewFactory::<V>(std::marker::PhantomData)) });
+    pub fn live<V: LiveView<S>>(self, path: &str) -> Self {
+        self.live_action::<V>(path, "")
+    }
+
+    /// As [`live`](Self::live), for one of several routes of a view: `action` says which, as
+    /// [`LiveContext::action`]. A patch from one to another keeps the page, and what's typed in
+    /// it, so a dialog can have a URL of its own:
+    ///
+    /// ```ignore
+    /// session
+    ///     .live::<Products>(paths::PRODUCTS)
+    ///     .live_action::<Products>(paths::PRODUCT_EDIT, "edit")
+    /// ```
+    pub fn live_action<V: LiveView<S>>(mut self, path: &str, action: &'static str) -> Self {
+        self.routes.push(Route { pattern: Pattern::new(path), action, factory: Arc::new(ViewFactory::<V>(std::marker::PhantomData)) });
         self
     }
 }
 
 type RootLayout = Box<dyn Fn(&Page) -> String + Send + Sync>;
 type SessionFrom<S> = Arc<dyn Fn(&HeaderMap, &S) -> Session + Send + Sync>;
-type ErrorPage = Box<dyn Fn(u16, &Lang) -> Rendered + Send + Sync>;
+type ErrorPage = Box<dyn Fn(u16, &RenderContext) -> Rendered + Send + Sync>;
 type Who = Arc<dyn Fn(&Session) -> Option<String> + Send + Sync>;
 
 /// The live views of an app, and how to serve them.
@@ -245,6 +331,19 @@ pub struct Live<S> {
     who: Who,
     /// Every rate limit's counts on this node.
     limits: Arc<Limits>,
+    socket_limits: SocketLimits,
+    /// The sockets open from each network.
+    sockets: Arc<Mutex<Open>>,
+    seldom: Arc<Seldom<Over>>,
+}
+
+/// The limit a socket went past, for the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Over {
+    Message,
+    Views,
+    Waiting,
+    Network,
 }
 
 impl<S: Send + Sync + 'static> Live<S> {
@@ -264,6 +363,9 @@ impl<S: Send + Sync + 'static> Live<S> {
             reporter: Arc::new(JournalReporter::default()),
             error_page: None,
             limits: Arc::default(),
+            socket_limits: SocketLimits::default(),
+            sockets: Arc::default(),
+            seldom: Arc::default(),
             who: Arc::new(|_| None),
         }
     }
@@ -321,6 +423,14 @@ impl<S: Send + Sync + 'static> Live<S> {
         self
     }
 
+    /// How much the pages' sockets may ask of this node, if not [`SocketLimits::default`]:
+    /// `SocketLimits { message_bytes: 4 << 20, ..Default::default() }`, for a page whose form
+    /// holds a long document.
+    pub fn socket_limits(mut self, limits: SocketLimits) -> Self {
+        self.socket_limits = limits;
+        self
+    }
+
     /// Where panics are reported ([`JournalReporter`] by default).
     pub fn reporter(mut self, reporter: impl ErrorReporter + 'static) -> Self {
         self.reporter = Arc::new(reporter);
@@ -328,8 +438,9 @@ impl<S: Send + Sync + 'static> Live<S> {
     }
 
     /// The body of the error page for a status, inside the root layout,
-    /// instead of haplak-view's (a title and a sentence from its catalogue).
-    pub fn error_page(mut self, page: impl Fn(u16, &Lang) -> Rendered + Send + Sync + 'static) -> Self {
+    /// instead of haplak-view's (a title and a sentence from its catalogue):
+    /// `|status, cx| ErrorPage { status }.render(cx)`.
+    pub fn error_page(mut self, page: impl Fn(u16, &RenderContext) -> Rendered + Send + Sync + 'static) -> Self {
         self.error_page = Some(Box::new(page));
         self
     }
@@ -375,10 +486,14 @@ impl<S: Send + Sync + 'static> Live<S> {
                 );
             }
         }
-        let ws = inner.clone();
+        let (ws, asked) = (inner.clone(), inner.clone());
         r.route(
             "/live/websocket",
             get(move |ext: Extensions, up: WebSocketUpgrade, uri: Uri, headers: HeaderMap| async move { ws.upgrade(up, uri, headers, client_addr(&ext)) }),
+        )
+        .route(
+            ready::PATH,
+            post(move |ext: Extensions, headers: HeaderMap, body: Bytes| async move { asked.ready(&headers, &body, client_addr(&ext)) }).layer(DefaultBodyLimit::max(ready::MAX_QUESTION)),
         )
         .merge(SCRIPTS.router())
         .merge(more)
@@ -575,16 +690,16 @@ fn location(path: &str, query: &str) -> String {
 }
 
 /// Counts an open WebSocket for as long as it lives.
-struct Open(Arc<AtomicUsize>);
+struct Listed(Arc<AtomicUsize>);
 
-impl Open {
+impl Listed {
     fn new(count: &Arc<AtomicUsize>) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Open(count.clone())
+        Listed(count.clone())
     }
 }
 
-impl Drop for Open {
+impl Drop for Listed {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -646,8 +761,11 @@ enum Going {
 }
 
 impl<S: Send + Sync + 'static> Live<S> {
+    /// The route that has `path`: the one axum gives its HTTP request to.
     fn find(&self, path: &str) -> Option<(usize, usize, Params)> {
-        self.sessions.iter().enumerate().find_map(|(si, s)| s.routes.iter().enumerate().find_map(|(ri, r)| r.pattern.matches(path).map(|p| (si, ri, p))))
+        let routes = self.sessions.iter().enumerate().flat_map(|(si, s)| s.routes.iter().enumerate().map(move |(ri, r)| (si, ri, r)));
+        let matching = routes.filter_map(|(si, ri, r)| Some((r.pattern.precedence(), (si, ri, r.pattern.matches(path)?))));
+        matching.min_by(|(a, _), (b, _)| a.cmp(b)).map(|(_, found)| found)
     }
 
     fn flash_token(&self, flash: &Flash) -> Option<String> {
@@ -697,7 +815,7 @@ impl<S: Send + Sync + 'static> Live<S> {
     fn render_error(&self, status: StatusCode, lang: &Lang) -> Response {
         let title = lang.t(&Message::new("view-error-title"));
         let body = match &self.error_page {
-            Some(page) => page(status.as_u16(), lang).to_html(),
+            Some(page) => page(status.as_u16(), &RenderContext::new(lang).with_csrf_token(&self.signer.sign("csrf", &json!({}), now()))).to_html(),
             None => format!("<main class=\"error-page\"><h1>{}</h1><p class=\"error\">{}</p>{}</main>", escape(&title), escape(&lang.t(&Message::new(status_message(status.as_u16())))), self.served_by(lang)),
         };
         self.page(status, Some(&title), lang, "", &body)
@@ -749,12 +867,13 @@ impl<S: Send + Sync + 'static> Live<S> {
         params.extend_urlencoded(query);
         let lang = request_lang(&self.i18n, &session, &headers, None);
         let mut ctx = LiveContext::new(self.state.clone(), session, location(uri.path(), query), flash, lang, None);
+        ctx.action = route.action;
         ctx.csrf = self.signer.sign("csrf", &json!({}), now());
         ctx.connections = self.pages.counter().clone();
         ctx.client = client;
         ctx.host = host_of(&headers);
         if let Some(h) = &ls.on_mount
-            && let Err(r) = h(&ctx.session, &self.state)
+            && let Err(r) = h(&mut ctx).await
         {
             return self.refused(r, &ctx.flash, &ctx.lang);
         }
@@ -763,8 +882,8 @@ impl<S: Send + Sync + 'static> Live<S> {
             Err(r) => return self.refused(r, &ctx.flash, &ctx.lang),
         };
         view.handle_params(&mut ctx, &params).await;
-        if let Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Replace(to) | Nav::Redirect(to)) = ctx.nav.take() {
-            return self.see_other(&to, &ctx.flash);
+        if let Some(nav) = ctx.nav.take() {
+            return self.see_other(&nav.into_url(), &ctx.flash);
         }
         let html = render(view.as_ref(), ls.layout.as_ref(), &ctx).to_html();
         let t = now();
@@ -781,8 +900,9 @@ impl<S: Send + Sync + 'static> Live<S> {
         let head = format!("<meta name=\"csrf-token\" content=\"{csrf}\">\n{moving}{}", *SCRIPT_TAGS);
         let t = |key| escape(&ctx.lang.t(&Message::new(key)));
         let (reconnecting, updated, reload) = (t("view-reconnecting"), t("view-updated"), t("view-reload"));
+        let (limited, waiting) = (t("view-limited"), t("view-waiting"));
         let body = format!(
-            "<div id=\"{id}\" data-phx-main data-phx-session=\"{token}\" data-phx-static=\"\">{html}</div>\n<div class=\"{RECONNECTING_CLASS}\" role=\"status\" aria-live=\"polite\">{reconnecting}</div>\n<div class=\"{UPDATED_CLASS}\" role=\"status\" aria-live=\"polite\" hidden>{updated} <button type=\"button\">{reload}</button></div>"
+            "<div id=\"{id}\" data-phx-main data-phx-session=\"{token}\" data-phx-static=\"\">{html}</div>\n<div class=\"{RECONNECTING_CLASS}\" role=\"status\" aria-live=\"polite\">{reconnecting}</div>\n<div class=\"{UPDATED_CLASS}\" role=\"status\" aria-live=\"polite\" hidden>{updated} <button type=\"button\">{reload}</button></div>\n<div class=\"{LIMITED_CLASS}\" role=\"status\" aria-live=\"polite\" hidden>{limited}</div>\n<div class=\"{WAITING_CLASS}\" role=\"status\" aria-live=\"polite\">{waiting}</div>"
         );
         let mut resp = self.page(StatusCode::OK, ctx.title.as_deref(), &ctx.lang, &head, &body);
         if flash_cookie.is_some() {
@@ -799,40 +919,103 @@ impl<S: Send + Sync + 'static> Live<S> {
         }
     }
 
+    /// Whether a socket, or a question about one, from a page at its `Origin` may arrive here:
+    /// `Some(false)` at the page's own name, `Some(true)` from a page moving to another of the
+    /// app's names, and `None` from another site.
+    fn arriving(&self, headers: &HeaderMap) -> Option<bool> {
+        if Self::same_origin(headers) {
+            return Some(false);
+        }
+        let text = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
+        let moved = match (self.pages.rehome(), text(header::ORIGIN).and_then(rehome::origin_host), text(header::HOST)) {
+            (Some(r), Some(origin), Some(host)) => r.admits(origin, host),
+            _ => false,
+        };
+        (moved || !self.check_origin).then_some(moved)
+    }
+
+    /// Whether this node would take a page's socket now, for the question and for the socket
+    /// itself; and the session its ticket carries, if it has moved.
+    fn judge(&self, moved: bool, csrf: &str, ticket: Option<&str>) -> (Ready, Option<Session>) {
+        let token = self.signer.verify("csrf", csrf, now(), self.max_age_secs).is_ok();
+        let session = ticket.filter(|_| moved).and_then(|t| rehome::session_of(&self.signer, t, now()));
+        (ready::judge(self.pages.leaving(), token, moved.then_some(session.is_some())), session)
+    }
+
+    /// What the journal is told when a socket goes past a limit, now and then.
+    fn over(&self, limit: Over) {
+        self.seldom.tell(limit, || {
+            let (node, l) = (self.pages.node().unwrap_or("haplak-view"), &self.socket_limits);
+            match limit {
+                Over::Message => eprintln!("{node}: closed a page's socket, as it sent a message of over {} bytes (SocketLimits::message_bytes)", l.message_bytes),
+                Over::Views => eprintln!("{node}: refused a live view, as its socket has {} (SocketLimits::views)", l.views),
+                Over::Waiting => eprintln!("{node}: closed a page's socket, as it left {} messages unread (SocketLimits::waiting)", l.waiting),
+                Over::Network => eprintln!("{node}: refused a page's socket, as its network has {} open (SocketLimits::per_network)", l.per_network),
+            }
+        });
+    }
+
+    /// The network whose sockets are counted, and how many it may have: none for a client that
+    /// isn't known, or on this machine (a proxy that doesn't say whom it speaks for, say).
+    fn counted(&self, client: Option<SocketAddr>) -> Option<(Network, TcpLimits)> {
+        let ip = client?.ip().to_canonical();
+        (!ip.is_loopback()).then(|| (Network::of(ip), TcpLimits { total: usize::MAX, per_network: self.socket_limits.per_network }))
+    }
+
+    /// Answers a page asking whether to come (see [`crate::pure::ready`]). Only the app's own
+    /// pages may read it.
+    fn ready(&self, headers: &HeaderMap, body: &[u8], client: Option<SocketAddr>) -> Response {
+        let Some(moved) = self.arriving(headers) else {
+            return (StatusCode::FORBIDDEN, "asked from another site").into_response();
+        };
+        let Ok(question) = serde_json::from_slice::<ready::Question>(body) else {
+            return (StatusCode::BAD_REQUEST, "not a question").into_response();
+        };
+        let (mut ready, _) = self.judge(moved, &question.csrf, question.ticket.as_deref());
+        // It would be refused: so it asks again in a while, here and elsewhere.
+        if matches!(ready, Ready::Come | Ready::Limited)
+            && let Some((net, limits)) = self.counted(client)
+            && self.sockets.lock().expect("sockets lock").may(net, &limits).is_err()
+        {
+            self.over(Over::Network);
+            ready = Ready::Away;
+        }
+        let mut reply = ([(header::CACHE_CONTROL, "no-store"), (header::VARY, "origin")], axum::Json(json!({"ready": ready}))).into_response();
+        if moved && let Some(origin) = headers.get(header::ORIGIN) {
+            reply.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+        }
+        reply
+    }
+
     fn upgrade(self: Arc<Self>, up: WebSocketUpgrade, uri: Uri, headers: HeaderMap, client: Option<SocketAddr>) -> Response {
         let q = Params::from_urlencoded(uri.query().unwrap_or(""));
         if q.get("vsn") != Some(SERIALIZER_VSN) {
             return (StatusCode::BAD_REQUEST, "unsupported serializer version").into_response();
         }
-        let same = Self::same_origin(&headers);
-        // A page moving to another node arrives at another of the app's names, with a ticket.
         let text = |h| headers.get(h).and_then(|v: &HeaderValue| v.to_str().ok());
         let origin = text(header::ORIGIN).and_then(rehome::origin_host);
-        let moved = !same
-            && match (self.pages.rehome(), origin, text(header::HOST)) {
-                (Some(r), Some(origin), Some(host)) => r.admits(origin, host),
-                _ => false,
-            };
-        if self.check_origin && !same && !moved {
+        let Some(moved) = self.arriving(&headers) else {
             return (StatusCode::FORBIDDEN, "cross-origin WebSocket refused").into_response();
-        }
-        // Told to leave: the browser tries again, perhaps at another node.
-        if self.pages.leaving().is_some() {
-            return (StatusCode::SERVICE_UNAVAILABLE, "this node isn't taking pages now").into_response();
-        }
-        if self.signer.verify("csrf", q.value("_csrf_token"), now(), self.max_age_secs).is_err() {
-            return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
-        }
-        let protocols = text(header::SEC_WEBSOCKET_PROTOCOL).unwrap_or("");
-        let session = if moved {
-            // The cookie (set for the page's name) doesn't come here: the ticket says who it is.
-            match rehome::bearer(protocols).and_then(|t| rehome::session_of(&self.signer, &t, now())) {
-                Some(s) => s,
-                None => return (StatusCode::FORBIDDEN, "a socket at another name needs a valid ticket").into_response(),
-            }
-        } else {
-            (self.session_from)(&headers, &self.state)
         };
+        let protocols = text(header::SEC_WEBSOCKET_PROTOCOL).unwrap_or("");
+        let (ready, ticket) = self.judge(moved, q.value("_csrf_token"), rehome::bearer(protocols).as_deref());
+        match ready {
+            // Limited: taken, and told below that this node can't save changes just now.
+            Ready::Come | Ready::Limited => {}
+            // Stopping: the browser tries again, perhaps at another node.
+            Ready::Away => return (StatusCode::SERVICE_UNAVAILABLE, "this node isn't taking pages now").into_response(),
+            Ready::Old => return (StatusCode::FORBIDDEN, "invalid CSRF token, or, at another name, ticket").into_response(),
+        }
+        let counted = match self.counted(client).map(|(net, limits)| Counted::enter(&self.sockets, net, &limits)).transpose() {
+            Ok(counted) => counted,
+            Err(_) => {
+                self.over(Over::Network);
+                return (StatusCode::TOO_MANY_REQUESTS, "too many pages are open from this network").into_response();
+            }
+        };
+        // At another name the cookie (set for the page's own) doesn't come: the ticket says who
+        // it is.
+        let session = ticket.unwrap_or_else(|| (self.session_from)(&headers, &self.state));
         let lang = request_lang(&self.i18n, &session, &headers, q.get("_tz"));
         let came_back = figures::came_back(q.get(figures::MOVED_PARAM), q.get(figures::TRIES_PARAM))
             .map(|(why, tries)| (why, By::of(self.pages.rehome(), moved, text(header::HOST).unwrap_or("")), tries));
@@ -840,11 +1023,15 @@ impl<S: Send + Sync + 'static> Live<S> {
         let conn = Conn { session, client, lang, host, moved, came_back };
         // A browser that offered protocols drops a socket whose answer chooses none.
         let up = if rehome::offers_protocol(protocols) { up.protocols([rehome::PROTOCOL]) } else { up };
-        up.on_upgrade(move |socket| self.run(socket, conn))
+        let largest = self.socket_limits.message_bytes;
+        up.max_message_size(largest).max_frame_size(largest).on_upgrade(move |socket| async move {
+            let _counted = counted;
+            self.run(socket, conn).await;
+        })
     }
 
     async fn run(self: Arc<Self>, socket: WebSocket, conn: Conn) {
-        let _open = Open::new(self.pages.counter());
+        let _open = Listed::new(self.pages.counter());
         let counts = self.pages.counts().clone();
         if let Some((why, by, tries)) = conn.came_back {
             counts
@@ -852,11 +1039,19 @@ impl<S: Send + Sync + 'static> Live<S> {
                 .expect("figures lock")
                 .came_back(why, by, tries);
         }
-        // Told to leave, the page is sent why, at its moment in the spread, and the socket closed.
-        let (number, mut leave) = self.pages.opened();
-        let mut told = *leave.borrow_and_update();
+        // Told to leave, the page is sent why, at its moment in the spread, and the socket closed,
+        // unless the node only can't serve: then the page leaves once it finds a node that can.
+        let mut page = self.pages.opened(&conn.session);
+        let number = page.number;
+        let mut told = *page.leave.borrow_and_update();
+        let mut said = None;
         let at = tokio::time::sleep(leave::delay(number, leave::SPREAD));
         tokio::pin!(at);
+        // Once its session has ended (`OpenPages::close_where`), the page does nothing more, and
+        // its socket closes at `closing`.
+        let mut over = false;
+        let closing = tokio::time::sleep(ENDED_GRACE);
+        tokio::pin!(closing);
         // A page that may move is sent a new ticket now and then, so that one open all day
         // keeps a good one.
         let renewing = self.pages.rehome().is_some();
@@ -866,7 +1061,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         // Everything sent goes through one writer, so that a heartbeat can be answered while a
         // handler is busy (waiting for a card payment, say): otherwise a page probing its node
         // would leave a healthy one.
-        let (out, mut outgoing) = mpsc::unbounded_channel::<WsMessage>();
+        let (out, mut outgoing) = mpsc::channel::<WsMessage>(self.socket_limits.waiting.max(1));
         let mut writer = tokio::spawn(async move {
             while let Some(m) = outgoing.recv().await {
                 let close = matches!(m, WsMessage::Close(_));
@@ -879,7 +1074,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         // The browser is pinged now and then, and its pongs (which it sends by itself) timed
         // here too, so that a busy handler doesn't lengthen them.
         let (incoming, mut received) = mpsc::channel::<WsMessage>(IN_QUEUE);
-        let answer = out.clone();
+        let (answer, live) = (out.clone(), self.clone());
         let reader = tokio::spawn(async move {
             let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + FIRST_PING, PING_EVERY);
             ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -889,14 +1084,18 @@ impl<S: Send + Sync + 'static> Live<S> {
                 let m = tokio::select! {
                     m = stream.next() => match m {
                         Some(Ok(m)) => m,
+                        // The library's words, as its type isn't ours to name.
+                        Some(Err(e)) if e.to_string().contains("too long") => {
+                            live.over(Over::Message);
+                            break;
+                        }
                         _ => break,
                     },
                     _ = ping.tick() => {
                         // One unanswered for a whole interval isn't counted.
                         pings += 1;
                         pinged = Some((pings, tokio::time::Instant::now()));
-                        let _ = answer.send(WsMessage::Ping(pings.to_be_bytes().to_vec().into()));
-                        continue;
+                        if live.queue(&answer, WsMessage::Ping(pings.to_be_bytes().to_vec().into())) { continue } else { break }
                     }
                 };
                 if let WsMessage::Pong(p) = &m {
@@ -914,8 +1113,7 @@ impl<S: Send + Sync + 'static> Live<S> {
                 if let WsMessage::Text(t) = &m
                     && let Some(beat) = ChanMsg::parse(t.as_str()).filter(ChanMsg::is_heartbeat)
                 {
-                    let _ = answer.send(WsMessage::Text(beat.reply(true, json!({})).into()));
-                    continue;
+                    if live.queue(&answer, WsMessage::Text(beat.reply(true, json!({})).into())) { continue } else { break }
                 }
                 let close = matches!(m, WsMessage::Close(_));
                 if incoming.send(m).await.is_err() || close {
@@ -930,6 +1128,9 @@ impl<S: Send + Sync + 'static> Live<S> {
         loop {
             let replies = tokio::select! {
                 m = received.recv() => match m {
+                    Some(WsMessage::Close(_)) | None => break,
+                    // (Perhaps ended while this waited its turn.)
+                    Some(_) if over || *page.ended.borrow() => Vec::new(),
                     Some(WsMessage::Text(t)) => match ChanMsg::parse(t.as_str()) {
                         Some(msg) => {
                             let (topic, join_ref) = (msg.topic.clone(), msg.join_ref.clone());
@@ -941,19 +1142,34 @@ impl<S: Send + Sync + 'static> Live<S> {
                         None => Vec::new(),
                     },
                     Some(WsMessage::Binary(b)) => self.chunk(&mut inflight, &b).await,
-                    Some(WsMessage::Close(_)) | None => break,
                     Some(_) => Vec::new(),
                 },
-                Ok(()) = leave.changed() => {
-                    told = *leave.borrow_and_update();
-                    at.as_mut().reset(tokio::time::Instant::now() + leave::delay(number, leave::SPREAD));
-                    Vec::new()
+                Ok(()) = page.ended.changed(), if !over => {
+                    over = true;
+                    procs.clear();
+                    inflight.values_mut().for_each(InFlight::abort);
+                    inflight.clear();
+                    closing.as_mut().reset(tokio::time::Instant::now() + ENDED_GRACE + leave::delay(number, ENDED_GRACE));
+                    vec![leave::ended_message()]
                 }
-                () = &mut at, if told.is_some() => {
-                    let why = told.expect("checked by the branch");
-                    let _ = out.send(WsMessage::Text(leave::message_with(why, &self.pages.go()).into()));
-                    let _ = out.send(WsMessage::Close(None));
+                () = &mut closing, if over => {
+                    self.queue(&out, WsMessage::Close(None));
                     break;
+                }
+                Ok(()) = page.leave.changed() => {
+                    told = *page.leave.borrow_and_update();
+                    at.as_mut().reset(tokio::time::Instant::now() + leave::delay(number, leave::SPREAD));
+                    if told.is_none() && said.take().is_some() { vec![leave::stay_message()] } else { Vec::new() }
+                }
+                () = &mut at, if told.is_some() && told != said => {
+                    let why = told.expect("checked by the branch");
+                    self.queue(&out, WsMessage::Text(leave::message_with(why, &self.pages.go()).into()));
+                    if why == Leave::Stopping {
+                        self.queue(&out, WsMessage::Close(None));
+                        break;
+                    }
+                    said = told;
+                    Vec::new()
                 }
                 _ = renew.tick(), if renewing => {
                     let ticket = rehome::ticket(&self.signer, &conn.session, now());
@@ -968,8 +1184,8 @@ impl<S: Send + Sync + 'static> Live<S> {
                     }
                 }
             };
-            for r in replies {
-                let _ = out.send(WsMessage::Text(r.into()));
+            if !replies.into_iter().all(|r| self.queue(&out, WsMessage::Text(r.into()))) {
+                break;
             }
         }
         // The socket has gone: so have its uploads still arriving.
@@ -983,6 +1199,19 @@ impl<S: Send + Sync + 'static> Live<S> {
         drop(out);
         if tokio::time::timeout(FLUSH_GRACE, &mut writer).await.is_err() {
             writer.abort();
+        }
+    }
+
+    /// Puts a message in line for the socket's writer. `false` if the socket is to be closed: the
+    /// client has left too many unread, or it has gone.
+    fn queue(&self, out: &mpsc::Sender<WsMessage>, m: WsMessage) -> bool {
+        match out.try_send(m) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.over(Over::Waiting);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
@@ -1111,6 +1340,10 @@ impl<S: Send + Sync + 'static> Live<S> {
     ) -> Vec<String> {
         match msg.event.as_str() {
             "phx_join" if msg.topic.starts_with("lvu:") => self.join_upload(inflight, &msg),
+            "phx_join" if procs.len() >= self.socket_limits.views && !procs.contains_key(&msg.topic) => {
+                self.over(Over::Views);
+                vec![msg.reply(false, json!({"reason": "too many live views on this socket"}))]
+            }
             "phx_join" => {
                 drop_view_uploads(inflight, &msg.topic);
                 self.join(procs, conn, tx, generation, &msg).await
@@ -1211,41 +1444,49 @@ impl<S: Send + Sync + 'static> Live<S> {
         }
     }
 
-    /// Moves `p` to `url` if it is the same route, running `handle_params`.
+    /// Moves `p` to `url`, running `handle_params`, if its view has that route too, in the same
+    /// `live_session` (whose checks it has passed).
     async fn patch(&self, p: &mut Process<S>, url: &str) -> bool {
         let (path, query) = path_and_query(url);
-        let route = &self.sessions[p.session].routes[p.route];
-        let Some(mut params) = route.pattern.matches(path) else {
+        let Some((si, ri, mut params)) = self.find(path) else { return false };
+        let (from, to) = (&self.sessions[p.session].routes[p.route], &self.sessions[si].routes[ri]);
+        if si != p.session || to.factory.view() != from.factory.view() {
             return false;
-        };
+        }
         params.extend_urlencoded(query);
+        p.route = ri;
+        p.ctx.action = to.action;
         p.ctx.url = location(path, query);
         p.view.handle_params(&mut p.ctx, &params).await;
         true
     }
 
-    /// After a callback: follows a patch (running `handle_params`), works
-    /// out where else to go, and renders again.
+    /// After a callback: follows a patch (running `handle_params`, which may
+    /// ask to go on elsewhere), works out where else to go, and renders again.
     async fn settle(&self, p: &mut Process<S>) -> (Option<Value>, Option<Going>) {
-        let going = match p.ctx.nav.take() {
-            None => None,
-            Some(nav @ (Nav::Patch(_) | Nav::Replace(_))) => {
-                let (to, kind) = match nav {
-                    Nav::Replace(to) => (to, "replace"),
-                    Nav::Patch(to) | Nav::Navigate(to) | Nav::Redirect(to) => (to, "push"),
-                };
-                if self.patch(p, &to).await {
-                    // A navigation asked for by handle_params is not followed.
-                    p.ctx.nav = None;
-                    Some(Going::Patch(json!({"to": to, "kind": kind})))
-                } else {
-                    // Another route: navigate there instead.
-                    Some(Going::Navigate(nav_json(&to, self.flash_token(&p.ctx.flash))))
+        let mut going = None;
+        // The client goes only to the last place, from where it was, so what it does with its
+        // history is as the first asked.
+        let mut kind = None;
+        for _ in 0..MAX_PATCHES {
+            let Some(nav) = p.ctx.nav.take() else { break };
+            let kind = *kind.get_or_insert(nav.kind());
+            match nav {
+                Nav::Patch(to) | Nav::ReplacePatch(to) if self.patch(p, &to).await => {
+                    going = Some(Going::Patch(json!({"to": to, "kind": kind})));
+                }
+                // (A patch to another view's route navigates there instead.)
+                Nav::Patch(to) | Nav::ReplacePatch(to) | Nav::Navigate(to) | Nav::ReplaceNavigate(to) => {
+                    going = Some(Going::Navigate(nav_json(&to, kind, self.flash_token(&p.ctx.flash))));
+                    break;
+                }
+                Nav::Redirect(to) => {
+                    going = Some(Going::Redirect(nav_json(&to, kind, self.flash_token(&p.ctx.flash))));
+                    break;
                 }
             }
-            Some(Nav::Navigate(to)) => Some(Going::Navigate(nav_json(&to, self.flash_token(&p.ctx.flash)))),
-            Some(Nav::Redirect(to)) => Some(Going::Redirect(nav_json(&to, self.flash_token(&p.ctx.flash)))),
-        };
+        }
+        p.ctx.nav = None;
         (p.diff(), going)
     }
 
@@ -1278,6 +1519,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, tx: tx.clone(), alive: alive_rx };
         let flash = self.verify_flash(pl["flash"].as_str());
         let mut ctx = LiveContext::new(self.state.clone(), conn.session.clone(), location(path, query), flash, conn.lang.clone(), Some(mailbox));
+        ctx.action = ls.routes[ri].action;
         ctx.csrf = self.signer.sign("csrf", &json!({}), now());
         ctx.connections = self.pages.counter().clone();
         ctx.client = conn.client;
@@ -1286,10 +1528,15 @@ impl<S: Send + Sync + 'static> Live<S> {
         ctx.who = crate::pure::rate::Who::of((self.who)(&conn.session), conn.client.map(|a| a.ip()));
         let join_refused = |r: Refusal| match r {
             Refusal::Redirect(to) => refuse(json!({"redirect": {"to": to}})),
+            // A page that was open, and is refused now it's back (no longer an admin's, say): the
+            // client loads it again at once, and so shows the refusal. At a page's first join it
+            // waits a few seconds first, or a check that refuses only sockets would have it
+            // reload without end.
+            Refusal::Status(..) if pl["params"]["_mounts"].as_u64().is_some_and(|n| n > 0) => refuse(json!({"reason": "unauthorized"})),
             Refusal::Status(_, m) => refuse(json!({"reason": conn.lang.t(&m)})),
         };
         if let Some(h) = &ls.on_mount
-            && let Err(r) = h(&ctx.session, &self.state)
+            && let Err(r) = h(&mut ctx).await
         {
             return join_refused(r);
         }
@@ -1298,10 +1545,10 @@ impl<S: Send + Sync + 'static> Live<S> {
             Err(r) => return join_refused(r),
         };
         view.handle_params(&mut ctx, &params).await;
-        match ctx.nav.take() {
-            Some(Nav::Navigate(to) | Nav::Patch(to) | Nav::Replace(to)) => return refuse(json!({"live_redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
-            Some(Nav::Redirect(to)) => return refuse(json!({"redirect": nav_json(&to, self.flash_token(&ctx.flash))})),
-            None => {}
+        if let Some(nav) = ctx.nav.take() {
+            let how = if matches!(nav, Nav::Redirect(_)) { "redirect" } else { "live_redirect" };
+            let kind = nav.kind();
+            return refuse(json!({how: nav_json(&nav.into_url(), kind, self.flash_token(&ctx.flash))}));
         }
         let rendered = render(view.as_ref(), ls.layout.as_ref(), &ctx);
         let mut json = rendered.to_json();
@@ -1360,10 +1607,10 @@ impl<S: Send + Sync + 'static> Live<S> {
     }
 }
 
-fn nav_json(to: &str, flash: Option<String>) -> Value {
+fn nav_json(to: &str, kind: &str, flash: Option<String>) -> Value {
     let mut m = Map::new();
     m.insert("to".into(), json!(to));
-    m.insert("kind".into(), json!("push"));
+    m.insert("kind".into(), json!(kind));
     if let Some(f) = flash {
         m.insert("flash".into(), json!(f));
     }

@@ -51,6 +51,7 @@ $peers    ]
   },
   "db": { "path": "$RUN/n$i.redb", "compact_every_slots": 8 },
   "http": "127.0.0.1:$((HTTP_BASE + i))",
+  "mail": { "print_text": true },
   "secret_file": "$RUN/secret"
 }
 EOF
@@ -150,7 +151,8 @@ if ((CHECK)); then
     expect "the invitation works once" "$(post 1 /join "$RUN/x.jar" "token=$token" username=yan 'password=correct horse' 'confirm=correct horse' | sed 's/.*&//')" "problem=used"
     expect "admin opens registration again" "$(post 1 /users/signups "$RUN/admin.jar" open=true)" "$(url 1)/users?done=signups-opened"
 
-    # Email: without a mail server, each node writes the emails it sends to its journal.
+    # Email: without a mail server, each node of a cluster on this machine writes the emails
+    # it sends to its journal, whole.
     # mailed WHAT: the token of the last link to WHAT (confirm-email or reset) in any journal.
     mailed() {
         local line=""
@@ -162,7 +164,7 @@ if ((CHECK)); then
         sed 's/.*token=//' <<<"$line" | python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.stdin.read().strip()))'
     }
     expect "ann logs in on n0" "$(post 0 /login "$RUN/ann.jar" username=ann 'password=battery staple')" "$(url 0)/"
-    expect "ann gives her address on n0" "$(post 0 /account/email "$RUN/ann.jar" email=ann@example.com)" "$(url 0)/account?done=email-sent"
+    expect "ann gives her address on n0" "$(post 0 /account/email "$RUN/ann.jar" email=ann@example.com 'current=battery staple')" "$(url 0)/account?done=email-sent"
     expect "she confirms it on n1, with the emailed link" "$(post 1 /confirm-email "$RUN/x.jar" "token=$(mailed confirm-email)")" "$(url 1)/confirm-email?done=email-confirmed"
     expect "she asks for a reset by address on n2" "$(post 2 /forgot "$RUN/x.jar" who=ann@example.com)" "$(url 2)/forgot?done=sent"
     reset_token=$(mailed reset)
@@ -203,7 +205,7 @@ if ((CHECK)); then
         for _ in $(seq 120); do psql "$pg" -c 'SELECT 1' >/dev/null 2>&1 && break; sleep 0.5; done
         psql "$pg" -q -f "$RUN/export.sql" >"$RUN/psql.out" 2>&1
         expect "the export loads into PostgreSQL, with every user" "$(psql "$pg" -At -c 'SELECT string_agg(username, $$,$$ ORDER BY username) FROM "user"')" "admin,ann,zed"
-        docker rm -f "$cid" >/dev/null
+        docker rm -f --volumes "$cid" >/dev/null
     fi
 else
     for ((i = 0; i < N; i++)); do echo "node $i: $(url $i)/"; done

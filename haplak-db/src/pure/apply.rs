@@ -122,6 +122,9 @@ pub enum Outcome {
     /// A row (`key`, of `model`) would have had less for its bounded sum `sum` than its bound,
     /// sum `by_sum` of model `by`, for it: `short_by` less. Nothing was applied.
     BelowSum { model: TableId, sum: String, key: Key, by: TableId, by_sum: String, short_by: Amount },
+    /// A row (`key`, of `model`) would have had more for its bounded sum `sum` than its bound,
+    /// sum `by_sum` of model `by`, for it: `over_by` more. Nothing was applied.
+    AboveSum { model: TableId, sum: String, key: Key, by: TableId, by_sum: String, over_by: Amount },
     /// It was decided after the time until which it counted ([`Envelope::until`]): nothing was
     /// applied.
     Expired,
@@ -151,7 +154,7 @@ impl std::fmt::Display for Halt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Halt::UnknownFormat(v) if *v < OLDEST_FORMAT => write!(f, "transaction format {v}: {}", super::upgrade::STARTS_AFRESH),
-            Halt::UnknownFormat(v) => write!(f, "transaction format {v} is newer than this code (format {})", super::envelope::FORMAT),
+            Halt::UnknownFormat(v) => write!(f, "transaction format {v} is newer than this code (format {})", super::envelope::NEWEST_FORMAT),
         }
     }
 }
@@ -373,32 +376,40 @@ fn decide<S: Store>(store: &S, e: &Envelope) -> Outcome {
     if let Some((model, sum)) = overflow(store, &finals) {
         return Outcome::SumOverflow { model, sum };
     }
-    if let Some(below) = below(store, &finals) {
-        return below;
+    if let Some(broken) = broken_bound(store, &finals) {
+        return broken;
     }
     Outcome::Committed
 }
 
-/// The first bound (`SumDef::at_least`) the writes would break: a row whose value for a
-/// bounded sum would be less than the other model's total for the group that is the row. Each
-/// row written of a bounded model is checked, and each row whose group's total the writes
-/// change. A row with no value for the sum (none, or written before the bound) isn't bounded.
-fn below<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> Option<Outcome> {
+/// The first bound (`SumDef::at_least`, `SumDef::at_most`) the writes would break: a row whose
+/// value for a bounded sum would be less, or more, than the other model's total for the group
+/// that is the row. Each row written of a bounded model is checked, and each row whose group's
+/// total the writes change. A row with no value for the sum (none, or written before the bound)
+/// isn't bounded, and an upper bound isn't in force while the other model's sum is building, as
+/// its totals are too low until then.
+fn broken_bound<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> Option<Outcome> {
     let changes = total_changes(store, finals);
     let puts_sums = finals.values().any(|w| matches!(w, Write::Put { sums, .. } if !sums.is_empty()));
     if changes.is_empty() && !puts_sums {
         return None;
     }
     let schema = store.recorded_schema();
-    let bounds: Vec<(TableId, &String, &SumRef)> =
-        schema.models.iter().flat_map(|(m, d)| d.sums.iter().filter(|(_, s)| !s.building).filter_map(move |(n, s)| s.at_least.as_ref().map(|r| (*m, n, r)))).collect();
+    let built = |r: &SumRef| schema.models.get(&r.model).and_then(|d| d.sums.get(&r.sum)).is_some_and(|s| !s.building);
+    let mut bounds: Vec<(TableId, &String, &SumRef, Bound)> = Vec::new();
+    for (model, def) in &schema.models {
+        for (name, sum) in def.sums.iter().filter(|(_, s)| !s.building) {
+            bounds.extend(sum.at_least.iter().map(|r| (*model, name, r, Bound::AtLeast)));
+            bounds.extend(sum.at_most.iter().filter(|r| built(r)).map(|r| (*model, name, r, Bound::AtMost)));
+        }
+    }
     let mut checks: BTreeSet<(usize, Key)> = BTreeSet::new();
-    for (i, (model, _, r)) in bounds.iter().enumerate() {
+    for (i, (model, _, r, _)) in bounds.iter().enumerate() {
         checks.extend(finals.iter().filter(|((m, _), w)| m == model && matches!(w, Write::Put { .. })).map(|((_, k), _)| (i, k.clone())));
         checks.extend(changes.keys().filter(|(m, s, _)| *m == r.model && *s == r.sum).map(|(_, _, g)| (i, g.clone())));
     }
     for (i, key) in checks {
-        let (model, name, r) = bounds[i];
+        let (model, name, r, bound) = bounds[i];
         let value = match finals.get(&(model, key.clone())) {
             Some(Write::Put { sums, .. }) => sums.get(name).copied(),
             Some(Write::Remove { .. }) => None,
@@ -407,11 +418,21 @@ fn below<S: Store>(store: &S, finals: &BTreeMap<(TableId, Key), &Write>) -> Opti
         let Some(value) = value else { continue };
         let change = changes.get(&(r.model, r.sum.clone(), key.clone())).copied().unwrap_or_default();
         let total = store.sum_total(r.model, &r.sum, &key) + change;
-        if value < total {
-            return Some(Outcome::BelowSum { model, sum: name.clone(), key, by: r.model, by_sum: r.sum.clone(), short_by: total - value });
+        let (sum, by, by_sum) = (name.clone(), r.model, r.sum.clone());
+        match bound {
+            Bound::AtLeast if value < total => return Some(Outcome::BelowSum { model, sum, key, by, by_sum, short_by: total - value }),
+            Bound::AtMost if value > total => return Some(Outcome::AboveSum { model, sum, key, by, by_sum, over_by: value - total }),
+            _ => {}
         }
     }
     None
+}
+
+/// Which side of the other model's total a bounded value stays on.
+#[derive(Clone, Copy)]
+enum Bound {
+    AtLeast,
+    AtMost,
 }
 
 /// The first sum (its model and name) whose total the writes would take past its type.
@@ -950,7 +971,7 @@ mod tests {
         let unknown_index = Envelope::new(vec![], vec![put(ITEM, 1, "1", &[("colour", "red")])]);
         assert!(matches!(apply(&mut s, 1, 0, &unknown_index), Outcome::Invalid { .. }));
         assert!(matches!(apply_command(&mut s, 2, 0, "not json"), Ok(Outcome::Invalid { .. })));
-        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":9,"writes":[]}"#), Err(Halt::UnknownFormat(9)));
+        assert_eq!(apply_command(&mut s, 3, 0, r#"{"format":10,"writes":[]}"#), Err(Halt::UnknownFormat(10)));
         assert_eq!(s.applied_index(), 3, "a halt does not count as applied");
         assert!(s.scan(ITEM, &KeyRange::all()).is_empty());
     }
@@ -1120,6 +1141,89 @@ mod tests {
                 // A product written before the bound (no value for the sum) isn't bounded.
                 let bare = Write::Put { model: PRODUCT, key: 3u32.to_key(), value: json("{}"), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums: BTreeMap::new() };
                 assert!(matches!(refused(&mut s, vec![bare]), Outcome::Invalid { .. }), "a write lacking a sum's value is invalid already");
+            }
+        }
+
+        /// An order's `refunded` (a sum of its own) is at most its payments' `by_order`.
+        mod upper_bounds {
+            use super::*;
+            use crate::pure::schema::SumRef;
+
+            const ORDERS: TableId = 4;
+            const PAYMENT: TableId = 5;
+
+            fn schema(payments: &[(&str, bool)]) -> Schema {
+                let mut s = Schema::new().model(ORDERS, "Orders", 1, &[]).sum(ORDERS, "refunded", None).model(PAYMENT, "Payment", 1, payments);
+                if !payments.is_empty() {
+                    s = s.sum(PAYMENT, "by_order", Some("order"));
+                    s.models.get_mut(&ORDERS).unwrap().sums.get_mut("refunded").unwrap().at_most = Some(SumRef { model: PAYMENT, sum: "by_order".into() });
+                }
+                s
+            }
+
+            fn order(k: u32, refunded: i64) -> Write {
+                let sums = [("refunded".to_string(), Amount::from(refunded))].into();
+                Write::Put { model: ORDERS, key: k.to_key(), value: json("{}"), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums }
+            }
+
+            fn payment(k: u32, order: u32, amount: i64) -> Write {
+                let sums = [("by_order".to_string(), Amount::from(amount))].into();
+                let indexes = vec![IndexKey { index: "order".into(), key: order.to_key() }];
+                Write::Put { model: PAYMENT, key: k.to_key(), value: json("{}"), indexes, model_version: 0, items: vec![], stamps: Stamps::default(), sums }
+            }
+
+            fn unpay(k: u32) -> Write {
+                Write::Remove { model: PAYMENT, key: k.to_key() }
+            }
+
+            fn refused(s: &mut MemStore, writes: Vec<Write>) -> Outcome {
+                let at = s.applied_index();
+                apply(s, at, 0, &Envelope::new(vec![], writes))
+            }
+
+            fn above(order: u32, over_by: i64) -> Outcome {
+                Outcome::AboveSum { model: ORDERS, sum: "refunded".into(), key: order.to_key(), by: PAYMENT, by_sum: "by_order".into(), over_by: Amount::from(over_by) }
+            }
+
+            #[test]
+            fn a_row_may_never_have_more_than_its_bound() {
+                let mut s = MemStore::with_schema(&schema(&[("order", false)]));
+                // Nothing is paid yet, so nothing can be refunded, unless both are written at once.
+                assert_eq!(refused(&mut s, vec![order(1, 5)]), above(1, 5));
+                commit(&mut s, vec![order(1, 5), payment(1, 1, 5), order(2, 0)]);
+                assert_eq!(refused(&mut s, vec![order(1, 6)]), above(1, 1));
+                // What was paid can't go below what was refunded: not by a removal, a lower
+                // amount, or a move to another order.
+                assert_eq!(refused(&mut s, vec![unpay(1)]), above(1, 5));
+                assert_eq!(refused(&mut s, vec![payment(1, 1, 3)]), above(1, 2));
+                assert_eq!(refused(&mut s, vec![payment(1, 2, 5)]), above(1, 5));
+                // Unless the refund goes too, or another payment covers it, in the same write.
+                commit(&mut s, vec![unpay(1), payment(2, 1, 4), payment(3, 1, 1)]);
+                commit(&mut s, vec![unpay(2), order(1, 1)]);
+                // An order that has gone has no bound.
+                commit(&mut s, vec![Write::Remove { model: ORDERS, key: 1u32.to_key() }, unpay(3)]);
+            }
+
+            /// Totals still being built are too low, so they'd refuse what they shouldn't.
+            #[test]
+            fn an_upper_bound_waits_for_the_totals_to_be_built() {
+                let mut s = MemStore::with_schema(&schema(&[]));
+                let old = Write::Put { model: PAYMENT, key: 1u32.to_key(), value: json("{}"), indexes: vec![], model_version: 0, items: vec![], stamps: Stamps::default(), sums: BTreeMap::new() };
+                commit(&mut s, vec![old]);
+                let mut next = schema(&[("order", false)]);
+                next.models.values_mut().for_each(|d| d.version = 2);
+                let at = s.applied_index();
+                assert_eq!(apply(&mut s, at, 0, &Envelope::define(next.models)), Outcome::Committed);
+                let v2 = |w: Write| match w {
+                    Write::Put { model, key, value, indexes, items, stamps, sums, .. } => Write::Put { model, key, value, indexes, model_version: 2, items, stamps, sums },
+                    gone => gone,
+                };
+                // (The orders had no rows, so their own sum is ready.) Payment 1 isn't counted yet.
+                commit(&mut s, vec![v2(order(1, 5))]);
+                commit(&mut s, vec![v2(payment(1, 1, 5))]);
+                let at = s.applied_index();
+                assert_eq!(apply(&mut s, at, 0, &Envelope::finish(vec![PAYMENT])), Outcome::Committed);
+                assert_eq!(refused(&mut s, vec![v2(order(1, 6))]), above(1, 1));
             }
         }
 

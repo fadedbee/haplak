@@ -16,9 +16,8 @@
 //! the same contents; the run exits with an error if they aren't.
 //! The results are printed, and written to `<dir>/results.json`.
 //!
-//! **It is not run by `cargo test`, and must not be run at full size in the development VM**
-//! (it has only a few GB of disk): a human runs it on hardware of the plan's size. In the VM,
-//! run it at a few hundred thousand rows at most, to check that it works:
+//! **It is not run by `cargo test`, and at full size it needs a machine to match** (see below).
+//! To check that it works, a few hundred thousand rows will do, on any machine:
 //!
 //! ```text
 //! cargo run --release -p haplak-db --example billion -- run --dir /tmp/billion --rows 200000 \
@@ -372,7 +371,7 @@ fn run(a: RunArgs) {
     let free = haplak_consensus::disk::free_bytes(&s.dir).expect("the free space");
     if free < need && !a.force {
         eprintln!(
-            "{} has {:.1} GB free; {} rows need about {:.1} GB. Run this on hardware of the plan's size (see the source), or pass --force.",
+            "{} has {:.1} GB free; {} rows need about {:.1} GB. Run this on a machine with more, or pass --force.",
             s.dir.display(),
             free as f64 / 1e9,
             a.rows,

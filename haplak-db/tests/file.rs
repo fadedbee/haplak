@@ -1,4 +1,4 @@
-//! The database file (the billion-row plan's fixes 1 and 2): compacting it offline keeps
+//! The database file: compacting it offline keeps
 //! what is left; opening never compacts it, but reports how much is free; `haplak-db
 //! compact-file` compacts a stopped node's file but not one in use; and after a crash, the
 //! file reopens without redb's full repair (every durable commit saves its allocator state).

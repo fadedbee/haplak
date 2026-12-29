@@ -1,0 +1,4 @@
+<.form action={@save} class="card" phx-change="validate" id={@id}><button>Save</button></.form>
+<.form :if={@fixed} method="POST" action="/fixed" enctype="multipart/form-data">{@id}</.form>
+<.form method="get" action="/search"><input name="q"></.form>
+<.form :let={f = @form} phx-submit="save"><.input form={f} name="name"/></.form>

@@ -90,26 +90,24 @@ async fn an_address_is_unique_until_its_owner_is_forgotten() {
             .into_iter()
             .find(|u| u.username.as_deref() == Some(name))
     };
-    let base = "http://shop.example";
+    // Gives a customer this address, as their account page does.
+    let give = async |name: &str| {
+        let password = "correct horse battery";
+        let address = "ann@example.com";
+        let customer = user(name).unwrap();
+        let base = "http://shop.example";
+        ctx.auth
+            .set_email(None, &customer, password, address, &lang, base)
+            .await
+    };
 
-    let address = "ann@example.com";
-    ctx.auth
-        .set_email(&user("ann").unwrap(), address, &lang, base)
-        .await
-        .unwrap();
-    let taken = ctx
-        .auth
-        .set_email(&user("bob").unwrap(), address, &lang, base)
-        .await;
-    assert!(taken.is_err(), "the address is ann's");
+    give("ann").await.unwrap();
+    assert!(give("bob").await.is_err(), "the address is ann's");
 
     shop::customers::forget(&ctx.db, user("ann").unwrap().id)
         .await
         .unwrap();
-    let freed = ctx
-        .auth
-        .set_email(&user("bob").unwrap(), address, &lang, base)
-        .await;
+    let freed = give("bob").await;
     assert!(freed.is_ok(), "{freed:?}");
     cluster.stop().await;
 }

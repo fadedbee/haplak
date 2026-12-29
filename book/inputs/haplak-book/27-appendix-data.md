@@ -27,9 +27,13 @@ All three need haplak's `export` feature, and write the same formats.
 | `--format` | `json` (JSON Lines, the default), `mariadb` or `postgres` |
 | `--models` | which models, by name or table, comma-separated (default: every one) |
 | `--since SLOT` | only the changes from that slot on (below) |
-| `--backup` | include fields marked `#[export(skip)]`, and copy blobs to `<output>.blobs/` |
+| `--backup` | include fields marked `#[export(skip)]` or `#[secret]`, and copy blobs to `<output>.blobs/` |
 | `--gzip` | compress the output |
 | `-o FILE` | where to write (default: standard output) |
+
+A model whose primary key is marked `#[export(skip)]` or `#[secret]` is left out whole, unless
+it's a backup, since its rows couldn't be told apart without their keys. `shop export` says
+which it left out.
 
 ## What a SQL Export Holds
 

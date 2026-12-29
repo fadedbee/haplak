@@ -4,6 +4,7 @@
   <h2>{t("auth-invite-heading")}</h2>
   <p class="muted">{t("auth-invite-help")}</p>
   <p :if={@link.is_some()}>{t("auth-invite-made")} <code id="invite-link">{@link.as_deref().unwrap_or("")}</code></p>
+  <p :if={@link_problem.is_some()} class="error" role="alert">{@link_problem.as_deref().unwrap_or("")}</p>
   <form method="get" action={paths::invite()}>
     <input type="hidden" name="make" value="1">
     <button>{t("auth-invite-button")}</button>
@@ -30,8 +31,7 @@
 <section :if={@may_register && !@by_link}>
   <h2>{t("auth-register-someone")}</h2>
   <p class="muted">{t("auth-register-someone-help")}</p>
-  <form method="post" action={paths::users_register()} phx-change="validate" phx-submit="register" phx-trigger-action={@trigger}>
-    <input type="hidden" name="_csrf_token" value={&@csrf}>
+  <.form action={paths::users_register()} phx-change="validate" phx-submit="register" phx-trigger-action={@trigger}>
     <.form_problem form={&@form}/>
     <div :if={@ask_name && !@ask_email}>
       <.input form={&@form} name="username" label={t("auth-field-username")} required autocomplete="username" maxlength="32"/>
@@ -54,5 +54,5 @@
     <.input form={&@form} name="password" label={t("auth-field-password")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
     <.input form={&@form} name="confirm" label={t("auth-field-password-again")} type="password" required minlength="8" maxlength="128" autocomplete="new-password"/>
     <button>{t("auth-register-someone-button")}</button>
-  </form>
+  </.form>
 </section>

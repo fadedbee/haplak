@@ -89,6 +89,12 @@ chapter that changes the shop), so every listing compiles and is tested.
   `templates/boxes.tex`).
 - **`make check`:** tests and lints each stage (`STAGES="ch02 ch03"` for some), checks
   every listing, and builds the UK reading PDF and the EPUB.
+- **`make check-code`:** just the stages. One that hasn't changed since it last passed (its
+  files, the framework's crates, the locked dependencies and the toolchain) is skipped,
+  unless you add `AGAIN=1`. A stage's test programs run four at a time (`AT_ONCE=2` for a
+  machine short of memory).
+- **`make check-quick`:** for use while working. It lints every stage, but tests only the
+  last chapter's, so run `make check-code` before you finish.
 - **`tools/`:** `stage-diff.sh ch02 ch03` (what a chapter changes), `forward.sh start|finish
   chNN` (carries a fix to every later stage) and `stage-report.sh` (each stage's changed
   files, and whether the text shows them).

@@ -28,7 +28,7 @@
 //! the basket comes first in a line's key.
 //!
 //! This layer is byte-level: keys are [`Key`]s and values [`Value`]s. The typed API
-//! (step 3 of the plan) is built on it.
+//! is built on it.
 //!
 //! Pure: no IO, clocks or threads.
 
@@ -137,6 +137,12 @@ impl<'s, S: Snapshot> RawTx<'s, S> {
     /// The rows this transaction writes (`None`: removes), each with its secondary keys.
     pub fn writes(&self) -> impl Iterator<Item = (TableId, &Key, Option<&RowView>)> {
         self.writes.iter().map(|((m, k), w)| (*m, k, w.as_ref()))
+    }
+
+    /// A row's secondary keys before this transaction (none, if there was no such row). **Not
+    /// recorded as a read**, as [`RawTx::peek_sum_value`] isn't.
+    pub fn peek_indexes_before(&self, model: TableId, key: &Key) -> Vec<IndexKey> {
+        self.snap.get(model, key).map(|r| r.indexes).unwrap_or_default()
     }
 
     /// How many rows `model` has (or, with `of`, how many have that key of that index), as

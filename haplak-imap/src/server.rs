@@ -1,6 +1,7 @@
 //! Serving IMAP connections: [`serve`] reads commands with imap-codec, keeps the session's
 //! state, and asks a [`Server`] to log people in and a [`Store`] for their mail.
 
+use crate::pure::input::Input;
 use crate::pure::mime;
 use crate::pure::names::{self, SEPARATOR};
 use crate::pure::search::{Candidate, matches_all, needs_message};
@@ -8,7 +9,7 @@ use crate::pure::selected::{NoSuchMessage, Selected, Told, uid_ranges};
 use crate::pure::types::{Changes, Flags, MailboxInfo, Meta, Op, apply};
 use crate::stream::Stream;
 use chrono::{DateTime as Chrono, FixedOffset};
-use imap_codec::fragmentizer::{FragmentInfo, Fragmentizer, LiteralAnnouncement};
+use imap_codec::fragmentizer::{FragmentInfo, LiteralAnnouncement};
 use imap_codec::imap_types::IntoStatic;
 use imap_codec::imap_types::auth::{AuthMechanism, AuthenticateData};
 use imap_codec::imap_types::command::{Command, CommandBody, FetchModifier, SelectParameter, StoreModifier};
@@ -27,6 +28,7 @@ use imap_codec::imap_types::search::SearchKey;
 use imap_codec::imap_types::sequence::{SeqOrUid, Sequence, SequenceSet};
 use imap_codec::imap_types::status::{StatusDataItem, StatusDataItemName};
 use imap_codec::{AuthenticateDataCodec, CommandCodec, GreetingCodec, IdleDoneCodec, ResponseCodec, encode::Encoder};
+use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -124,6 +126,14 @@ pub trait Store: Send {
     fn quota(&mut self) -> impl Future<Output = Answer<Quota>> + Send;
     /// Waits until something in the account may have changed.
     fn changed(&mut self) -> impl Future<Output = ()> + Send;
+    /// Room for a literal of `bytes` (a message to append), asked for before the client is told
+    /// to send it, and given back by dropping it once the command has been carried out. `None`
+    /// refuses it, for the client to try later. A store that serves many connections should
+    /// limit how much they hold between them.
+    fn room(&mut self, bytes: u32) -> Option<Box<dyn Send>> {
+        let _ = bytes;
+        Some(Box::new(()))
+    }
     /// Whether the login still holds (its app password hasn't been taken back, say).
     fn still(&mut self) -> impl Future<Output = bool> + Send;
 }
@@ -150,19 +160,23 @@ pub struct Config {
 /// How long to wait for a client.
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
-    /// Before it has logged in.
+    /// To log in, in all, from the greeting.
     pub login: Duration,
     /// For its next command once it has (RFC 9051 asks for at least 30 minutes).
     pub idle: Duration,
+    /// For more of a command it has begun, a literal included, each time it pauses.
+    pub command: Duration,
     /// For a handshake.
     pub handshake: Duration,
     /// Before an IDLE is ended for it, to be begun again.
     pub idle_command: Duration,
+    /// To take any more of what it's being sent. A client that has stopped reading is sent away.
+    pub write: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Timeouts {
-        Timeouts { login: Duration::from_secs(60), idle: Duration::from_secs(1800), handshake: Duration::from_secs(30), idle_command: Duration::from_secs(1740) }
+        Timeouts { login: Duration::from_secs(60), idle: Duration::from_secs(1800), command: Duration::from_secs(60), handshake: Duration::from_secs(30), idle_command: Duration::from_secs(1740), write: Duration::from_secs(60) }
     }
 }
 
@@ -172,6 +186,12 @@ const MAX_FAILURES: u32 = 3;
 const MAX_NON_SYNC: u32 = 4096;
 /// The longest command, but for APPEND's message.
 const MAX_COMMAND: u32 = 64 * 1024;
+/// The longest before anyone has logged in, literals included.
+const BEFORE_LOGIN: u32 = 8 * 1024;
+/// How much of an answer waits before it is sent, though the command hasn't ended.
+const SEND_AT: usize = 64 * 1024;
+/// The longest LIST pattern, in bytes.
+const MAX_PATTERN: usize = 1024;
 
 fn text(s: &str) -> Text<'static> {
     Text::try_from(s.to_string()).unwrap_or_else(|_| Text::try_from("...").expect("text"))
@@ -212,8 +232,18 @@ enum Next {
     StartTls,
     Idle(Tag<'static>),
     Authenticate(Tag<'static>),
+    /// Whose answer may be large, so that it's sent as it's made.
+    Fetch(Box<Fetch>),
     /// Too many wrong logins.
     Close,
+}
+
+struct Fetch {
+    tag: Tag<'static>,
+    set: SequenceSet,
+    names: MacroOrMessageDataItemNames<'static>,
+    uid: bool,
+    modifiers: Vec<FetchModifier>,
 }
 
 struct Session<'a, S: Server> {
@@ -243,143 +273,187 @@ where
     }
     let mut session = Session { server, config, client, tls: stream.is_tls(), starttls: matches!(tls, Tls::Starttls(_)), store: None, selected: None, condstore: false, qresync: false, utf8: false, failures: 0, out: Vec::new() };
     let greeting = Greeting { kind: GreetingKind::Ok, code: Some(Code::Capability(session.capabilities())), text: text("IMAP4rev1 ready") };
-    stream.write_all(&GreetingCodec::default().encode(&greeting).dump()).await?;
-    stream.flush().await?;
+    send(&mut stream, &GreetingCodec::default().encode(&greeting).dump(), timeouts).await?;
     let result = run(&mut stream, &tls, &mut session, timeouts).await;
     let _ = timeout(Duration::from_secs(5), stream.shutdown()).await;
     result
 }
 
+/// Runs a connection from its greeting to its end.
 async fn run<T, S>(stream: &mut Stream<T>, tls: &Tls, session: &mut Session<'_, S>, timeouts: Timeouts) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send,
     S: Server,
 {
-    let mut fragments = Fragmentizer::new(session.config.append_limit.saturating_add(MAX_COMMAND));
+    let mut input = Input::new(BEFORE_LOGIN);
+    // One limit for all of it, whatever the client does: it can't be put off by sending a little
+    // at a time, by not reading the answers, or by never pausing.
+    let logged_in = match timeout(timeouts.login, turns(stream, tls, session, &mut input, timeouts)).await {
+        Ok(ended) => ended?,
+        Err(_) => return say_bye(stream, "Too slow").await,
+    };
+    if logged_in {
+        input.restart(MAX_COMMAND);
+        turns(stream, tls, session, &mut input, timeouts).await?;
+    }
+    Ok(())
+}
+
+/// Reads and answers commands until the connection ends, or the client logs in: whether it has
+/// just done so.
+async fn turns<T, S>(stream: &mut Stream<T>, tls: &Tls, session: &mut Session<'_, S>, input: &mut Input, timeouts: Timeouts) -> io::Result<bool>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+    S: Server,
+{
+    let logging_in = session.store.is_none();
+    let most = if logging_in { BEFORE_LOGIN } else { MAX_COMMAND };
     let mut buf = vec![0u8; 64 * 1024];
+    // The store's room for this command's literal.
+    let mut room = None;
     loop {
-        let wait = if session.store.is_some() { timeouts.idle } else { timeouts.login };
-        let Some(info) = fragments.progress() else {
+        let Some(info) = input.progress() else {
+            let wait = if input.begun() { timeouts.command } else { timeouts.idle };
             match timeout(wait, stream.read(&mut buf)).await {
-                Err(_) => return say_bye(stream, "Too slow").await,
-                Ok(Ok(0)) => return Ok(()),
-                Ok(Ok(n)) => fragments.enqueue_bytes(&buf[..n]),
+                Err(_) => {
+                    say_bye(stream, "Too slow").await?;
+                    return Ok(false);
+                }
+                Ok(Ok(0)) => return Ok(false),
+                Ok(Ok(n)) => input.push(&buf[..n]),
                 Ok(Err(e)) => return Err(e),
             }
             continue;
         };
         if let FragmentInfo::Line { announcement: Some(LiteralAnnouncement { mode, length }), .. } = info {
-            let tag = fragments.decode_tag().map(|t| t.into_static());
-            let limit = session.config.append_limit.max(MAX_COMMAND);
             match mode {
-                LiteralMode::Sync if length <= limit => stream.write_all(b"+ OK\r\n").await?,
-                LiteralMode::Sync => {
-                    let refusal = match &tag {
-                        Some(tag) => tagged(tag.clone(), status(StatusKind::No, Some(Code::TooBig), "Too large")),
-                        None => Response::Status(Status::Bye(Bye { code: None, text: text("Too large") })),
-                    };
-                    stream.write_all(&encode(&refusal)).await?;
-                    if tag.is_none() {
-                        return Ok(());
+                LiteralMode::Sync => match session.make_room(input, length) {
+                    Ok(made) => {
+                        room = made.or(room);
+                        send(stream, b"+ OK\r\n", timeouts).await?;
                     }
-                    fragments.skip_message();
-                }
+                    Err((code, why)) => {
+                        let Some(tag) = input.command().decode_tag().map(|t| t.into_static()) else {
+                            say_bye(stream, why).await?;
+                            return Ok(false);
+                        };
+                        send(stream, &encode(&tagged(tag, status(StatusKind::No, Some(code), why))), timeouts).await?;
+                        input.restart(most);
+                        room = None;
+                    }
+                },
                 // A client that sends a large literal without waiting can't be stopped: it is
                 // sent away.
-                LiteralMode::NonSync if length > MAX_NON_SYNC => return say_bye(stream, "Literal too large").await,
+                LiteralMode::NonSync if length > MAX_NON_SYNC => {
+                    say_bye(stream, "Literal too large").await?;
+                    return Ok(false);
+                }
                 LiteralMode::NonSync => {}
             }
-            stream.flush().await?;
             continue;
         }
-        if !fragments.is_message_complete() {
+        if !input.command().is_message_complete() {
             continue;
         }
-        let decoded = fragments.decode_message(&CommandCodec::default()).map(|c| c.into_static());
-        let next = match decoded {
-            Ok(command) => session.command(command).await,
-            Err(_) => {
-                match fragments.decode_tag() {
-                    Some(tag) => session.say(tagged(tag.into_static(), status(StatusKind::Bad, None, "That isn't a command I understand"))),
-                    None => session.say(untagged(StatusKind::Bad, None, "That isn't a command I understand")),
-                }
+        let decoded = input.command().decode_message(&CommandCodec::default()).map(|c| c.into_static()).map_err(|_| ());
+        let tag = input.command().decode_tag().map(|t| t.into_static());
+        // Not kept twice while it's carried out.
+        input.restart(most);
+        let next = match (decoded, tag) {
+            (Ok(command), _) => session.command(command).await,
+            (Err(()), Some(tag)) => {
+                session.bad(tag, "That isn't a command I understand");
+                Next::Go
+            }
+            (Err(()), None) => {
+                session.say(untagged(StatusKind::Bad, None, "That isn't a command I understand"));
                 Next::Go
             }
         };
-        stream.write_all(&std::mem::take(&mut session.out)).await?;
-        stream.flush().await?;
+        room = None;
+        session.send_out(stream, timeouts).await?;
         match next {
             Next::Go => {}
-            Next::Logout | Next::Close => return Ok(()),
+            Next::Fetch(fetch) => {
+                session.fetch(*fetch, stream, timeouts).await?;
+                session.send_out(stream, timeouts).await?;
+            }
+            Next::Logout | Next::Close => return Ok(false),
             Next::StartTls => {
-                let Tls::Starttls(config) = tls else { return Ok(()) };
+                let Tls::Starttls(config) = tls else { return Ok(false) };
                 timeout(timeouts.handshake, stream.accept(config.clone())).await??;
                 session.tls = true;
                 // Nothing sent before the handshake counts after it.
-                fragments = Fragmentizer::new(session.config.append_limit.saturating_add(MAX_COMMAND));
+                *input = Input::new(most);
             }
             Next::Authenticate(tag) => {
-                stream.write_all(b"+ \r\n").await?;
-                stream.flush().await?;
-                let data = loop {
-                    match fragments.progress() {
-                        Some(_) if fragments.is_message_complete() => break fragments.decode_message(&AuthenticateDataCodec::default()).map(|d| d.into_static()).ok(),
-                        Some(_) => continue,
-                        None => match timeout(timeouts.login, stream.read(&mut buf)).await {
-                            Ok(Ok(n)) if n > 0 => fragments.enqueue_bytes(&buf[..n]),
-                            Ok(Err(e)) => return Err(e),
-                            _ => return Ok(()),
-                        },
+                send(stream, b"+ \r\n", timeouts).await?;
+                while !input.complete() {
+                    match stream.read(&mut buf).await? {
+                        0 => return Ok(false),
+                        n => input.push(&buf[..n]),
                     }
-                };
+                }
+                let data = input.command().decode_message(&AuthenticateDataCodec::default()).map(|d| d.into_static()).ok();
+                input.restart(most);
                 let next = match data {
                     Some(AuthenticateData::Continue(bytes)) => session.plain(tag, bytes.declassify().clone()).await,
                     Some(AuthenticateData::Cancel) => {
-                        session.say(tagged(tag, status(StatusKind::Bad, None, "Cancelled")));
+                        session.bad(tag, "Cancelled");
                         Next::Go
                     }
                     None => {
-                        session.say(tagged(tag, status(StatusKind::Bad, None, "That isn't base 64")));
+                        session.bad(tag, "That isn't base 64");
                         Next::Go
                     }
                 };
-                stream.write_all(&std::mem::take(&mut session.out)).await?;
-                stream.flush().await?;
+                session.send_out(stream, timeouts).await?;
                 if matches!(next, Next::Close) {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             Next::Idle(tag) => {
-                stream.write_all(b"+ idling\r\n").await?;
-                stream.flush().await?;
+                send(stream, b"+ idling\r\n", timeouts).await?;
                 let began = tokio::time::Instant::now();
-                loop {
-                    if fragments.progress().is_some() && fragments.is_message_complete() {
-                        let done = fragments.decode_message(&IdleDoneCodec::default()).is_ok();
-                        session.say(tagged(tag.clone(), if done { status(StatusKind::Ok, None, "IDLE ended") } else { status(StatusKind::Bad, None, "Expected DONE") }));
-                        break;
-                    }
+                while !input.complete() {
                     let left = timeouts.idle_command.saturating_sub(began.elapsed());
                     let store = session.store.as_mut().expect("logged in");
                     tokio::select! {
-                        read = stream.read(&mut buf) => match read {
-                            Ok(0) => return Ok(()),
-                            Ok(n) => fragments.enqueue_bytes(&buf[..n]),
-                            Err(e) => return Err(e),
+                        read = stream.read(&mut buf) => match read? {
+                            0 => return Ok(false),
+                            n => input.push(&buf[..n]),
                         },
                         () = store.changed() => {
                             session.refresh(true).await;
                         }
-                        () = tokio::time::sleep(left) => return say_bye(stream, "Idled too long").await,
+                        () = tokio::time::sleep(left) => {
+                            say_bye(stream, "Idled too long").await?;
+                            return Ok(false);
+                        }
                     }
-                    stream.write_all(&std::mem::take(&mut session.out)).await?;
-                    stream.flush().await?;
+                    session.send_out(stream, timeouts).await?;
                 }
-                stream.write_all(&std::mem::take(&mut session.out)).await?;
-                stream.flush().await?;
+                let done = input.command().decode_message(&IdleDoneCodec::default()).is_ok();
+                input.restart(most);
+                if done { session.ok(tag, "IDLE ended") } else { session.bad(tag, "Expected DONE") }
+                session.send_out(stream, timeouts).await?;
             }
         }
+        if logging_in && session.store.is_some() {
+            return Ok(true);
+        }
     }
+}
+
+/// Sends the client something, for as long as it goes on taking it.
+async fn send<T: AsyncRead + AsyncWrite + Unpin>(stream: &mut Stream<T>, mut bytes: &[u8], timeouts: Timeouts) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match timeout(timeouts.write, stream.write(bytes)).await?? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => bytes = &bytes[n..],
+        }
+    }
+    timeout(timeouts.write, stream.flush()).await?
 }
 
 async fn say_bye<T: AsyncRead + AsyncWrite + Unpin>(stream: &mut Stream<T>, why: &str) -> io::Result<()> {
@@ -409,7 +483,22 @@ fn wire_name(name: &str, utf8: bool) -> Mailbox<'static> {
     Mailbox::from(AString::try_from(shown).unwrap_or_else(|_| AString::try_from("?").expect("a string")))
 }
 
+/// One item of a FETCH response, encoded, without the message's number and the brackets round
+/// them all: a message's items are sent one by one, as together they may be many times its size.
+fn encode_item(seq: u32, item: MessageDataItem<'static>) -> Vec<u8> {
+    let mut one = encode(&Response::Data(Data::Fetch { seq: nz(seq), items: Vec1::from(item) }));
+    let before = format!("* {} FETCH (", nz(seq)).len();
+    one.truncate(one.len().saturating_sub(")\r\n".len()));
+    one.drain(..before.min(one.len()));
+    one
+}
+
 impl<S: Server> Session<'_, S> {
+    /// Sends what is waiting.
+    async fn send_out<T: AsyncRead + AsyncWrite + Unpin>(&mut self, stream: &mut Stream<T>, timeouts: Timeouts) -> io::Result<()> {
+        send(stream, &std::mem::take(&mut self.out), timeouts).await
+    }
+
     fn say(&mut self, r: Response<'_>) {
         self.out.extend(encode(&r));
     }
@@ -458,6 +547,20 @@ impl<S: Server> Session<'_, S> {
         self.no(tag, code, &words);
     }
 
+    /// Room for a literal the client wants to send, if it may: what the store holds for it, if
+    /// it's large enough to ask. Or why not.
+    fn make_room(&mut self, input: &mut Input, length: u32) -> Result<Option<Box<dyn Send>>, (Code<'static>, &'static str)> {
+        if length <= MAX_NON_SYNC {
+            return Ok(None);
+        }
+        let Some(store) = self.store.as_mut().filter(|_| length <= self.config.append_limit.max(MAX_COMMAND)) else { return Err((Code::TooBig, "Too large")) };
+        let room = store.room(length).ok_or_else(|| (other("LIMIT"), "Too much is being sent just now: try again in a moment"))?;
+        if !input.grow(length) {
+            return Err((Code::TooBig, "Too large"));
+        }
+        Ok(Some(room))
+    }
+
     /// A mailbox name a client gave, as a path in UTF-8.
     fn path(&self, m: &Mailbox<'_>) -> Option<String> {
         let raw = match m {
@@ -465,9 +568,7 @@ impl<S: Server> Session<'_, S> {
             Mailbox::Other(o) => String::from_utf8_lossy(o.inner().as_ref()).into_owned(),
         };
         let name = if self.utf8 { raw } else { names::decode(&raw)? };
-        let name = name.trim_end_matches(SEPARATOR).to_string();
-        let inbox = name.len() >= 5 && name[..5].eq_ignore_ascii_case("INBOX") && (name.len() == 5 || name[5..].starts_with(SEPARATOR));
-        let name = if inbox { format!("INBOX{}", &name[5..]) } else { name };
+        let name = names::canonical(name.trim_end_matches(SEPARATOR));
         (!name.is_empty() && !name.split(SEPARATOR).any(str::is_empty)).then_some(name)
     }
 
@@ -574,8 +675,8 @@ impl<S: Server> Session<'_, S> {
             CommandBody::Status { mailbox, item_names } => self.status(tag, &mailbox, &item_names).await,
             CommandBody::Append { mailbox, flags, date, message } => {
                 let bytes = match message {
-                    LiteralOrLiteral8::Literal(l) => l.data().to_vec(),
-                    LiteralOrLiteral8::Literal8(l) => l.data.to_vec(),
+                    LiteralOrLiteral8::Literal(l) => l.into_inner().into_owned(),
+                    LiteralOrLiteral8::Literal8(l) => l.data.into_owned(),
                 };
                 let Some(name) = self.path(&mailbox) else { return self.no_mailbox(tag) };
                 if bytes.len() > self.config.append_limit as usize {
@@ -617,7 +718,7 @@ impl<S: Server> Session<'_, S> {
             CommandBody::Expunge => self.expunge(tag, None).await,
             CommandBody::ExpungeUid { sequence_set } => self.expunge(tag, Some(sequence_set)).await,
             CommandBody::Search { criteria, uid, .. } => self.search(tag, criteria.into_iter().collect(), uid).await,
-            CommandBody::Fetch { sequence_set, macro_or_item_names, uid, modifiers } => self.fetch(tag, &sequence_set, macro_or_item_names, uid, modifiers).await,
+            CommandBody::Fetch { sequence_set, macro_or_item_names, uid, modifiers } => return Next::Fetch(Box::new(Fetch { tag, set: sequence_set, names: macro_or_item_names, uid, modifiers })),
             CommandBody::Store { sequence_set, kind, response, flags, uid, modifiers } => self.store_flags(tag, &sequence_set, kind, response, &flags, uid, modifiers).await,
             CommandBody::Copy { sequence_set, mailbox, uid } => self.copy(tag, &sequence_set, &mailbox, uid, false).await,
             CommandBody::Move { sequence_set, mailbox, uid } => self.copy(tag, &sequence_set, &mailbox, uid, true).await,
@@ -799,11 +900,16 @@ impl<S: Server> Session<'_, S> {
         let decode = |s: &str| if self.utf8 { Some(s.to_string()) } else { names::decode(s) };
         let (Some(reference), Some(pattern)) = (decode(&reference), decode(&pattern)) else { return self.ok(tag, "LIST done") };
         let pattern = format!("{reference}{pattern}");
+        if pattern.len() > MAX_PATTERN {
+            return self.bad(tag, "That pattern is too long");
+        }
         let all = match self.store().mailboxes().await {
             Ok(all) => all,
             Err(p) => return self.problem(tag, p),
         };
         for m in &all {
+            // Long patterns and many mailboxes add up: other connections have their turns.
+            tokio::task::consume_budget().await;
             if !names::matches(&pattern, &m.name) {
                 continue;
             }
@@ -925,8 +1031,10 @@ impl<S: Server> Session<'_, S> {
         self.ok(tag, "SEARCH done");
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch(&mut self, tag: Tag<'static>, set: &SequenceSet, names: MacroOrMessageDataItemNames<'static>, uid: bool, modifiers: Vec<FetchModifier>) {
+    /// Sends what is asked of each message, with no more than one message, and one item of it, in
+    /// memory at a time.
+    async fn fetch<T: AsyncRead + AsyncWrite + Unpin>(&mut self, fetch: Fetch, stream: &mut Stream<T>, timeouts: Timeouts) -> io::Result<()> {
+        let Fetch { tag, set, names, uid, modifiers } = fetch;
         let mut names = match names {
             MacroOrMessageDataItemNames::Macro(m) => m.expand().into_iter().map(|n| n.into_static()).collect(),
             MacroOrMessageDataItemNames::MessageDataItemNames(n) => n,
@@ -935,7 +1043,10 @@ impl<S: Server> Session<'_, S> {
         for m in modifiers {
             match m {
                 FetchModifier::ChangedSince(n) => changed_since = Some(n.get()),
-                FetchModifier::Vanished if !(self.qresync && uid) => return self.bad(tag, "VANISHED needs QRESYNC and UID FETCH"),
+                FetchModifier::Vanished if !(self.qresync && uid) => {
+                    self.bad(tag, "VANISHED needs QRESYNC and UID FETCH");
+                    return Ok(());
+                }
                 FetchModifier::Vanished => {}
             }
         }
@@ -948,7 +1059,7 @@ impl<S: Server> Session<'_, S> {
         if changed_since.is_some() && !names.contains(&MessageDataItemName::ModSeq) {
             names.push(MessageDataItemName::ModSeq);
         }
-        let Some(seqs) = self.resolve(&tag, set, uid) else { return };
+        let Some(seqs) = self.resolve(&tag, &set, uid) else { return Ok(()) };
         let s = self.selected.as_ref().expect("selected");
         let (id, read_only) = (s.info.id, s.read_only);
         let mut wanted: Vec<(u32, Meta)> = seqs.into_iter().filter_map(|seq| s.at(seq).map(|m| (seq, m.clone()))).filter(|(_, m)| changed_since.is_none_or(|c| m.modseq > c)).collect();
@@ -970,6 +1081,14 @@ impl<S: Server> Session<'_, S> {
                 }
             }
         }
+        // Each is answered once, however often it's asked for (peeking or not, it's the same).
+        for n in &mut names {
+            if let MessageDataItemName::BodyExt { peek, .. } = n {
+                *peek = true;
+            }
+        }
+        let mut asked = HashSet::new();
+        names.retain(|n| asked.insert(n.clone()));
         let needs_raw = names.iter().any(|n| !matches!(n, MessageDataItemName::Flags | MessageDataItemName::Uid | MessageDataItemName::Rfc822Size | MessageDataItemName::InternalDate | MessageDataItemName::ModSeq));
         for (seq, meta) in wanted {
             let raw = if needs_raw {
@@ -977,18 +1096,30 @@ impl<S: Server> Session<'_, S> {
                     Ok(Some(raw)) => raw,
                     // Gone since: there's nothing to say of it.
                     Ok(None) => continue,
-                    Err(p) => return self.problem(tag, p),
+                    Err(p) => {
+                        self.problem(tag, p);
+                        return Ok(());
+                    }
                 }
             } else {
                 Vec::new()
             };
-            let items: Vec<MessageDataItem> = names.iter().filter_map(|n| item(n, &meta, &raw)).collect();
-            if let Ok(items) = Vec1::try_from(items) {
-                self.data(Data::Fetch { seq: nz(seq), items });
+            let mut any = false;
+            for item in names.iter().filter_map(|n| item(n, &meta, &raw)) {
+                self.out.extend(if any { b" ".to_vec() } else { format!("* {} FETCH (", nz(seq)).into_bytes() });
+                self.out.extend(encode_item(seq, item));
+                any = true;
+                if self.out.len() >= SEND_AT {
+                    self.send_out(stream, timeouts).await?;
+                }
+            }
+            if any {
+                self.out.extend(b")\r\n");
             }
         }
         self.refresh(false).await;
         self.ok(tag, "FETCH done");
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -26,18 +26,16 @@
     <a :if={@may_add} href={haplak::auth::paths::invite()}>
       {t("app-nav-add-people")}
     </a>
-    <form method="post" action={haplak::auth::paths::logout()}>
-      <input type="hidden" name="_csrf_token" value={@csrf}>
+    <.form action={haplak::auth::paths::logout()}>
       <button>{t("app-logout")}</button>
-    </form>
+    </.form>
   </nav>
   <nav :if={@user.is_none()}>
     <a href={haplak::auth::paths::login()}>{t("app-login")}</a>
     <a href={haplak::auth::paths::register()}>{t("app-register")}</a>
   </nav>
 </header>
-<form method="post" action={paths::language()} class="language">
-  <input type="hidden" name="_csrf_token" value={@csrf}>
+<.form action={paths::language()} class="language">
   <label for="locale">{t("app-language")}</label>
   <select id="locale" name="locale">
     <option :for={l <- &@langs} value={*l} selected={*l == @lang}>
@@ -45,7 +43,7 @@
     </option>
   </select>
   <button>{t("app-language-change")}</button>
-</form>
+</.form>
 <.flash_group flash={@flash}/>
 <main>{@inner}</main>
 <footer class="muted haplak-served-by">{t("app-served-by", node = @node)}</footer>

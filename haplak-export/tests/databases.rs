@@ -14,7 +14,8 @@ use common::*;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// A container, removed when dropped.
+/// A container, removed when dropped, with the volume its image keeps the database in (which
+/// `docker rm` leaves behind unless told, even for a container run with `--rm`).
 struct Container {
     id: String,
     port: u16,
@@ -22,7 +23,7 @@ struct Container {
 
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = Command::new("docker").args(["rm", "-f", &self.id]).output();
+        let _ = Command::new("docker").args(["rm", "-f", "--volumes", &self.id]).output();
     }
 }
 

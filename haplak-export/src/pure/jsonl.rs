@@ -66,8 +66,8 @@ pub struct Header {
     pub slot: u64,
     /// The effective time of slot `slot - 1` (RFC 3339, UTC).
     pub time: String,
-    /// A backup (`--backup`): fields marked `#[export(skip)]` are included, and blobs are
-    /// copied beside it, so `import` can restore it.
+    /// A backup (`--backup`): fields marked `#[export(skip)]` or `#[secret]` are
+    /// included, and blobs are copied beside it, so `import` can restore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backup: bool,
     /// For a change export: each model's version when it starts (it ends in `models`').

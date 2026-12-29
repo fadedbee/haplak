@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "haplak"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "clap",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-auth"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "axum",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "serde",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-db"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-db-macros"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "haplak-db-query",
  "proc-macro-crate",
@@ -1008,7 +1008,7 @@ version = "0.2.0"
 
 [[package]]
 name = "haplak-export"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-mail"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-view"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1071,6 +1071,7 @@ dependencies = [
  "fluent-syntax",
  "futures-util",
  "getrandom 0.3.4",
+ "haplak-config",
  "haplak-message",
  "haplak-view-macros",
  "icu_calendar",
@@ -1094,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-view-macros"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "fluent-syntax",
  "proc-macro-crate",

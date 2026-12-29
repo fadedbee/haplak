@@ -189,26 +189,32 @@ impl<'s> Tx<'s> {
         Ok(())
     }
 
-    /// Refuses the transaction if it would leave a row below a bound (`#[at_least(..)]`): a
-    /// row's value for a bounded sum less than the other model's total for the group that is
-    /// the row. Each row it writes of a bounded model is checked, and each row the bound's
-    /// groups name whose total it changes. `write` calls it once the closure has returned.
+    /// Refuses the transaction if it would leave a row outside a bound (`#[at_least(..)]`,
+    /// `#[at_most(..)]`): a row's value for a bounded sum less, or more, than the other model's
+    /// total for the group that is the row. Each row it writes of a bounded model is checked, and
+    /// each row the bound's groups name whose total it may have moved past it. `write` calls it once the closure has returned.
     ///
     /// **Not recorded as reads:** every node checks again as it applies the transaction, in
     /// the log's order, so a total that others change meanwhile needn't make this one
     /// conflict (a hundred customers taking teapots would otherwise take turns). A check on a
-    /// stale snapshot that passes is decided by the applier (`BelowSum` if it no longer
-    /// holds); one that refuses is looked at again on a fresh snapshot, as every refusal is.
+    /// stale snapshot that passes is decided by the applier (`BelowSum` or `AboveSum` if it
+    /// no longer holds); one that refuses is looked at again on a fresh snapshot, as every refusal is.
     pub(crate) fn check_bounds(&mut self) -> Result<(), Error> {
-        // Each bound in force: (bounded model, its sum, the other model's sum, that sum's index).
-        let mut bounds: Vec<(TableId, String, crate::pure::schema::SumRef, String)> = Vec::new();
+        // Each bound in force: (bounded model, its sum, the other model's sum, that sum's index,
+        // whether it is an upper one).
+        let mut bounds: Vec<(TableId, String, crate::pure::schema::SumRef, String, bool)> = Vec::new();
+        let recorded = |model: &TableId, sum: &str| self.recorded.models.get(model).and_then(|d| d.sums.get(sum)).filter(|s| !s.building);
         for (model, def) in &self.schema.models {
             for (name, sum) in &def.sums {
-                let Some(r) = &sum.at_least else { continue };
-                let recorded = self.recorded.models.get(model).and_then(|d| d.sums.get(name)).is_some_and(|s| s.at_least.as_ref() == Some(r) && !s.building);
-                let by = self.schema.models.get(&r.model).and_then(|d| d.sums.get(&r.sum)).and_then(|s| s.by.clone());
-                if let (true, Some(by)) = (recorded, by) {
-                    bounds.push((*model, name.clone(), r.clone(), by));
+                let Some(was) = recorded(model, name) else { continue };
+                let least = sum.at_least.iter().filter(|r| was.at_least.as_ref() == Some(r)).map(|r| (r, false));
+                // (Totals still being built are too low to be an upper bound.)
+                let most = sum.at_most.iter().filter(|r| was.at_most.as_ref() == Some(r) && recorded(&r.model, &r.sum).is_some()).map(|r| (r, true));
+                for (r, upper) in least.chain(most) {
+                    let by = self.schema.models.get(&r.model).and_then(|d| d.sums.get(&r.sum)).and_then(|s| s.by.clone());
+                    if let Some(by) = by {
+                        bounds.push((*model, name.clone(), r.clone(), by, upper));
+                    }
                 }
             }
         }
@@ -217,24 +223,31 @@ impl<'s> Tx<'s> {
         }
         let mut checks: std::collections::BTreeSet<(usize, Key)> = std::collections::BTreeSet::new();
         for (model, key, row) in self.txn.writes() {
-            for (i, (bounded, _, r, by)) in bounds.iter().enumerate() {
+            for (i, (bounded, _, r, by, upper)) in bounds.iter().enumerate() {
                 if model == *bounded && row.is_some() {
                     checks.insert((i, key.clone()));
                 }
-                // A row of the other model adds under its keys in the sum's index (removing one
-                // only lowers a total, which breaks no bound).
+                // A row of the other model adds under its keys in the sum's index. Removing one, or
+                // moving it to another group, only lowers a total, which breaks no lower bound,
+                // but may break an upper one.
                 if model == r.model && let Some(row) = row {
                     for ik in row.indexes.iter().filter(|ik| ik.index == *by) {
                         checks.insert((i, ik.key.clone()));
                     }
                 }
+                if model == r.model && *upper {
+                    checks.extend(self.txn.peek_indexes_before(model, key).into_iter().filter(|ik| ik.index == *by).map(|ik| (i, ik.key)));
+                }
             }
         }
         for (i, key) in checks {
-            let (bounded, name, r, by) = &bounds[i];
+            let (bounded, name, r, by, upper) = &bounds[i];
             let Some(value) = self.txn.peek_sum_value(*bounded, &key, name) else { continue };
             let total = self.txn.peek_sum(r.model, &r.sum, Some(&IndexKey { index: by.clone(), key: key.clone() }));
-            if value < total {
+            if *upper && value > total {
+                return Err(self.above(*bounded, name, r, value - total));
+            }
+            if !upper && value < total {
                 return Err(self.below(*bounded, name, r, total - value));
             }
         }
@@ -244,6 +257,11 @@ impl<'s> Tx<'s> {
     /// The error for a row of `model` left `short` below its bound on sum `sum`.
     pub(crate) fn below(&self, model: TableId, sum: &str, r: &crate::pure::schema::SumRef, short: Amount) -> Error {
         Error::BelowSum { model: self.name(model), field: sum.to_string(), by: self.name(r.model), sum: r.sum.clone(), short_by: short.to_string() }
+    }
+
+    /// The error for a row of `model` left `over` above its bound on sum `sum`.
+    fn above(&self, model: TableId, sum: &str, r: &crate::pure::schema::SumRef, over: Amount) -> Error {
+        Error::AboveSum { model: self.name(model), field: sum.to_string(), by: self.name(r.model), sum: r.sum.clone(), over_by: over.to_string().into() }
     }
 
     /// The rows of `M` whose index `index` has key `key` (a primary key of the model it

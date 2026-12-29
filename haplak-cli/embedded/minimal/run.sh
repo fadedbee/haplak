@@ -8,13 +8,16 @@
 #                   override dev.json's settings (--nodes 3, --http-base 9000, ...)
 #   ./run.sh stop N     while it serves: stop node N
 #   ./run.sh start N    start node N again
+#   ./run.sh kill N     kill node N at once, as a crash would: it tells nobody it's going
 #   ./run.sh status     each node's state, and the last change it applied
 #   ./run.sh open N     open node N's page in the browser
 #
-# Those four can also be typed, without ./run.sh, in the terminal where it serves.
+# Those five can also be typed, without ./run.sh, in the terminal where it serves. The up
+# arrow brings back earlier ones.
 #
 # The nodes' configs, secrets, data and logs are in .haplak/dev/ (or $HAPLAK_DEV), kept
-# between runs so what the app stored is still there. --fresh deletes them first.
+# between runs so what the app stored is still there. --fresh deletes them first, but for the
+# app's secret, so that pages already open in a browser can reconnect.
 
 set -u
 cd "$(dirname "$0")"
@@ -34,6 +37,7 @@ start() {
     running "$1" && die "node $1 is already running"
     "$(bin)" --config "$DEV/n$1.json" >>"$DEV/n$1.log" 2>&1 &
     echo $! >"$DEV/n$1.pid"
+    disown $! # or bash prints a line of its own when the node is killed
 }
 
 stop() {
@@ -45,13 +49,29 @@ stop() {
     rm -f "$DEV/n$1.pid"
 }
 
-# One command (stop N, start N, status or open N), given to ./run.sh or typed while it
+# Kills node N where it stands, so it can't tell its pages or the other nodes that it's going.
+# (Not called `kill`: the script uses bash's own.)
+crash() {
+    local pid
+    running "$1" || { echo "node $1 is not running"; return; }
+    pid=$(pid_of "$1")
+    kill -KILL "$pid"
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    rm -f "$DEV/n$1.pid"
+    echo "node $1 killed"
+}
+
+# One command (stop N, start N, kill N, status or open N), given to ./run.sh or typed while it
 # serves.
 act() {
     case "${1:-}" in
     stop | start)
         [ $# = 2 ] || die "usage: $1 N"
         "$1" "$2"
+        ;;
+    kill)
+        [ $# = 2 ] || die "usage: kill N"
+        crash "$2"
         ;;
     status)
         for i in $(nodes); do
@@ -64,18 +84,19 @@ act() {
         if command -v xdg-open >/dev/null; then xdg-open "$url"; elif command -v open >/dev/null; then open "$url"; else echo "$url"; fi
         ;;
     "") ;;
-    *) die "$1? The commands are stop N, start N, status and open N" ;;
+    *) die "$1? The commands are stop N, start N, kill N, status and open N" ;;
     esac
 }
 
 case "${1:-}" in
-stop | start | status | open)
+stop | start | kill | status | open)
     act "$@"
     exit
     ;;
 esac
 
-# Serving: the options, then the build.
+# Serving: the options, then the build. (An empty list is written ${flags[@]+..}, as the bash of
+# macOS, 3.2, takes it for an unset variable.)
 fresh=0
 cargo_flags=()
 flags=()
@@ -90,12 +111,14 @@ for i in $(nodes); do running "$i" && die "node $i is already running (./run.sh 
 
 echo "building $APP..."
 # Cargo reports each binary it built as JSON, which says where it is.
-built=$(cargo build "${cargo_flags[@]}" --bin "$APP" --message-format=json-render-diagnostics) || exit 1
+built=$(cargo build ${cargo_flags[@]+"${cargo_flags[@]}"} --bin "$APP" --message-format=json-render-diagnostics) || exit 1
 binary=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' <<<"$built" | tail -1)
 [ -n "$binary" ] || die "cargo built no $APP binary"
 
-((fresh)) && rm -rf "$DEV"
-"$binary" cluster-config --dir "$DEV" "${flags[@]}" | sed 's/^/run.sh: /' || exit 1
+# --fresh keeps the app's secret, so that pages already open can reconnect. (For a new secret,
+# delete the whole directory.)
+((fresh)) && [ -d "$DEV" ] && find "$DEV" -mindepth 1 -maxdepth 1 ! -name secret -exec rm -rf {} +
+"$binary" cluster-config --dir "$DEV" ${flags[@]+"${flags[@]}"} | sed 's/^/run.sh: /' || exit 1
 [ "${PIPESTATUS[0]}" = 0 ] || exit 1
 echo "$binary" >"$DEV/bin"
 
@@ -127,9 +150,14 @@ finish() {
     exit 0
 }
 trap finish INT TERM
-echo "run.sh: serving until Ctrl-C; type stop N, start N, status or open N"
+echo "run.sh: serving until Ctrl-C; type stop N, start N, kill N, status or open N"
 # Each typed command runs in a subshell, so a mistake in one doesn't end the serving.
 if [ -t 0 ]; then
-    while read -r -a words; do (act "${words[@]}"); done
+    while read -e -r line; do # -e: with readline, so the up arrow works
+        read -r -a words <<<"$line"
+        ((${#words[@]})) || continue
+        history -s -- "$line"
+        (act "${words[@]}")
+    done
 fi
 wait

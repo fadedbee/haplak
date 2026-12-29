@@ -97,7 +97,7 @@ async fn a_node_tells_its_dns_whether_it_serves() {
         assert!(Instant::now() < deadline, "node 0 still says it serves, alone");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // A few seconds later it tells its live pages to leave (and refuses new ones).
+    // A few seconds later it tells its live pages to leave, once another node can take them.
     let stopped_serving = Instant::now();
     let pages = n0.context.sessions.pages().clone();
     while pages.leaving().is_none() {

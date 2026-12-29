@@ -96,7 +96,8 @@ pub struct FieldDef {
     /// `#[export(skip)]`: left out of exports (personal data, say), but for a backup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub export_skip: bool,
-    /// `#[secret]`: a password's hash, say, which the data console and its page never show.
+    /// `#[secret]`: a password's hash, say, which the data console and its page never show,
+    /// and which is left out of exports, but for a backup.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
     /// Its Rust name, where serde's (`name`) differs: what queries call it.
@@ -134,6 +135,11 @@ impl FieldDef {
     /// What queries call it: its Rust name.
     pub fn query_name(&self) -> &str {
         self.rust_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Whether exports that aren't backups hold it: neither `#[export(skip)]` nor `#[secret]`.
+    pub fn exported(&self) -> bool {
+        !(self.export_skip || self.secret)
     }
 
     pub fn new(name: &str, shape: Shape) -> FieldDef {

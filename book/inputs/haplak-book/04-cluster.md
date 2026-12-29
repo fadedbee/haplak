@@ -23,9 +23,8 @@ building shop...
 run.sh: wrote .haplak/dev/n0.json
 run.sh: wrote .haplak/dev/n1.json
 run.sh: wrote .haplak/dev/n2.json
-run.sh: wrote .haplak/dev/secret (mode 0600)
 run.sh: wrote .haplak/dev/node-secret (mode 0600)
-run.sh: serving until Ctrl-C; type stop N, start N, status or open N
+run.sh: serving until Ctrl-C; type stop N, start N, kill N, status or open N
 n0 | seeded the catalogue with 8 products
 n0 | serving http://127.0.0.1:8080
 n1 | serving http://127.0.0.1:8081
@@ -180,11 +179,18 @@ carries on, and its footer changes from "Served by node0" to node1 or node2, whi
 found quicker to reach. As it stops, node 0 tells its live pages to leave, and where to go:
 the other nodes' addresses, which `run.sh` wrote into each node's config (`rehome`, Appendix
 E). A node that crashes can't say goodbye, but its pages notice their connection has gone,
-and try the other addresses themselves.
+and try the other addresses themselves. To see that, type `kill 0` instead of `stop 0`: it
+ends the node where it stands, as a crash would. While a page has no node its footer says
+"Reconnecting…", though here that's gone almost before you can read it.
 
-Reload the page, though, and it fails: the browser asks for `127.0.0.1:8080`, node 0's own
-address, and nothing answers there. In production the shop has one name, which the cluster's
-own DNS answers with the nodes that are up (Chapter 20). Type `start 0` before going on.
+A page waits like that even while no node runs at all. Press Ctrl-C, leave the page on the
+screen, and run `./run.sh` again: within a few seconds the page is back, with nothing for you to
+do.
+
+Now reload the page while node 0 is stopped, and it fails: the browser asks for
+`127.0.0.1:8080`, node 0's own address, and nothing answers there. In production the shop has
+one name, which the cluster's own DNS answers with the nodes that are up (Chapter 20). Type
+`start 0` before going on.
 
 ## When the Majority Is Gone
 
@@ -198,9 +204,10 @@ come from its own copy. But give it three seconds to notice that the others have
 and the stock on the page hasn't changed. One node of three can't decide anything, and node 0
 knows it's alone, so it doesn't try: nothing was saved.
 
-A few seconds later the page greys, and says "Reconnecting…". A node that can't make changes
-tells its live pages to look for another, and here there isn't one. Start either node again:
-the page comes back, and changes work once more.
+A few seconds later a notice at the top of the page says so before you press anything: "Changes
+can't be saved just now." A node that can't make changes tells its live pages to look for
+another. Here there isn't one, so the page stays, and goes on looking. Start either node again:
+the notice goes, and changes work once more.
 
 There's one exception. If the majority goes at the very moment of a change, before node 0 has
 noticed, the change has been sent, and nobody can say whether it was saved until the servers

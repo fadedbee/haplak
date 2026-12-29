@@ -24,15 +24,6 @@ pub fn pages<S: HasAuth>(session: LiveSession<S>) -> LiveSession<S> {
     session.live::<TablesLive>(PATH).live::<TableLive>(&format!("{PATH}/{{model}}"))
 }
 
-/// Refuses anyone who isn't an admin.
-async fn admins_only<S: HasAuth>(ctx: &LiveContext<S>) -> Result<(), Refusal> {
-    match ctx.state().auth().user(ctx.session()).await {
-        None => Err(Refusal::Redirect(haplak_auth::paths::login())),
-        Some(me) if !me.admin => Err(Refusal::Status(403, msg!("haplak-data-forbidden"))),
-        Some(_) => Ok(()),
-    }
-}
-
 /// Reads from a snapshot of what `db`'s node has applied, off the async threads.
 async fn look<T: Send + 'static>(db: &Arc<Database>, read: impl FnOnce(&Console<'_>) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let db = db.clone();
@@ -55,7 +46,7 @@ pub struct TablesLive {
 impl<S: HasAuth> LiveView<S> for TablesLive {
     async fn mount(ctx: &mut LiveContext<S>, _: &Params) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("haplak-data-title")));
-        admins_only(ctx).await?;
+        haplak_auth::require_admin(ctx).await?;
         Ok(match look(&ctx.state().auth().db, |c| Ok(c.tables())).await {
             Ok(tables) => TablesLive { tables, problem: None },
             Err(e) => TablesLive { tables: Vec::new(), problem: Some(e) },
@@ -63,7 +54,7 @@ impl<S: HasAuth> LiveView<S> for TablesLive {
     }
 
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -166,7 +157,7 @@ impl TableLive {
 #[haplak_view::async_trait]
 impl<S: HasAuth> LiveView<S> for TableLive {
     async fn mount(ctx: &mut LiveContext<S>, params: &Params) -> Result<Self, Refusal> {
-        admins_only(ctx).await?;
+        haplak_auth::require_admin(ctx).await?;
         let mut asked = Asked::from_params(params);
         let model = asked.model.clone();
         // Its name as the code has it, whatever case the address has it in.
@@ -182,7 +173,7 @@ impl<S: HasAuth> LiveView<S> for TableLive {
 
     async fn handle_params(&mut self, ctx: &mut LiveContext<S>, params: &Params) {
         // The page may have been open for days: whoever it is may no longer be an admin.
-        if admins_only(ctx).await.is_err() {
+        if haplak_auth::require_admin(ctx).await.is_err() {
             return ctx.redirect(PATH);
         }
         self.asked = Asked { model: self.asked.model.clone(), ..Asked::from_params(params) };
@@ -259,6 +250,6 @@ impl<S: HasAuth> LiveView<S> for TableLive {
                 page.more = if *more { a.more().map(|a| a.path()) } else { None };
             }
         }
-        page.render(ctx.lang())
+        ctx.render(&page)
     }
 }

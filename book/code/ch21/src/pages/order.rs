@@ -36,7 +36,7 @@ impl LiveView<App> for Orders {
     // ANCHOR_END: orders
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
@@ -83,7 +83,7 @@ impl LiveView<App> for OrderPage {
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        Template::render(self, ctx.lang())
+        ctx.render(self)
     }
 }
 
