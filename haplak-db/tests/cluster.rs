@@ -30,7 +30,7 @@ fn config(dir: &std::path::Path, i: u16) -> DbConfig {
 }
 
 fn node(dir: &std::path::Path, i: u16, peers: Vec<haplak_consensus::Peer>) -> haplak_consensus::NodeHandle {
-    haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..haplak_consensus::NodeConfig::default() }).unwrap()
+    haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..haplak_consensus::NodeConfig::default() }).unwrap()
 }
 
 fn cluster_with_peers(name: &str) -> (std::path::PathBuf, Vec<Database>, Vec<haplak_consensus::Peer>) {

@@ -78,10 +78,15 @@ let config = haplak_consensus::NodeConfig {
     peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], port).into())],
     data_dir: Some(dir.join("node")),
     quiet: true,
+    secret: Some(haplak_consensus::TEST_SECRET.into()),
     ..haplak_consensus::NodeConfig::default()
 };
 haplak_consensus::spawn(config).expect("the node starts")
 ```
+
+Nodes sign what they send each other with a secret, and a node won't start without one.
+`TEST_SECRET` is published, so it's for tests alone: a real cluster's nodes share a secret of
+their own, in a file (`secret_file`).
 
 Then open the database on that node, with the models this code knows, and a `DbConfig`:
 

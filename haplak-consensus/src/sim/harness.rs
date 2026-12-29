@@ -148,7 +148,7 @@ fn link(cfg: &SimConfig, i: usize, inc: u32) -> Link {
         me: i as NodeId,
         inc,
         cluster: crate::config::DEFAULT_CLUSTER,
-        secret: Some(SECRET),
+        secret: SECRET,
         encrypt: cfg.encrypt,
         addrs: (0..NODES).map(addr).collect(),
         udp_limit: cfg.udp_limit,

@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     fn node() -> NodeConfig {
-        serde_json::from_str::<NodeConfig>(r#"{"id": 3, "peers": [{"id": 0, "addr": "127.0.0.10:7000"}, {"id": 1, "addr": "127.0.0.11:7001"}, {"id": 2, "addr": "127.0.0.12:7002"}, {"id": 3, "addr": "127.0.0.13:7003"}, {"id": 4, "addr": "127.0.0.14:7004"}], "data_dir": "/var/lib/n3", "dns": {}}"#)
+        serde_json::from_str::<NodeConfig>(r#"{"id": 3, "secret_file": "s", "peers": [{"id": 0, "addr": "127.0.0.10:7000"}, {"id": 1, "addr": "127.0.0.11:7001"}, {"id": 2, "addr": "127.0.0.12:7002"}, {"id": 3, "addr": "127.0.0.13:7003"}, {"id": 4, "addr": "127.0.0.14:7004"}], "data_dir": "/var/lib/n3", "dns": {}}"#)
             .unwrap()
             .normalise()
             .unwrap()

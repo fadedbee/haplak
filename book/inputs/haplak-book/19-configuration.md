@@ -162,6 +162,8 @@ has the same two:
   (and in production, encrypted: Chapter 21). A message that isn't signed with it is
   dropped, so a machine without it can't take part in the cluster, or forge a vote.
 
+A node won't start without both, or with one shorter than 32 bytes, which could be guessed.
+
 They're separate keys so that neither use can be turned against the other: nothing a
 browser sees is signed with the key the nodes trust each other by.
 

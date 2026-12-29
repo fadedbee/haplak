@@ -22,7 +22,7 @@ fn configs(n: usize, dir: &Path, f: impl Fn(usize, &mut NodeConfig)) -> Vec<Node
                 peers: peers.clone(),
                 data_dir: Some(dir.join(format!("n{i}"))),
                 quiet: true,
-                secret: Some("s".into()),
+                secret: Some(haplak_consensus::TEST_SECRET.into()),
                 timing: haplak_consensus::Timing { heartbeat_ms: 100, ..haplak_consensus::Timing::default() },
                 ..NodeConfig::default()
             };

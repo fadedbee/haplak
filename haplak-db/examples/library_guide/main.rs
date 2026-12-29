@@ -23,6 +23,7 @@ fn node(dir: &std::path::Path, port: u16) -> haplak_consensus::NodeHandle {
         peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], port).into())],
         data_dir: Some(dir.join("node")),
         quiet: true,
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     };
     haplak_consensus::spawn(config).expect("the node starts")

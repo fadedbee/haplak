@@ -27,6 +27,7 @@ fn configs(dir: &std::path::Path) -> Vec<NodeConfig> {
             peers: peers.clone(),
             data_dir: Some(dir.join(format!("n{i}"))),
             quiet: true,
+            secret: Some(haplak_consensus::TEST_SECRET.into()),
             timing: haplak_consensus::Timing { heartbeat_ms: 100, ..haplak_consensus::Timing::default() },
             compaction: CompactionConfig { keep_slots: 5, keep_minutes: 0, segment_bytes: 512, archive_dir: Some(dir.join(format!("archive{i}"))), ..CompactionConfig::default() },
             ..NodeConfig::default()

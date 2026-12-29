@@ -90,6 +90,7 @@ fn main() {
                         peers,
                         data_dir: Some(dir.join(format!("n{i}"))),
                         quiet: true,
+                        secret: Some(haplak_consensus::TEST_SECRET.into()),
                         ..haplak_consensus::NodeConfig::default()
                     })
                     .unwrap();

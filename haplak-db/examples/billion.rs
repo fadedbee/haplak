@@ -162,6 +162,7 @@ fn node(a: NodeArgs) {
         data_dir: Some(s.dir.join(format!("n{}", a.id))),
         quiet: true,
         compaction: haplak_consensus::CompactionConfig { keep_minutes: s.keep_minutes, keep_slots: s.keep_slots, ..haplak_consensus::CompactionConfig::default() },
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     })
     .expect("the node starts");

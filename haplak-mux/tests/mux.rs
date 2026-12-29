@@ -44,7 +44,7 @@ fn free_block() -> u16 {
 fn config(dir: &Path, name: &str, zone: &str, base: u16, tls: Option<Value>) -> haplak::Config {
     let local = |n: u16| format!("127.0.0.1:{}", base + n);
     let mut c = json!({
-        "node": {"id": 0, "cluster": name, "quiet": std::env::var("MUX_LOUD").is_err(), "data_dir": dir.join(name),
+        "node": {"id": 0, "cluster": name, "quiet": std::env::var("MUX_LOUD").is_err(), "secret": "a node secret for tests, long enough", "data_dir": dir.join(name),
                  "peers": [{"id": 0, "addr": local(0)}], "dns": {"zone": zone, "listen": [local(3)]}},
         "db": {"path": dir.join(format!("{name}.redb"))},
         "http": local(1),

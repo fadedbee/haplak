@@ -1,30 +1,31 @@
 [package]
 name = "haplak-export"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 description = "Exports a haplak-db database as MariaDB SQL, PostgreSQL SQL or JSON (snapshots, changes since a slot, and a live stream), and imports JSON backups"
 license = "MIT OR Apache-2.0"
 repository.workspace = true
 
 [features]
+# At least one of the formats (json, mariadb and postgres) must be on.
 default = ["json"]
 # JSON Lines exports, and importing them (backups).
 json = []
 mariadb = []
 postgres = []
 # `myapp export` and `myapp import` subcommands (clap), sharing a struct with the JSON config.
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:flate2"]
 # An admin download route (axum), streaming an export behind the app's own check.
-view = ["dep:axum", "dep:futures-util"]
+view = ["dep:axum", "dep:flate2", "dep:futures-util"]
 
 [dependencies]
 axum = { version = "0.8.9", optional = true }
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive"], optional = true }
-haplak-db = { path = "../haplak-db", version = "0.6.0", default-features = false }
-flate2 = "1.1.11"
+haplak-db = { path = "../haplak-db", version = "0.7.0", default-features = false }
+flate2 = { version = "1.1.11", optional = true }
 futures-util = { version = "0.3", optional = true }
-haplak-consensus = { path = "../haplak-consensus", version = "0.4.0", default-features = false }
+haplak-consensus = { path = "../haplak-consensus", version = "0.5.0", default-features = false }
 redb = "5.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -32,6 +33,7 @@ sha2 = "0.10.9"
 tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
+flate2 = "1.1.11"
 haplak-db = { path = "../haplak-db", features = ["testing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tower = { version = "0.5", features = ["util"] }
@@ -39,6 +41,10 @@ tower = { version = "0.5", features = ["util"] }
 # docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
 [package.metadata.docs.rs]
 all-features = true
+
+# For github/alone.sh, which compiles each crate with each of its features alone.
+[package.metadata.alone]
+at-least-one-of = ["json", "mariadb", "postgres"]
 
 [lints]
 workspace = true

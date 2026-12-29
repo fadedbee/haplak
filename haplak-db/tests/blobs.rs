@@ -42,7 +42,7 @@ fn cluster(name: &str, node: impl Fn(&mut haplak_consensus::NodeConfig) + Sync, 
         let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
         let spawned: Vec<_> = (0..3u16)
             .map(|i| {
-                let mut cfg = haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() };
+                let mut cfg = haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() };
                 node(&mut cfg);
                 haplak_consensus::spawn(cfg)
             })

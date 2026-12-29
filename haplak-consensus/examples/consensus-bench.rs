@@ -65,6 +65,7 @@ fn main() {
                 peers: peers.clone(),
                 data_dir: Some(dir.join(format!("n{i}"))),
                 quiet: true,
+                secret: Some(haplak_consensus::TEST_SECRET.into()),
                 fsync: args.fsync,
                 udp_limit: args.udp_limit.unwrap_or(NodeConfig::default().udp_limit),
                 ..NodeConfig::default()

@@ -469,10 +469,10 @@ or if Haplak's own format has changed, which it may until Haplak 1.0.
 **What Haplak's version numbers promise.** From 1.0.0, the first release for production,
 they'll obey the rules of *semantic versioning*\index{semantic versioning}: only a new major
 version (1.0 to 2.0) may break an app. Until then, only the minor and patch numbers change. A new
-minor version (0.5 to 0.6) may break your code, configs and data, so read its section of
-Haplak's `CHANGELOG.md` before you upgrade. A new patch version (0.6.0 to 0.6.1) breaks
-nothing. Cargo knows this rule: `haplak = "0.6.0"` in `Cargo.toml` takes a newer patch, but
-never 0.7.
+minor version (0.6 to 0.7) may break your code, configs and data, so read its section of
+Haplak's `CHANGELOG.md` before you upgrade. A new patch version (0.7.0 to 0.7.1) breaks
+nothing. Cargo knows this rule: `haplak = "0.7.0"` in `Cargo.toml` takes a newer patch, but
+never 0.8.
 :::
 
 **The backup** is made on the first node to be upgraded, just before it is, since an export

@@ -1,6 +1,6 @@
 [package]
 name = "haplak"
-version = "0.6.0"
+version = "0.7.0"
 edition.workspace = true
 description = "Haplak (Highly Available, Pragmatic Live App Kit): fault-tolerant web apps in one Rust binary, with live pages, a replicated database and consensus"
 license = "MIT OR Apache-2.0"
@@ -35,16 +35,16 @@ mimalloc = ["dep:mimalloc"]
 testing = ["haplak-view/testing", "haplak-db/testing"]
 
 [dependencies]
-haplak-tls = { path = "../haplak-tls", version = "0.4.0", optional = true }
+haplak-tls = { path = "../haplak-tls", version = "0.5.0", optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 axum = "0.8.9"
 clap = { version = "4.6.7", features = ["derive"] }
-haplak-db = { path = "../haplak-db", version = "0.6.0" }
-haplak-auth = { path = "../haplak-auth", version = "0.6.0", optional = true }
-haplak-export = { path = "../haplak-export", version = "0.6.0", default-features = false, optional = true }
-haplak-mail = { path = "../haplak-mail", version = "0.6.0", optional = true }
+haplak-db = { path = "../haplak-db", version = "0.7.0" }
+haplak-auth = { path = "../haplak-auth", version = "0.7.0", optional = true }
+haplak-export = { path = "../haplak-export", version = "0.7.0", default-features = false, optional = true }
+haplak-mail = { path = "../haplak-mail", version = "0.7.0", optional = true }
 haplak-config = { path = "../haplak-config", version = "0.5.0", features = ["cli"] }
-haplak-consensus = { path = "../haplak-consensus", version = "0.4.0", default-features = false, features = ["cli"] }
+haplak-consensus = { path = "../haplak-consensus", version = "0.5.0", default-features = false, features = ["cli"] }
 haplak-view = { path = "../haplak-view", version = "0.6.0" }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 serde = { version = "1.0.229", features = ["derive"] }

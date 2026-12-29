@@ -73,7 +73,7 @@ pub async fn cluster_mail(name: &str, config: AuthConfig, mail: Option<haplak_ma
         .map(|i| {
             let (dir, peers) = (dir.clone(), peers.clone());
             tokio::task::spawn_blocking(move || {
-                let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() })
+                let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() })
                     .unwrap();
                 let models = haplak_auth::models(Models::new()).unwrap();
                 Database::open(node, models, DbConfig { path: dir.join(format!("n{i}.redb")), ..DbConfig::default() }).unwrap()

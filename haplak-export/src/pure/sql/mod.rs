@@ -204,10 +204,9 @@ pub fn create_table(d: Dialect, t: &Table) -> String {
 /// columns are indexed whole, as a foreign key needs: [`key_bytes`] sized them to fit.
 pub fn create_index(d: Dialect, t: &Table, index: &str, columns: &[String], unique: bool) -> String {
     let text = |c: &String| t.columns.iter().any(|x| x.name == *c && x.kind == Kind::Text);
-    let referencing = t.indexes.iter().any(|i| i.name == index && i.references.is_some());
-    let start = match d {
+    let start: Option<usize> = match d {
         #[cfg(feature = "mariadb")]
-        Dialect::MariaDb if columns.len() > 1 && !referencing => columns.iter().filter(|c| text(c)).count().checked_sub(1).map(|more| 191.min(700 / (more + 1))),
+        Dialect::MariaDb if columns.len() > 1 && !t.indexes.iter().any(|i| i.name == index && i.references.is_some()) => columns.iter().filter(|c| text(c)).count().checked_sub(1).map(|more| 191.min(700 / (more + 1))),
         _ => None,
     };
     let named: Vec<String> = columns

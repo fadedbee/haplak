@@ -83,6 +83,7 @@ fn every_node_gets_its_own_certificate_from_pebble() {
                 quiet: true,
                 timing: haplak_consensus::Timing { heartbeat_ms: 200, ..haplak_consensus::Timing::default() },
                 dns: Some(DnsConfig { listen: vec![dns[i]], ..DnsConfig::default() }),
+                secret: Some(haplak_consensus::TEST_SECRET.into()),
                 ..NodeConfig::default()
             }
             .normalise()
@@ -201,6 +202,7 @@ fn without_the_challenge_records_nothing_is_issued() {
         data_dir: Some(dir.join("n0")),
         quiet: true,
         dns: Some(DnsConfig { listen: vec![local(ports[1])], ..DnsConfig::default() }),
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..NodeConfig::default()
     }
     .normalise()

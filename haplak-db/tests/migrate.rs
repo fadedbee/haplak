@@ -149,7 +149,7 @@ fn a_rolling_upgrade_finishes_once_no_node_writes_the_older_version() {
     let dir = temp_dir("rolling");
     let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
     let config = |i: u16| DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
-    let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }).unwrap();
+    let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() }).unwrap();
     let v1 = || Models::new().define::<v1::Person>().unwrap();
     let v2 = || Models::new().define::<v2::Person>().unwrap().reads_older::<v2::Person>();
     let mut dbs: Vec<Option<Database>> = std::thread::scope(|s| {
@@ -255,7 +255,7 @@ fn a_version_with_no_new_index_leaves_older_nodes_writing_too() {
     let dir = temp_dir("rolling-plain");
     let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
     let config = |i: u16| DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
-    let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }).unwrap();
+    let node = |i: u16| haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() }).unwrap();
     let v1 = || Models::new().define::<v1::Person>().unwrap();
     let upgrade = |p: v1::Person| v4::Person { id: p.id, name: p.name, shoe_size: 40 };
     let v4 = || Models::new().define::<v4::Person>().unwrap().upgrade::<v1::Person, v4::Person>(upgrade).unwrap();

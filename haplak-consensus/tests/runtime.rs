@@ -1,6 +1,6 @@
 //! Tests over real sockets: a small cluster in one process.
 
-use haplak_consensus::{NodeConfig, NodeHandle, NodeId, Peer};
+use haplak_consensus::{NodeConfig, NodeHandle, NodeId, Peer, TEST_SECRET};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,11 @@ fn peers(n: usize) -> Vec<Peer> {
     free_ports(n).into_iter().enumerate().map(|(i, port)| Peer::new(i as NodeId, SocketAddr::from(([127, 0, 0, 1], port)))).collect()
 }
 
-fn cluster(n: usize, secrets: &[Option<&str>], dir: &std::path::Path) -> Vec<NodeHandle> {
-    cluster_with(n, dir, |i, cfg| cfg.secret = secrets[i].map(String::from))
+/// Another secret than [`TEST_SECRET`].
+const WRONG_SECRET: &str = "another secret, that no other node has";
+
+fn cluster(n: usize, dir: &std::path::Path) -> Vec<NodeHandle> {
+    cluster_with(n, dir, |_, _| {})
 }
 
 /// The heartbeat these tests use unless they say otherwise: much faster
@@ -31,6 +34,7 @@ fn configs(n: usize, dir: &std::path::Path, f: impl Fn(usize, &mut NodeConfig)) 
                 peers: peers.clone(),
                 data_dir: Some(dir.join(format!("n{i}"))),
                 quiet: true,
+                secret: Some(TEST_SECRET.into()),
                 timing: haplak_consensus::Timing { heartbeat_ms: TEST_HEARTBEAT_MS, ..haplak_consensus::Timing::default() },
                 ..NodeConfig::default()
             };
@@ -60,7 +64,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 #[test]
 fn keyed_resubmission_returns_the_original_slot() {
     let dir = temp_dir("keys");
-    let nodes = cluster(3, &[Some("s"), Some("s"), Some("s")], &dir);
+    let nodes = cluster(3, &dir);
     let wait = Duration::from_secs(10);
     let (slot_a, id_a) = nodes[0].submit_wait_keyed("a", Some("k1".into()), wait).expect("committed");
     // The same key at the same node, and at another node (which only learns
@@ -101,7 +105,7 @@ fn keyed_resubmission_returns_the_original_slot() {
 #[test]
 fn a_node_with_the_wrong_secret_is_ignored() {
     let dir = temp_dir("secret");
-    let nodes = cluster(3, &[Some("right"), Some("right"), Some("wrong")], &dir);
+    let nodes = cluster_with(3, &dir, |i, cfg| if i == 2 { cfg.secret = Some(WRONG_SECRET.into()) });
     let wait = Duration::from_secs(10);
     // Nodes 0 and 1 are a quorum of three and commit without node 2.
     nodes[0].submit_wait("x", wait).expect("committed by the two nodes that share the secret");
@@ -125,7 +129,6 @@ fn an_encrypted_cluster_commits_and_a_restarted_node_rejoins_at_once() {
     let dir = temp_dir("encrypted");
     let cfgs = configs(3, &dir, |_, cfg| {
         cfg.timing = haplak_consensus::Timing::default();
-        cfg.secret = Some("s3cret".into());
         cfg.encrypt = true;
     });
     let mut nodes: Vec<Option<NodeHandle>> = cfgs.iter().map(|c| Some(haplak_consensus::spawn(c.clone()).expect("node starts"))).collect();
@@ -154,7 +157,6 @@ fn an_encrypted_cluster_commits_and_a_restarted_node_rejoins_at_once() {
 fn encrypting_and_signing_nodes_mix() {
     let dir = temp_dir("mixed");
     let nodes = cluster_with(3, &dir, |i, cfg| {
-        cfg.secret = Some("s3cret".into());
         cfg.encrypt = i != 2;
     });
     let wait = Duration::from_secs(10);
@@ -168,7 +170,7 @@ fn encrypting_and_signing_nodes_mix() {
 
     let dir = temp_dir("encrypted-wrong-secret");
     let nodes = cluster_with(3, &dir, |i, cfg| {
-        cfg.secret = Some(if i == 2 { "wrong" } else { "right" }.into());
+        cfg.secret = Some(if i == 2 { WRONG_SECRET } else { TEST_SECRET }.into());
         cfg.encrypt = true;
     });
     nodes[0].submit_wait("x", wait).expect("committed by the two nodes that share the secret");
@@ -183,14 +185,14 @@ fn encrypting_and_signing_nodes_mix() {
 #[test]
 fn a_single_node_cluster_commits_and_survives_a_restart() {
     let dir = temp_dir("single");
-    let node = cluster(1, &[None], &dir).remove(0);
+    let node = cluster(1, &dir).remove(0);
     for (k, text) in ["one", "two", "three"].into_iter().enumerate() {
         let (slot, _) = node.submit_wait(text, Duration::from_secs(5)).expect("commits");
         assert_eq!(slot, k as u64);
     }
     node.shutdown().unwrap();
     // The restarted node reloads its log and carries on after it.
-    let node = cluster(1, &[None], &dir).remove(0);
+    let node = cluster(1, &dir).remove(0);
     assert_eq!(node.log(), vec!["one", "two", "three"]);
     let (slot, _) = node.submit_wait("four", Duration::from_secs(5)).expect("commits");
     assert_eq!(slot, 3);
@@ -233,7 +235,7 @@ fn a_restarted_node_catches_up_at_once_on_an_idle_cluster() {
 
 #[test]
 fn an_even_cluster_does_not_start() {
-    let cfg = NodeConfig { peers: peers(2), data_dir: Some(temp_dir("even")), quiet: true, ..NodeConfig::default() };
+    let cfg = NodeConfig { peers: peers(2), data_dir: Some(temp_dir("even")), quiet: true, secret: Some(TEST_SECRET.into()), ..NodeConfig::default() };
     let err = haplak_consensus::spawn(cfg).err().expect("two nodes are refused");
     assert!(err.to_string().contains("odd number of nodes"), "{err}");
 }
@@ -241,7 +243,7 @@ fn an_even_cluster_does_not_start() {
 #[test]
 fn a_node_from_another_cluster_is_ignored() {
     let dir = temp_dir("cluster");
-    // The same secret (none) and the same addresses, but node 2 belongs to another cluster.
+    // The same secret and the same addresses, but node 2 belongs to another cluster.
     let nodes = cluster_with(3, &dir, |i, cfg| cfg.cluster = if i == 2 { "other".into() } else { "this".into() });
     let wait = Duration::from_secs(10);
     nodes[0].submit_wait("x", wait).expect("committed by nodes 0 and 1");
@@ -271,7 +273,7 @@ fn clients_submit_on_the_client_port_and_are_turned_away_from_the_peer_port() {
     assert_eq!(node.log().len(), addrs.len());
     node.shutdown().unwrap();
     // Without client_port there is no client listener.
-    let node = cluster(1, &[None], &dir).remove(0);
+    let node = cluster(1, &dir).remove(0);
     assert!(node.client_addrs().is_empty());
     node.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -307,7 +309,7 @@ fn oversize_commands_and_strangers_on_the_peer_port_are_turned_away() {
 #[test]
 fn a_subscriber_that_does_not_read_does_not_stall_the_node() {
     let dir = temp_dir("subscriber");
-    let node = cluster(1, &[None], &dir).remove(0);
+    let node = cluster(1, &dir).remove(0);
     let events = node.subscribe(0);
     // More slots than the subscription's channel holds, with nobody reading.
     for k in 0..1500 {
@@ -330,10 +332,10 @@ fn a_node_that_sees_a_conflicting_decision_stops() {
     let dir = temp_dir("conflict");
     // Only node 0 runs; the test speaks for node 1, from node 1's address.
     let peers = peers(3);
-    let cfg = NodeConfig { id: 0, peers: peers.clone(), data_dir: Some(dir.join("n0")), quiet: true, secret: Some("s".into()), ..NodeConfig::default() };
+    let cfg = NodeConfig { id: 0, peers: peers.clone(), data_dir: Some(dir.join("n0")), quiet: true, secret: Some(TEST_SECRET.into()), ..NodeConfig::default() };
     let node = haplak_consensus::spawn(cfg).expect("node starts");
     let me = std::net::UdpSocket::bind(peers[1].addr).unwrap();
-    let framer = Framer::new(Some(b"s"), haplak_consensus::config::DEFAULT_CLUSTER, 1);
+    let framer = Framer::new(TEST_SECRET.as_bytes(), haplak_consensus::config::DEFAULT_CLUSTER, 1);
     let entry = |text: &str| Entry { at: 0, by: 1, cmds: vec![Command { id: CmdId { node: 1, inc: 1, seq: 0 }, key: None, text: text.into(), items: Vec::new() }] };
     let send = |ctr: u64, text: &str| {
         let frame = framer.seal(0, 1, Stream::Datagram, ctr, Default::default(), &Msg::Decided { slot: 0, entry: entry(text) });
@@ -437,7 +439,6 @@ fn subscribers_hear_agreed_time_while_idle() {
     for encrypt in [false, true] {
         let dir = temp_dir(&format!("agreed-time-{encrypt}"));
         let nodes = cluster_with(3, &dir, |_, c| {
-            c.secret = Some("s".into());
             c.encrypt = encrypt;
         });
         nodes[1].submit_wait("one", Duration::from_secs(10)).expect("committed");
@@ -477,6 +478,7 @@ fn nodes_on_their_own_addresses_commit_over_tcp() {
                 peers: peers.clone(),
                 data_dir: Some(dir.join(format!("n{i}"))),
                 quiet: true,
+                secret: Some(TEST_SECRET.into()),
                 timing: haplak_consensus::Timing { heartbeat_ms: TEST_HEARTBEAT_MS, ..haplak_consensus::Timing::default() },
                 ..NodeConfig::default()
             };
@@ -486,6 +488,103 @@ fn nodes_on_their_own_addresses_commit_over_tcp() {
     let big = "x".repeat(5_000);
     let (slot, _) = nodes[1].submit_wait(big.clone(), Duration::from_secs(10)).expect("committed over TCP");
     eventually(10, "every node has it", || nodes.iter().all(|n| n.entries().get(slot as usize).is_some_and(|e| e.cmds[0].text == big)));
+    for n in nodes {
+        n.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node with no secret, or a short one, doesn't start, and leaves nothing behind.
+#[test]
+fn a_node_without_a_good_secret_does_not_start() {
+    let dir = temp_dir("no-secret");
+    for (secret, says) in [(None, "needs a secret"), (Some("short"), "needs at least 32")] {
+        let mut cfg = configs(1, &dir, |_, _| {}).remove(0);
+        cfg.secret = secret.map(String::from);
+        let err = haplak_consensus::spawn(cfg).err().expect("refused");
+        assert!(err.to_string().contains(says), "{err}");
+    }
+    assert!(!dir.exists(), "nothing was written");
+}
+
+/// Strangers who hold all the connections they can get to a node's peer port
+/// don't keep its peers from connecting: theirs are closed at once.
+#[test]
+fn strangers_cannot_fill_the_peer_port() {
+    use std::io::Read;
+    let dir = temp_dir("strangers");
+    let cfgs = configs(3, &dir, |_, _| {});
+    // Node 2 has yet to start, so its connections come after the strangers'.
+    let mut nodes: Vec<NodeHandle> = cfgs[..2].iter().map(|c| haplak_consensus::spawn(c.clone()).expect("starts")).collect();
+    let stranger = || {
+        // From another address than any peer's.
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        s.bind(&SocketAddr::from(([127, 0, 0, 77], 0)).into()).unwrap();
+        s.connect(&cfgs[0].addr().into()).unwrap();
+        let s = std::net::TcpStream::from(s);
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s
+    };
+    // More than there are places for three nodes (4 * 3 + 16).
+    let mut held: Vec<_> = (0..64).map(|_| stranger()).collect();
+    let started = Instant::now();
+    for s in &mut held {
+        // Closed, which may read as a reset: not left open until the timeout.
+        match s.read(&mut [0u8; 16]) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
+        }
+    }
+    // Not after the 5 s that a peer's connection has to prove itself.
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    // More of them, while the peers connect.
+    held.extend((0..64).map(|_| stranger()));
+    nodes.push(haplak_consensus::spawn(cfgs[2].clone()).expect("starts"));
+    // Too large for datagrams, both to node 0 and from it.
+    let big = "x".repeat(100_000);
+    for (k, n) in nodes.iter().enumerate() {
+        n.submit_wait(format!("{k}{big}"), Duration::from_secs(10)).expect("committed over TCP");
+    }
+    eventually(10, "node 0 has all three", || nodes[0].log().len() >= 3);
+    for n in nodes {
+        n.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node that has something large to send on a new connection sends
+/// something small first, so that its peer can know who is connecting.
+#[test]
+fn a_new_connection_opens_with_a_small_frame() {
+    use haplak_consensus::net::read_frame;
+    use haplak_consensus::pure::frame::{Framer, FIRST_FRAME_MAX};
+    use haplak_consensus::pure::msg::Msg;
+    let dir = temp_dir("opener");
+    let cfgs = configs(3, &dir, |_, _| {});
+    // Nodes 0 and 1 are a quorum; the test listens as node 2.
+    let listener = std::net::TcpListener::bind(cfgs[2].addr()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let nodes: Vec<NodeHandle> = cfgs[..2].iter().map(|c| haplak_consensus::spawn(c.clone()).expect("starts")).collect();
+    let framer = Framer::new(TEST_SECRET.as_bytes(), &cfgs[2].cluster, 2);
+    for connection in 0..2 {
+        // Something large to send, until a node finds that it needs a new
+        // connection for it (a write to one just closed may seem to work).
+        let mut accepted = None;
+        eventually(10, "a node connects", || {
+            nodes[0].submit_wait("x".repeat(200_000), Duration::from_secs(10)).expect("committed");
+            accepted = listener.accept().ok();
+            accepted.is_some()
+        });
+        let (mut s, _) = accepted.unwrap();
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let first = read_frame(&mut s).unwrap();
+        assert!(first.len() < FIRST_FRAME_MAX, "connection {connection}: {} bytes", first.len());
+        assert!(matches!(framer.open(&first), Some((_, _, Msg::Status { .. }))), "connection {connection}");
+        let second = read_frame(&mut s).unwrap();
+        assert!(second.len() > FIRST_FRAME_MAX && framer.open(&second).is_some(), "connection {connection}: {} bytes", second.len());
+        // Closed here.
+    }
     for n in nodes {
         n.shutdown().unwrap();
     }

@@ -46,8 +46,8 @@ the fields marked `#[export(skip)]` too, though never those marked `#[secret]`.
 | `peers` | `--peer` | five nodes on `127.0.0.1:7000` to `7004` | Every node, this one included: `ID=HOST:PORT`, or `ID=HOST:PORT,NAME` for a name besides `nodeN`; repeat the flag for each |
 | `cluster` | `--cluster` | `haplak` | The cluster's name; frames from another cluster are dropped |
 | `data_dir` | `--data-dir` | `haplak-consensus-data/n{id}` | The log, the recorder's state and the blobs |
-| `secret_file` | `--secret-file` | none | The file holding the node secret, which signs every frame |
-| `secret` | `--secret` | none | The node secret itself (visible in `ps`: prefer `secret_file`) |
+| `secret_file` | `--secret-file` | none: this or `secret` is needed | The file holding the node secret, which signs every frame (the same on every node), of at least 32 bytes |
+| `secret` | `--secret` | none: this or `secret_file` is needed | The node secret itself (visible in `ps`: prefer `secret_file`) |
 | `encrypt` | `--encrypt` | off | Encrypt frames, with keys agreed every two minutes (Chapter 21) |
 | `fsync` | `--fsync` | off | Write the log through to the disk before answering, surviving power cuts |
 | `quiet` | `--quiet` | off | Don't print the protocol's events |

@@ -237,6 +237,7 @@ fn mistakes_are_refused_as_the_app_starts() {
         peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], common::free_port()).into())],
         data_dir: Some(dir.join("node")),
         quiet: true,
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     };
     config.timing.floor_margin_ms = 0;

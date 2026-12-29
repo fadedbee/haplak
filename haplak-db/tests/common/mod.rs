@@ -301,6 +301,7 @@ pub fn single_node(dir: &std::path::Path, port: u16) -> haplak_consensus::NodeHa
         peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], port).into())],
         data_dir: Some(dir.join("node")),
         quiet: true,
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     })
     .expect("the node starts")
@@ -313,7 +314,7 @@ pub fn db_config(dir: &std::path::Path, i: u16) -> haplak_db::DbConfig {
 
 /// Node `i` of a [`three`].
 pub fn start_node(dir: &std::path::Path, i: u16, peers: &[haplak_consensus::Peer], models: &haplak_db::Models) -> haplak_db::Database {
-    let config = haplak_consensus::NodeConfig { id: i, peers: peers.to_vec(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..haplak_consensus::NodeConfig::default() };
+    let config = haplak_consensus::NodeConfig { id: i, peers: peers.to_vec(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..haplak_consensus::NodeConfig::default() };
     let node = haplak_consensus::spawn(config).expect("the node starts");
     haplak_db::Database::open(node, models.clone(), db_config(dir, i)).expect("the database opens")
 }

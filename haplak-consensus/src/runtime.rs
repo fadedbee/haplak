@@ -22,8 +22,8 @@
 //! fetches missing ones from peers.
 //!
 //! Peer traffic goes through a [`Link`]: frames of [`crate::pure::frame`]
-//! (a JWS with a detached JSON payload, signed with the secret when there is
-//! one, or binary and encrypted when `encrypt` is set), checked against the
+//! (a JWS with a detached JSON payload, signed with the secret, or binary
+//! and encrypted when `encrypt` is set), checked against the
 //! replay windows of [`crate::pure::replay`].
 //!
 //! Library callers reach the loop through a channel plus a wake-up datagram.
@@ -107,7 +107,8 @@ const MAX_CLIENT_CONNS: usize = 1024;
 const PEER_FIRST_FRAME: Duration = Duration::from_secs(5);
 
 /// Inbound peer connections open at once: each peer normally keeps one, so
-/// this leaves room for reconnections without letting strangers pile up.
+/// this leaves room for reconnections.  Strangers are turned away before they
+/// count ([`Link::may_connect`]).
 fn max_peer_conns(n: usize) -> usize {
     4 * n + 16
 }
@@ -950,7 +951,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
         me: cfg.id,
         inc: rec.incarnation,
         cluster: &cfg.cluster,
-        secret: secret.as_deref(),
+        secret: &secret,
         encrypt: cfg.encrypt,
         addrs: cfg.peers.iter().map(|p| p.addr).collect(),
         udp_limit: cfg.udp_limit,
@@ -963,7 +964,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
     // host with several addresses (a demo's loopback addresses, a
     // multi-homed server).
     let own_ip = cfg.peers.get(cfg.id as usize).map(|p| p.addr.ip());
-    let senders: Vec<Option<SyncSender<Vec<u8>>>> = cfg
+    let senders: Vec<Option<SyncSender<Queued>>> = cfg
         .peers
         .iter()
         .map(|p| {
@@ -976,7 +977,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
             Some(stx)
         })
         .collect();
-    let bulk_senders: Vec<Option<SyncSender<Vec<u8>>>> = cfg
+    let bulk_senders: Vec<Option<SyncSender<Queued>>> = cfg
         .peers
         .iter()
         .map(|p| {
@@ -1146,7 +1147,13 @@ fn bind_clients(port: u16) -> io::Result<Vec<TcpListener>> {
     Ok(out)
 }
 
-/// Keeps one connection to a peer and writes every queued frame to it.
+/// A frame for a peer's TCP connection, with the small one that goes before
+/// it on a new connection if it is large ([`Link::opener`]).
+struct Queued {
+    opener: Option<Vec<u8>>,
+    frame: Vec<u8>,
+}
+
 /// A TCP connection to `to`, from address `from` (any port) when it is a
 /// specific address of the same family.
 fn connect_from(from: Option<IpAddr>, to: SocketAddr) -> io::Result<TcpStream> {
@@ -1159,9 +1166,10 @@ fn connect_from(from: Option<IpAddr>, to: SocketAddr) -> io::Result<TcpStream> {
     Ok(s.into())
 }
 
-fn sender_loop(from: Option<IpAddr>, to: SocketAddr, rx: Receiver<Vec<u8>>) {
+/// Keeps one connection to a peer and writes every queued frame to it.
+fn sender_loop(from: Option<IpAddr>, to: SocketAddr, rx: Receiver<Queued>) {
     let mut conn: Option<TcpStream> = None;
-    for frame in rx {
+    for Queued { opener, frame } in rx {
         for _attempt in 0..2 {
             if conn.is_none() {
                 conn = connect_from(from, to).ok().and_then(|s| {
@@ -1169,6 +1177,11 @@ fn sender_loop(from: Option<IpAddr>, to: SocketAddr, rx: Receiver<Vec<u8>>) {
                     s.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
                     Some(s)
                 });
+                if let (Some(s), Some(first)) = (conn.as_mut(), &opener)
+                    && write_frame(s, first).is_err()
+                {
+                    conn = None;
+                }
             }
             let Some(s) = conn.as_mut() else { break }; // unreachable: the frame is lost, like a datagram
             if write_frame(s, &frame).is_ok() {
@@ -1396,9 +1409,9 @@ struct Loop {
     listener: TcpListener,
     clients: Vec<TcpListener>,
     wake: UdpSocket,
-    senders: Vec<Option<SyncSender<Vec<u8>>>>,
+    senders: Vec<Option<SyncSender<Queued>>>,
     /// Per peer, the bulk stream's sender (files).
-    bulk_senders: Vec<Option<SyncSender<Vec<u8>>>>,
+    bulk_senders: Vec<Option<SyncSender<Queued>>>,
     blobs: Blobs,
     /// This node's uploads, by id.
     uploads: BTreeMap<u64, Upload>,
@@ -2108,6 +2121,9 @@ impl Loop {
                 Some(k) => self.clients[k].accept(),
             };
             let Ok((stream, src)) = accepted else { break };
+            if client.is_none() && !self.link.may_connect(src.ip()) {
+                continue; // dropped, which closes it, before it takes a peer's place
+            }
             let open = self.conns.values().filter(|c| c.client == client.is_some()).count();
             let cap = if client.is_some() { MAX_CLIENT_CONNS } else { max_peer_conns(self.cfg.peers.len()) };
             if open >= cap {
@@ -2485,18 +2501,20 @@ impl Loop {
     /// Sends frames by UDP or, when they are `udp_limit` bytes or more, over
     /// the peer's TCP connection.
     fn transmit(&mut self, frames: Vec<Out>) {
-        for Out { to, stream, bytes } in frames {
-            let Some(peer) = self.cfg.peers.get(to as usize) else { continue };
+        for out in frames {
+            let Some(peer) = self.cfg.peers.get(out.to as usize) else { continue };
+            let opener = self.link.opener(self.now_us(), &out, self.core.log().len());
+            let Out { to, stream, bytes } = out;
             if stream == Stream::Datagram {
                 // Datagrams to dead peers are simply lost, as UDP intends.
                 let _ = self.udp.send_to(&bytes, peer.addr);
             } else if stream == Stream::Bulk {
                 // A full queue drops the piece; the peer asks again.
                 if let Some(Some(tx)) = self.bulk_senders.get(to as usize) {
-                    let _ = tx.try_send(bytes);
+                    let _ = tx.try_send(Queued { opener, frame: bytes });
                 }
             } else if let Some(Some(tx)) = self.senders.get(to as usize)
-                && let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(bytes)
+                && let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = tx.try_send(Queued { opener, frame: bytes })
             {
                 self.status.dropped_large.fetch_add(1, Ordering::SeqCst);
             }

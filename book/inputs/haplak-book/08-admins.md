@@ -112,7 +112,9 @@ session, with their own check:
 
 It starts with Chapter 7's check, `require_user`, which sends a visitor who isn't logged in to
 log in, and otherwise keeps the user on the page's context, where `ctx.get::<User>()` finds
-them. Then a customer who isn't an admin is refused, with a 403. The admin pages are the product form, and a new stock page:
+them. Then a customer who isn't an admin is refused, with a 403. Chapter 21 replaces this check with
+one of haplak's own, which can also ask admins for a code from their phone. The admin pages are the
+product form, and a new stock page:
 
 ```{.rust include="ch08/src/pages/mod.rs" anchor="admin"}
 ```

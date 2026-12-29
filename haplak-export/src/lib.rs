@@ -16,8 +16,11 @@
 //! fields, it stops ([`Error::SchemaChanged`]), and a fresh snapshot starts the copy again. A
 //! version that only changes secondary indexes carries on.
 //!
-//! Features: `json` (the default), `mariadb`, `postgres`, `cli` (subcommands for an app's
-//! command line) and `haplak-view` (an admin download route).
+//! Features: `json` (the default), `mariadb` and `postgres`, of which at least one must be on,
+//! `cli` (subcommands for an app's command line) and `view` (an admin download route).
+
+#[cfg(not(any(feature = "json", feature = "mariadb", feature = "postgres")))]
+compile_error!("haplak-export needs a format to export: turn on its feature `json` (the default), `mariadb` or `postgres`");
 
 pub mod pure;
 mod export;

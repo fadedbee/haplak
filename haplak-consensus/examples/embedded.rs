@@ -16,6 +16,7 @@ fn main() -> std::io::Result<()> {
                 data_dir: Some(dir.join(format!("n{i}"))),
                 seed: 7,
                 quiet: true,
+                secret: Some(haplak_consensus::TEST_SECRET.into()),
                 timing: Timing { hedge_delay_ms: 50, ..Timing::default() },
                 ..NodeConfig::default()
             })

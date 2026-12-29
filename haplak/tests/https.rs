@@ -48,6 +48,7 @@ async fn serves(proxy: bool) {
 
     let config: haplak::Config = serde_json::from_value(serde_json::json!({
         "node": {
+            "secret": haplak_consensus::TEST_SECRET,
             "id": 0, "quiet": true, "data_dir": dir.join("n0"),
             "peers": [{"id": 0, "addr": format!("127.0.0.1:{}", free_port())}],
             "dns": {"zone": "shop.test", "listen": [format!("127.0.0.1:{}", free_port())]},

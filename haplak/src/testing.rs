@@ -138,6 +138,7 @@ where
                 config.node.peers = peers.clone();
                 config.node.data_dir = Some(dir.join(format!("n{i}")));
                 config.node.quiet = true;
+                config.node.secret = Some(haplak_consensus::TEST_SECRET.into());
                 config.db.path = dir.join(format!("n{i}.redb"));
                 config.http = "127.0.0.1:0".parse().expect("an address");
                 config.secret_file = dir.join("secret");

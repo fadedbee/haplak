@@ -1,4 +1,4 @@
-//! Peer frames.  A signed (or unsigned) frame is a JWS (RFC 7515) with a
+//! Peer frames.  A signed frame is a JWS (RFC 7515) with a
 //! detached, unencoded payload (RFC 7515 appendix F, RFC 7797), so that the
 //! payload, the message, travels as plain JSON that can be read in a packet
 //! capture.  Encrypted frames, and the handshakes that agree their keys, are
@@ -13,16 +13,12 @@
 //!
 //! The first line is a compact JWS whose payload part is empty (detached):
 //! BASE64URL(protected header), two dots, BASE64URL(signature).  The
-//! protected header is one of two constants:
+//! protected header is always `{"alg":"HS256","b64":false,"crit":["b64"]}`,
+//! and the signature is HMAC-SHA256(secret, line 1's first part ++ "." ++
+//! line 2), as RFC 7797 defines for an unencoded payload.  A node drops a
+//! frame with any other header, or without a valid signature.
 //!
-//! * `{"alg":"HS256","b64":false,"crit":["b64"]}` when the cluster has a
-//!   secret; the signature is HMAC-SHA256(secret, line 1's first part ++
-//!   "." ++ line 2), as RFC 7797 defines for an unencoded payload;
-//! * `{"alg":"none","b64":false,"crit":["b64"]}` when it has none; the
-//!   signature is empty.
-//!
-//! A node with a secret accepts only the first, with a valid signature, and a
-//! node without one only the second.  The second line, the JWS payload, is
+//! The second line, the JWS payload, is
 //! the JSON envelope: the format version (`qpx`), the cluster's name, the
 //! sender and receiver, the sender's incarnation, the stream (`udp` or
 //! `tcp`) and the frame's counter on it, the round-trip timestamps (`ts`,
@@ -82,10 +78,16 @@ pub const VERSION: u32 = 10;
 /// [`MAX_MESSAGE_BYTES`]: super::types::MAX_MESSAGE_BYTES
 pub const MAX_FRAME: usize = 32 << 20;
 
+/// Before a frame larger than this, a node that has just connected to a peer
+/// sends a small one ([`super::link::Link::opener`]), so that the peer can
+/// know who is connecting before it reads a large one.
+///
+/// Nodes don't yet refuse a larger first frame: those of haplak-consensus
+/// 0.4 don't send the small one.
+pub const FIRST_FRAME_MAX: usize = 64 << 10;
+
 /// The protected header of a signed frame.
 pub const SIGNED_HEADER: &str = r#"{"alg":"HS256","b64":false,"crit":["b64"]}"#;
-/// The protected header of an unsigned frame.
-pub const UNSIGNED_HEADER: &str = r#"{"alg":"none","b64":false,"crit":["b64"]}"#;
 
 /// Which counter sequence a frame belongs to.  Each has its own replay
 /// window, so frames queued behind a slow TCP connection cannot fall out of
@@ -342,10 +344,13 @@ pub fn unpack(flags: u8, bytes: &[u8]) -> Option<(Extras, Msg)> {
     split(&plain)
 }
 
+/// A signature's length in line 1: BASE64URL of 32 bytes.
+const SIGNATURE_LEN: usize = 43;
+
 /// Seals and opens one node's frames.
 #[derive(Clone, Debug)]
 pub struct Framer {
-    secret: Option<Vec<u8>>,
+    secret: Vec<u8>,
     cluster: String,
     me: NodeId,
     /// BASE64URL of this node's protected header (they are all the same).
@@ -362,10 +367,10 @@ pub fn stream_for(len: usize, udp_limit: usize) -> Stream {
 }
 
 impl Framer {
-    pub fn new(secret: Option<&[u8]>, cluster: &str, me: NodeId) -> Framer {
-        let header = b64url(if secret.is_some() { SIGNED_HEADER } else { UNSIGNED_HEADER }.as_bytes());
+    pub fn new(secret: &[u8], cluster: &str, me: NodeId) -> Framer {
+        let header = b64url(SIGNED_HEADER.as_bytes());
         let cluster_json = serde_json::to_string(cluster).expect("strings serialise");
-        Framer { secret: secret.map(<[u8]>::to_vec), cluster: cluster.into(), me, header, cluster_json, extras: Extras::default() }
+        Framer { secret: secret.to_vec(), cluster: cluster.into(), me, header, cluster_json, extras: Extras::default() }
     }
 
     /// What every frame sealed from now on carries besides its message
@@ -376,16 +381,11 @@ impl Framer {
 
     /// The signature part of line 1 for `payload`.
     fn signature(&self, payload: &[u8]) -> String {
-        match &self.secret {
-            Some(key) => {
-                let mut input = Vec::with_capacity(self.header.len() + 1 + payload.len());
-                input.extend_from_slice(self.header.as_bytes());
-                input.push(b'.');
-                input.extend_from_slice(payload);
-                b64url(&mac::hmac_sha256(key, &input))
-            }
-            None => String::new(),
-        }
+        let mut input = Vec::with_capacity(self.header.len() + 1 + payload.len());
+        input.extend_from_slice(self.header.as_bytes());
+        input.push(b'.');
+        input.extend_from_slice(payload);
+        b64url(&mac::hmac_sha256(&self.secret, &input))
     }
 
     /// The JSON envelope around an encoded message (the field order is part
@@ -420,9 +420,8 @@ impl Framer {
     /// (indexed by [`Stream`]).  The message is encoded and signed once.
     pub fn seal_for(&self, to: NodeId, inc: u32, ctrs: [u64; 3], stamp: Stamp, msg: &Msg, udp_limit: usize) -> (Stream, Vec<u8>) {
         let json = super::codec::encode(msg);
-        let sig_len = if self.secret.is_some() { 43 } else { 0 };
         let udp = self.payload(to, inc, Stream::Datagram, ctrs[0], stamp, &json);
-        let stream = stream_for(self.header.len() + 3 + sig_len + udp.len(), udp_limit);
+        let stream = stream_for(self.header.len() + 3 + SIGNATURE_LEN + udp.len(), udp_limit);
         let payload = match stream {
             Stream::Datagram => udp,
             other => self.payload(to, inc, other, ctrs[other as usize], stamp, &json),
@@ -442,21 +441,16 @@ impl Framer {
         out
     }
 
-    /// The header and message of a frame for this node in this cluster.  A
-    /// node with a secret accepts only signed frames with a valid signature;
-    /// one without accepts only unsigned frames.
+    /// The header and message of a frame for this node in this cluster, if
+    /// its signature is valid.
     pub fn open(&self, bytes: &[u8]) -> Option<(Header, Extras, Msg)> {
         let nl = bytes.iter().position(|&b| b == b'\n')?;
         let (line1, payload) = (std::str::from_utf8(&bytes[..nl]).ok()?, &bytes[nl + 1..]);
         let (header, sig) = line1.split_once("..")?;
         if header != self.header {
-            return None; // the other kind, another algorithm, or not a frame
+            return None; // unsigned, another algorithm, or not a frame
         }
-        let ok = match &self.secret {
-            Some(_) => mac::ct_eq(self.signature(payload).as_bytes(), sig.as_bytes()),
-            None => sig.is_empty(),
-        };
-        if !ok {
+        if !mac::ct_eq(self.signature(payload).as_bytes(), sig.as_bytes()) {
             return None;
         }
         let env: EnvelopeIn = serde_json::from_slice(payload).ok()?;
@@ -520,56 +514,50 @@ mod tests {
     #[test]
     fn matches_rfc_7797() {
         let key = b64url_decode("AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow").unwrap();
-        let f = Framer::new(Some(&key), "c", 0);
+        let f = Framer::new(&key, "c", 0);
         assert_eq!(f.header, "eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19");
         assert_eq!(f.signature(b"$.02"), "A5dxf2s96_n5FLueVuW1Z_vh161FwXZC4YLPff6dmDY");
     }
 
     #[test]
     fn reads_as_documented() {
-        let bytes = Framer::new(None, "demo", 1).seal(0, 4, Stream::Datagram, 17, S, &status());
+        let bytes = Framer::new(b"k", "demo", 1).seal(0, 4, Stream::Datagram, 17, S, &status());
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(
-            text,
-            format!(
-                "{}..\n{}",
-                b64url(UNSIGNED_HEADER.as_bytes()),
-                r#"{"qpx":10,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}"#
-            )
+            text.split_once('\n').unwrap().1,
+            r#"{"qpx":10,"cluster":"demo","from":1,"to":0,"inc":4,"stream":"udp","ctr":17,"ts":5000,"echo":0,"held":0,"clock":1764000000000,"msg":{"Status":{"len":12}}}"#
         );
-        let signed = String::from_utf8(Framer::new(Some(b"k"), "demo", 1).seal(0, 4, Stream::Tcp, 0, S, &status())).unwrap();
+        let signed = String::from_utf8(Framer::new(b"k", "demo", 1).seal(0, 4, Stream::Tcp, 0, S, &status())).unwrap();
         let (line1, line2) = signed.split_once('\n').unwrap();
         assert!(line1.starts_with("eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19.."), "{line1}");
         assert_eq!(line1.len(), 56 + 2 + 43, "header, two dots, 32-byte signature");
         assert!(line2.contains(r#""stream":"tcp","ctr":0"#), "{line2}");
         // Commands with newlines and dots stay on line 2.
         let cmd = crate::pure::types::Command::new(crate::pure::types::CmdId { node: 0, inc: 1, seq: 0 }, None, "a.b\nc..d");
-        let bytes = Framer::new(None, "demo", 0).seal(1, 1, Stream::Tcp, 0, S, &Msg::Forward { cmds: vec![cmd.clone()] });
+        let bytes = Framer::new(b"k", "demo", 0).seal(1, 1, Stream::Tcp, 0, S, &Msg::Forward { cmds: vec![cmd.clone()] });
         assert_eq!(bytes.iter().filter(|&&b| b == b'\n').count(), 1);
-        assert_eq!(Framer::new(None, "demo", 1).open(&bytes).map(|(_, _, m)| m), Some(Msg::Forward { cmds: vec![cmd] }));
+        assert_eq!(Framer::new(b"k", "demo", 1).open(&bytes).map(|(_, _, m)| m), Some(Msg::Forward { cmds: vec![cmd] }));
     }
 
     #[test]
     fn the_stream_follows_the_size_and_matches_seal() {
-        for secret in [None, Some(&b"k"[..])] {
-            let f = Framer::new(secret, "demo", 1);
-            let small = status();
-            let len = f.seal(0, 4, Stream::Datagram, 7, S, &small).len();
-            assert_eq!(f.seal_for(0, 4, [7, 9, 0], S, &small, len + 1), (Stream::Datagram, f.seal(0, 4, Stream::Datagram, 7, S, &small)));
-            assert_eq!(f.seal_for(0, 4, [7, 9, 0], S, &small, len), (Stream::Tcp, f.seal(0, 4, Stream::Tcp, 9, S, &small)), "at the limit: TCP");
-        }
+        let f = Framer::new(b"k", "demo", 1);
+        let small = status();
+        let len = f.seal(0, 4, Stream::Datagram, 7, S, &small).len();
+        assert_eq!(f.seal_for(0, 4, [7, 9, 0], S, &small, len + 1), (Stream::Datagram, f.seal(0, 4, Stream::Datagram, 7, S, &small)));
+        assert_eq!(f.seal_for(0, 4, [7, 9, 0], S, &small, len), (Stream::Tcp, f.seal(0, 4, Stream::Tcp, 9, S, &small)), "at the limit: TCP");
         // The hand-built envelope is what serde would write.
-        let f = Framer::new(None, "a \"quoted\" name", 2);
+        let f = Framer::new(b"k", "a \"quoted\" name", 2);
         let bytes = f.seal(1, 3, Stream::Tcp, 5, S, &status());
         let payload: serde_json::Value = serde_json::from_slice(&bytes[bytes.iter().position(|&b| b == b'\n').unwrap() + 1..]).unwrap();
         assert_eq!(payload["cluster"], "a \"quoted\" name");
-        assert!(Framer::new(None, "a \"quoted\" name", 1).open(&bytes).is_some());
+        assert!(Framer::new(b"k", "a \"quoted\" name", 1).open(&bytes).is_some());
     }
 
     #[test]
     fn signed_frames_round_trip_and_reject_tampering() {
-        let a = Framer::new(Some(b"s3cret"), "c", 2);
-        let b = Framer::new(Some(b"s3cret"), "c", 5);
+        let a = Framer::new(b"s3cret", "c", 2);
+        let b = Framer::new(b"s3cret", "c", 5);
         let sealed = a.seal(5, 1, Stream::Datagram, 7, S, &status());
         let (h, extras, msg) = b.open(&sealed).expect("opens");
         assert_eq!((h.from, h.to, h.inc, h.stream, h.ctr, extras, msg), (2, 5, 1, Stream::Datagram, 7, Extras::default(), status()));
@@ -588,23 +576,23 @@ mod tests {
             assert_eq!(b.open(&forged), None, "byte {i}");
         }
         assert_eq!(b.open(&sealed[..sealed.len() - 1]), None, "truncated");
-        assert_eq!(Framer::new(Some(b"other"), "c", 5).open(&sealed), None, "wrong secret");
-        assert_eq!(Framer::new(Some(b"s3cret"), "d", 5).open(&sealed), None, "wrong cluster");
-        assert_eq!(Framer::new(Some(b"s3cret"), "c", 4).open(&sealed), None, "wrong receiver");
-        assert_eq!(Framer::new(None, "c", 5).open(&sealed), None, "an unsigned node refuses signed frames");
+        assert_eq!(Framer::new(b"other", "c", 5).open(&sealed), None, "wrong secret");
+        assert_eq!(Framer::new(b"s3cret", "d", 5).open(&sealed), None, "wrong cluster");
+        assert_eq!(Framer::new(b"s3cret", "c", 4).open(&sealed), None, "wrong receiver");
     }
 
     #[test]
-    fn unsigned_frames_are_refused_by_a_node_with_a_secret() {
-        let plain = Framer::new(None, "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status());
-        assert!(Framer::new(None, "c", 1).open(&plain).is_some());
-        assert_eq!(Framer::new(Some(b"s"), "c", 1).open(&plain), None);
-        // alg "none" with a signature, or the signed header without one, is refused.
-        let text = String::from_utf8(plain.clone()).unwrap();
-        let with_sig = text.replacen("..", "..AAAA", 1);
-        assert_eq!(Framer::new(None, "c", 1).open(with_sig.as_bytes()), None);
-        let signed_header = text.replacen(&b64url(UNSIGNED_HEADER.as_bytes()), &b64url(SIGNED_HEADER.as_bytes()), 1);
-        assert_eq!(Framer::new(Some(b"s"), "c", 1).open(signed_header.as_bytes()), None);
+    fn unsigned_frames_are_refused() {
+        let node = Framer::new(b"s", "c", 1);
+        let sealed = String::from_utf8(Framer::new(b"s", "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())).unwrap();
+        assert!(node.open(sealed.as_bytes()).is_some());
+        let (line1, payload) = sealed.split_once('\n').unwrap();
+        let (header, sig) = line1.split_once("..").unwrap();
+        // The unsigned header, without a signature or with one, and the signed one without.
+        let none = b64url(br#"{"alg":"none","b64":false,"crit":["b64"]}"#);
+        for (header, sig) in [(none.as_str(), ""), (&none, sig), (header, ""), (header, "AAAA")] {
+            assert_eq!(node.open(format!("{header}..{sig}\n{payload}").as_bytes()), None, "{header}..{sig}");
+        }
     }
 
     #[test]
@@ -618,7 +606,7 @@ mod tests {
         let cost: usize = (0..4).map(|_| wire_cost(&entry.cmds[0]) + CMD_OVERHEAD).sum();
         assert!(cost <= MAX_MESSAGE_BYTES);
         let msg = Msg::Entries { start: u64::MAX, entries: vec![entry; 4] };
-        let len = Framer::new(Some(b"k"), &"c".repeat(64), 0).seal(1, u32::MAX, Stream::Tcp, u64::MAX, S, &msg).len();
+        let len = Framer::new(b"k", &"c".repeat(64), 0).seal(1, u32::MAX, Stream::Tcp, u64::MAX, S, &msg).len();
         assert!(len > 6 * (MAX_MESSAGE_BYTES - 1024) && len < MAX_FRAME, "{len}");
     }
 
@@ -657,7 +645,7 @@ mod tests {
             assert_eq!(DataHeader::parse(&bad), None, "byte {i} = {v}");
         }
         assert!(is_binary(&frame) && is_binary(&bytes));
-        assert!(!is_binary(&Framer::new(Some(b"k"), "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())));
+        assert!(!is_binary(&Framer::new(b"k", "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())));
     }
 
     #[test]
@@ -689,8 +677,8 @@ mod tests {
 
     #[test]
     fn other_versions_and_garbage_are_refused() {
-        let f = Framer::new(None, "c", 1);
-        let good = String::from_utf8(Framer::new(None, "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())).unwrap();
+        let f = Framer::new(b"k", "c", 1);
+        let good = String::from_utf8(Framer::new(b"k", "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())).unwrap();
         assert!(f.open(good.as_bytes()).is_some());
         assert_eq!(f.open(good.replace(&format!("\"qpx\":{VERSION}"), "\"qpx\":5").as_bytes()), None, "another version");
         assert_eq!(f.open(good.replace("\"ctr\":0", "\"ctr\":0,\"x\":1").as_bytes()), None, "an unknown field");

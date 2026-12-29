@@ -12,14 +12,14 @@ most.
 
 ## Signed Peer Traffic
 
-Every message one node sends another, over UDP or TCP, is a *frame*. With a secret (the
-`node-secret` of Chapter 19), each frame is signed: an HMAC-SHA256 of its contents, with the
+Every message one node sends another, over UDP or TCP, is a *frame*. Each is
+signed with the `node-secret` of Chapter 19: an HMAC-SHA256 of its contents, with the
 secret as the key, in the form of a JSON Web Signature. In development, where frames are
 signed but not encrypted, one looks like this:
 
 ```text
 eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..SIGNATURE
-{"qpx":8,"cluster":"shop","from":0,"to":2,"inc":1,"stream":"udp","ctr":1,
+{"qpx":10,"cluster":"shop","from":0,"to":2,"inc":1,"stream":"udp","ctr":1,
 "ts":1097459952,"echo":1096958952,"held":500000,"clock":1764000000000,
 "msg":{"Status":{"len":0}}}
 ```
@@ -39,6 +39,9 @@ So a machine without the secret can't take part, can't vote, and can't replay wh
 said earlier. The consensus protocol already survives lost messages, so dropping a bad frame
 costs nothing but the frame.
 
+Large messages go over TCP, and a node closes a connection from any address but its peers' at
+once, so strangers can't take up the places its peers need.
+
 ## Encryption with Forward Secrecy
 
 A signed frame can't be forged, but anyone on the path between two nodes can read it, and
@@ -53,7 +56,7 @@ new keys, and each key is erased within three minutes of being agreed. That give
 secrecy*: traffic recorded today can't be decrypted tomorrow, even by someone who steals the
 node secret, because the keys it was encrypted with no longer exist anywhere.
 
-Encryption can be turned on one node at a time: every node with a secret accepts both
+Encryption can be turned on one node at a time: every node accepts both
 encrypted and signed frames, and `encrypt` only decides what a node sends. So an existing
 cluster changes over with a rolling deployment, as in Chapter 20.
 
@@ -143,9 +146,9 @@ Chapter 20's firewall lets in five things:
 - **HTTP and HTTPS (80, 443),** from anywhere: the shop, through haplak-mux. Port 80 only
   sends visitors to 443.
 - **Each app's peer port** (the shop's 20410, its staging cluster's 43330), from that app's
-  own nodes only. Frames from anyone else would be dropped anyway, but only after the node
-  had read and checked them, and an encrypted handshake costs real work: the firewall stops
-  a flood before it reaches the node.
+  own nodes only. The node drops what anyone else sends, but over UDP a sender's address can
+  be forged, and then the node must read and check each frame, and an encrypted handshake
+  costs real work: the firewall stops a flood before it reaches the node.
 - **ICMP,** which networks need to work well (IPv6's neighbour discovery, and discovering how
   large a packet a path takes). ufw lets in the kinds that matter by itself (its
   `before.rules`), so it isn't among the rules above.

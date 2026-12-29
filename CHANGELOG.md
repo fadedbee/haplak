@@ -3,10 +3,65 @@
 What changed in each release of Haplak, for people who use it. Each section is a release of `haplak`,
 with the other crates released beside it, which have version numbers of their own.
 
-**Until 1.0.0, any minor release (0.5 to 0.6) may break apps, configs and data.** Read "Upgrading" first.
+**Until 1.0.0, any minor release (0.6 to 0.7) may break apps, configs and data.** Read "Upgrading" first.
 
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
+
+## 0.7.0 (2026-12-29)
+
+### Upgrading
+
+- **Data:** data from 0.6.0 opens as it is. Upgrade one node at a time.
+- **Breaking, `haplak`, `haplak-consensus`:** a node won't start without a node secret of at least 32 bytes, the
+  same for every node: `node.secret_file` in its config (or `node.secret`). `run.sh` and `haplak deploy init`
+  write one that is long enough, so only a config written by hand may lack it. If yours does, stop every node,
+  give them all the same secret, and then start the new version, as nodes with a secret and nodes without
+  one can't hear each other.
+- **Breaking, `haplak-consensus`:** `Framer::new` and `LinkParams` take a secret in place of an `Option`,
+  `NodeConfig::secret_bytes` returns one, and `UNSIGNED_HEADER` has gone. A test that makes a `NodeConfig`
+  can use the new `haplak_consensus::TEST_SECRET`. Apps tested with `haplak::testing` need no change.
+- **Breaking, `haplak-auth`, `haplak-db`, `haplak-export`, `haplak-mail`, `haplak-tls`:** they need `haplak-consensus` 0.5.0. An
+  app that names `haplak-consensus` in its own `Cargo.toml` must ask for that version too.
+- **`haplak-imap`:** 0.3.0 never reached crates.io. 0.3.1 takes its place, with all that 0.6.0's section
+  says of `haplak-imap`.
+
+### Security
+
+- **`haplak-consensus`:** a stranger who could reach a node's peer port could keep the cluster's own nodes
+  from connecting to it, and use up its memory. Now only the nodes' addresses may connect. Affected: clusters
+  whose firewall lets others reach that port, which the firewall rules that Haplak writes don't.
+- **`haplak-consensus`:** a cluster could run without a node secret, and nothing said so, though someone on its
+  network could then take part in it. A node now refuses to start. Clusters set up by `run.sh` or
+  `haplak deploy init` have always had one.
+
+### Added
+
+- **`haplak-consensus`:** `TEST_SECRET`, a node secret for tests on one machine.
+- **`haplak-consensus`:** a node says once if it refuses a connection from an address that isn't a peer's, which may
+  be a peer whose address is wrong in the config.
+
+### Fixed
+
+- **`haplak-imap`:** it compiles by itself. 0.3.0 needed another crate to turn on a feature of tokio's.
+- **`haplak-export`:** it compiles with any of its formats alone (`postgres` without `mariadb` didn't), and
+  without one it says that it needs one.
+- **`haplak-export`:** it asks for `flate2` only if its `cli` or `view` feature is on.
+- **`haplak-consensus`:** a peer with an IPv4 address is known by it on a node that listens on IPv6 too.
+
+No visible change: `haplak-cli`, `haplak-mux`.
+
+| Crate | Version | Was |
+|---|---|---|
+| haplak, haplak-cli | 0.7.0 | 0.6.0 |
+| haplak-auth | 0.7.0 | 0.6.0 |
+| haplak-consensus | 0.5.0 | 0.4.0 |
+| haplak-db | 0.7.0 | 0.6.0 |
+| haplak-export | 0.7.0 | 0.6.0 |
+| haplak-imap | 0.3.1 | 0.3.0 |
+| haplak-mail | 0.7.0 | 0.6.0 |
+| haplak-mux | 0.5.1 | 0.5.0 |
+| haplak-tls | 0.5.0 | 0.4.0 |
 
 ## 0.6.0 (2026-12-29)
 

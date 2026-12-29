@@ -123,6 +123,7 @@ pub fn node_config(dir: &Path, port: u16) -> haplak_consensus::NodeConfig {
         peers: vec![haplak_consensus::Peer::new(0, ([127, 0, 0, 1], port).into())],
         data_dir: Some(dir.join("node")),
         quiet: true,
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     }
 }

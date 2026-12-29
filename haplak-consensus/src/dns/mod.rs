@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn without_a_dns_object_no_dns_is_served() {
-        let plain = r#"{"id": 1, "peers": [{"id": 0, "addr": "127.0.0.1:7000"}, {"id": 1, "addr": "127.0.0.1:7001"}, {"id": 2, "addr": "[::1]:7002"}]}"#;
+        let plain = r#"{"id": 1, "secret_file": "s", "peers": [{"id": 0, "addr": "127.0.0.1:7000"}, {"id": 1, "addr": "127.0.0.1:7001"}, {"id": 2, "addr": "[::1]:7002"}]}"#;
         let cfg: NodeConfig = serde_json::from_str(plain).unwrap();
         assert_eq!(cfg.dns, None);
         let cfg = cfg.normalise().unwrap();
@@ -203,13 +203,13 @@ mod tests {
     #[test]
     fn alive_ms_follows_the_heartbeat_unless_given() {
         let alive = |json: &str| serde_json::from_str::<NodeConfig>(json).unwrap().normalise().unwrap().dns.unwrap().alive_ms;
-        assert_eq!(alive(r#"{"timing": {"heartbeat_ms": 200}, "dns": {}}"#), Some(500));
-        assert_eq!(alive(r#"{"timing": {"heartbeat_ms": 200}, "dns": {"alive_ms": 900}}"#), Some(900));
+        assert_eq!(alive(r#"{"secret_file": "s", "timing": {"heartbeat_ms": 200}, "dns": {}}"#), Some(500));
+        assert_eq!(alive(r#"{"secret_file": "s", "timing": {"heartbeat_ms": 200}, "dns": {"alive_ms": 900}}"#), Some(900));
     }
 
     #[test]
     fn the_dns_object_and_typos() {
-        let with_dns = r#"{"id": 0, "dns": {"zone": "db.example.net", "addrs": [{"id": 0, "ip": "192.0.2.1"}, {"id": 0, "ip": "2001:db8::1"}], "listen": ["127.0.0.1:5300"]}}"#;
+        let with_dns = r#"{"id": 0, "secret_file": "s", "dns": {"zone": "db.example.net", "addrs": [{"id": 0, "ip": "192.0.2.1"}, {"id": 0, "ip": "2001:db8::1"}], "listen": ["127.0.0.1:5300"]}}"#;
         let cfg = serde_json::from_str::<NodeConfig>(with_dns).unwrap().normalise().unwrap();
         let dns = cfg.dns.clone().unwrap();
         assert_eq!(dns.zone, "db.example.net");
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(again, cfg);
         let typo = serde_json::from_str::<NodeConfig>(r#"{"dns": {"zoen": "x"}}"#).unwrap_err().to_string();
         assert!(typo.contains("zoen"), "{typo}");
-        let bad = r#"{"dns": {"addrs": [{"id": 7, "ip": "192.0.2.1"}]}}"#;
+        let bad = r#"{"secret_file": "s", "dns": {"addrs": [{"id": 7, "ip": "192.0.2.1"}]}}"#;
         assert!(serde_json::from_str::<NodeConfig>(bad).unwrap().normalise().unwrap_err().contains("node 7"));
     }
 

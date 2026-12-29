@@ -101,7 +101,7 @@ upgrade to it.
 
 Version numbers will obey the rules of [Semantic Versioning](https://semver.org) from 1.0.0, the
 first release for production. Until then, only the minor and patch numbers change: a new minor
-version (0.5 to 0.6) may break apps, configs and data, and a new patch version (0.6.0 to 0.6.1)
+version (0.6 to 0.7) may break apps, configs and data, and a new patch version (0.7.0 to 0.7.1)
 breaks nothing. Each crate has a version of its own, but `haplak-cli` always has `haplak`'s.
 
 A book, *Building Fault-Tolerant Web Applications with Haplak*, builds a whole shop on it,

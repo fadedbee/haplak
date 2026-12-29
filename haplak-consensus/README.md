@@ -29,17 +29,18 @@ cargo test                                  # unit tests, plus simulations over 
 cargo run --release --example embedded      # 3 nodes embedded in one process
 ```
 
-A cluster by hand, using the default peers (5 nodes on 127.0.0.1 ports 7000 to 7004), each taking clients on its own port:
+A cluster by hand, using the default peers (5 nodes on 127.0.0.1 ports 7000 to 7004), each taking clients on its own port. Its nodes share a secret, which their messages to each other are signed with:
 
 ```sh
-for i in 0 1 2 3 4; do haplak-consensus node --id $i --client-port $((8000 + i)) & done
+(umask 077; openssl rand -hex 32 > node-secret)
+for i in 0 1 2 3 4; do haplak-consensus node --id $i --secret-file node-secret --client-port $((8000 + i)) & done
 haplak-consensus submit --to 127.0.0.1:8002 "hello"        # prints: committed slot 0 id 2.1.0
 ```
 
 A cluster must have an odd number of nodes: 1, 3, 5 and so on. An even cluster survives no more failures than one node fewer (four nodes, like three, survive one failure), so it is refused. A single node is allowed for local development. It decides everything on its own, but survives no failures at all:
 
 ```sh
-haplak-consensus node --id 0 --peer 0=127.0.0.1:7000 --client-port 8000 &
+haplak-consensus node --id 0 --peer 0=127.0.0.1:7000 --secret-file node-secret --client-port 8000 &
 haplak-consensus submit --to 127.0.0.1:8000 "hello"        # prints: committed slot 0 id 0.1.0
 ```
 
@@ -177,7 +178,7 @@ By default the files are written without `fsync`, so they survive the process be
 
 ### Transport
 
-Peer messages are **JSON** (`src/pure/codec.rs`), carried in a signed frame that is plain text apart from one constant line (below), so they can be read in a packet capture (`tcpdump -A`, or Wireshark's "Follow UDP/TCP stream"). This favours debugging over size: a frame carrying a `Record` with one 32-byte command is 452 bytes signed (about 410 unsigned). Encrypted frames ([below](#encryption)) can't be read anyway, so they are binary and compressed instead: the same `Record` is 124 bytes. A peer frame **shorter than 1232 bytes** (`udp_limit`; the IPv6 minimum MTU less headers, so it is never fragmented) goes as a single UDP datagram. That holds a `Record` with about ten small commands. UDP may lose it, and the protocol copes by retransmitting unanswered `Record`s every `retry_ms`, re-forwarding, heartbeating and fetching. A longer frame, such as one carrying a large batch or fetched entries, goes over a **persistent TCP connection** to the peer, with a 4-byte big-endian length in front. Each peer has a sender thread with a bounded queue (256 frames); while the peer is unreachable the queue fills and further large messages are dropped, just as UDP would drop small ones, and the protocol's retries recover. A node's UDP socket and peer TCP listener share the same `host:port` (its `addr` in `peers`), which carries only peer frames. Its TCP connections to peers leave from that address's IP too, not the host's default, because peers check frames against the sender's address: on a host with several addresses (a demo on loopback addresses such as `127.0.0.2`, or a multi-homed server), frames over TCP were otherwise refused, and with them anything too large for a datagram. The peer listener accepts at most `4n + 16` connections at once (for `n` nodes), and closes one that has not delivered a valid frame within 5 s of opening (a real peer connects only to send one). A frame larger than 32 MiB (`MAX_FRAME`, above the largest legitimate frame: 4 MiB of commands whose text is all control characters, which JSON writes six bytes each) closes its connection.
+Peer messages are **JSON** (`src/pure/codec.rs`), carried in a signed frame that is plain text apart from one constant line (below), so they can be read in a packet capture (`tcpdump -A`, or Wireshark's "Follow UDP/TCP stream"). This favours debugging over size: a frame carrying a `Record` with one 32-byte command is 452 bytes. Encrypted frames ([below](#encryption)) can't be read anyway, so they are binary and compressed instead: the same `Record` is 124 bytes. A peer frame **shorter than 1232 bytes** (`udp_limit`; the IPv6 minimum MTU less headers, so it is never fragmented) goes as a single UDP datagram. That holds a `Record` with about ten small commands. UDP may lose it, and the protocol copes by retransmitting unanswered `Record`s every `retry_ms`, re-forwarding, heartbeating and fetching. A longer frame, such as one carrying a large batch or fetched entries, goes over a **persistent TCP connection** to the peer, with a 4-byte big-endian length in front. Each peer has a sender thread with a bounded queue (256 frames); while the peer is unreachable the queue fills and further large messages are dropped, just as UDP would drop small ones, and the protocol's retries recover. A node's UDP socket and peer TCP listener share the same `host:port` (its `addr` in `peers`), which carries only peer frames. Its TCP connections to peers leave from that address's IP too, not the host's default, because peers check frames against the sender's address: on a host with several addresses (a demo on loopback addresses such as `127.0.0.2`, or a multi-homed server), frames over TCP were otherwise refused, and with them anything too large for a datagram. The peer listener closes a connection from any address but the peers' at once (unless a peer's address is unspecified, such as `0.0.0.0`), so strangers can't take the peers' places, and the node says so once. It holds at most `4n + 16` connections (for `n` nodes), and closes one that has not delivered a valid frame within 5 s of opening (a real peer connects only to send one). A node about to send a frame of more than 64 KiB on a new connection sends a heartbeat first, so that a later release can refuse a large frame from a connection that has yet to prove itself. A frame larger than 32 MiB (`MAX_FRAME`, above the largest legitimate frame: 4 MiB of commands whose text is all control characters, which JSON writes six bytes each) closes its connection.
 
 **Clients** submit over TCP to a separate port, `client_port`, which the node binds on `127.0.0.1` and `::1` only (`::1` is skipped on a host without IPv6). Binding to loopback means the kernel refuses connections from other hosts, so only clients on the same host can submit, and at most 1024 client connections are served at once. Requests and replies are JSON (`Wire` in `src/pure/msg.rs`), length-prefixed like peer frames. Without `client_port` there is no client listener, which suits programs that embed the node and submit through its handle. A client that connects to the peer port gets an error saying so.
 
@@ -186,16 +187,15 @@ Peer messages are **JSON** (`src/pure/codec.rs`), carried in a signed frame that
 Every peer frame, over UDP or TCP, is a JWS (RFC 7515) with a **detached, unencoded payload** (RFC 7515 appendix F and RFC 7797): two lines of text, the second being the message as JSON (`src/pure/frame.rs`).
 
 ```
-eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..Kv3RYMGZvh9_h55WHbmuzEzRPuM6Eyl7FELxeYSVTdc
-{"qpx":8,"cluster":"demo","from":0,"to":2,"inc":1,"stream":"udp","ctr":1,"ts":1097459952,"echo":1096958952,"held":500000,"clock":1764000000000,"msg":{"Status":{"len":0}}}
+eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..kYhhqsi5n566Y5bueB_G_AEUTnvqkIxWLmDuXnGOiZ8
+{"qpx":10,"cluster":"demo","from":0,"to":2,"inc":1,"stream":"udp","ctr":1,"ts":1097459952,"echo":1096958952,"held":500000,"clock":1764000000000,"msg":{"Status":{"len":0}}}
 ```
 
-**Line 1** is a compact JWS whose payload part is empty: BASE64URL(protected header), two dots, BASE64URL(signature). The protected header is one of two constants, so line 1 always starts with one of two strings:
+**Line 1** is a compact JWS whose payload part is empty: BASE64URL(protected header), two dots, BASE64URL(signature). The protected header is a constant, so line 1 always starts with the same string (this example's signature is made with `TEST_SECRET`):
 
-| Cluster | Protected header | Line 1 starts | Signature |
-|---|---|---|---|
-| with a `secret` | `{"alg":"HS256","b64":false,"crit":["b64"]}` | `eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..` | HMAC-SHA256(`secret`, the header part ++ `.` ++ line 2), base64url |
-| without | `{"alg":"none","b64":false,"crit":["b64"]}` | `eyJhbGciOiJub25lIiwiYjY0IjpmYWxzZSwiY3JpdCI6WyJiNjQiXX0..` | empty |
+| Protected header | Line 1 starts | Signature |
+|---|---|---|
+| `{"alg":"HS256","b64":false,"crit":["b64"]}` | `eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..` | HMAC-SHA256(`secret`, the header part ++ `.` ++ line 2), base64url |
 
 **Line 2**, the JWS payload, is the envelope. JSON never contains a raw newline (newlines in strings are escaped), so the first newline always ends line 1; over TCP each frame also has a 4-byte big-endian length in front.
 
@@ -219,9 +219,9 @@ In messages, a **priority** is `"H"` for the leader's reserved priority and othe
 {"Recorded":{"slot":5,"req":4,"step":4,"first":{"priority":"H","proposer":0}}}
 ```
 
-A node with a secret accepts only the signed header with a valid signature; a node without one accepts only the unsigned header with an empty signature (so `alg` cannot be swapped). It also drops a frame with another `qpx`, another cluster, another receiver, an unknown field, or one that does not come from the address configured for `from` (for UDP, the port too). With a secret, the signature covers the whole envelope, so a signed frame cannot be moved to another cluster or another receiver. Signatures can be checked with standard tools: HMAC-SHA256 over line 1's first part, a dot and line 2. With `encrypt`, a node sends encrypted binary frames instead ([Encryption](#encryption)); a node with a secret accepts both kinds.
+A node accepts only this header with a valid signature (so `alg` cannot be swapped for `none`). It also drops a frame with another `qpx`, another cluster, another receiver, an unknown field, or one that does not come from the address configured for `from` (for UDP, the port too). The signature covers the whole envelope, so a frame cannot be moved to another cluster or another receiver. Signatures can be checked with standard tools: HMAC-SHA256 over line 1's first part, a dot and line 2. With `encrypt`, a node sends encrypted binary frames instead ([Encryption](#encryption)); every node accepts both kinds.
 
-**Replay window.** Each node keeps, for each peer, the newest incarnation it has accepted and, for each of the two streams, a 4096-counter window like IPsec's (`src/pure/replay.rs`). It drops a frame from an older incarnation, from below the window, or with a counter it has already seen; a newer incarnation starts a fresh window. Only frames that pass every other check reach the window, so forgeries cannot move it. The two streams keep frames queued behind a slow TCP connection from falling out of the window that busy UDP traffic moves along. A dropped frame looks like a lost datagram, which the protocol survives. Counters need not be persisted, because the incarnation is bumped on every start. The window works without a secret too, but then nothing stops a forger, so it only catches accidents.
+**Replay window.** Each node keeps, for each peer, the newest incarnation it has accepted and, for each of the two streams, a 4096-counter window like IPsec's (`src/pure/replay.rs`). It drops a frame from an older incarnation, from below the window, or with a counter it has already seen; a newer incarnation starts a fresh window. Only frames that pass every other check reach the window, so forgeries cannot move it. The two streams keep frames queued behind a slow TCP connection from falling out of the window that busy UDP traffic moves along. A dropped frame looks like a lost datagram, which the protocol survives. Counters need not be persisted, because the incarnation is bumped on every start.
 
 **Threads.** One loop owns the core, the storage, the UDP socket, the peer and client listeners and every inbound connection (peers' and clients'), multiplexed with `poll(2)` (a small FFI binding in `src/poll.rs`). A client waiting for its command is a little connection state, not a blocked thread, and is answered when its command is applied, or with an error after 60 s. The only other threads are the per-peer senders. Library callers reach the loop through a channel and a wake-up datagram. `subscribe` returns a bounded channel (1024 events): a subscriber that falls that far behind makes the node wait for it rather than letting memory grow without limit.
 
@@ -284,7 +284,7 @@ Consensus makes every node's log the same; state digests check that every node's
 
 ### Encryption
 
-With `encrypt` (`--encrypt`; it needs a `secret`), a node encrypts its peer frames, with **forward secrecy**, in the style of WireGuard (`src/pure/session.rs` and `src/pure/link.rs`):
+With `encrypt` (`--encrypt`), a node encrypts its peer frames, with **forward secrecy**, in the style of WireGuard (`src/pure/session.rs` and `src/pure/link.rs`):
 
 - **Short-lived keys.** Each node agrees fresh keys with each peer in a [Noise](https://noiseprotocol.org/noise.html) handshake, `Noise_NNpsk0_25519_AESGCM_SHA256` (the `snow` crate): fresh X25519 keys on both sides, authenticated by a pre-shared key derived from the secret, `HKDF-SHA256(secret, "haplak-consensus noise psk")`. It agrees new ones every two minutes and erases each key at most three minutes after agreeing it. So traffic recorded today can't be decrypted later, even by someone who steals the secret.
 - **One session per direction.** A starts the sessions that carry A's frames to B, and B those for B to A, so two nodes never race. A handshake is one round trip. Until it completes, messages for that peer wait, up to 256 of them for at most 5 s, and are then dropped, as lost datagrams are.
@@ -306,7 +306,7 @@ With `encrypt` (`--encrypt`; it needs a `secret`), a node encrypts its peer fram
 
 The **payload** is the message as [postcard](https://postcard.jamesmunns.com/) (`src/pure/codec.rs`: mirror types of `Msg` with every field always present), compressed with zstd when it is 128 bytes or more and that makes it smaller. Heartbeats and acknowledgements are a few bytes, which zstd would only make longer, while a batch of 16 small commands shrinks to under a third. Decompression is capped at 32 MiB, and happens only after the tag is checked. postcard has no field names, so any change to the messages needs a new format version (a test pins their bytes); nodes of different versions drop each other's frames and log it once, as signed frames of different `qpx` are dropped.
 
-**Turning it on.** A node with a secret answers handshakes and accepts encrypted and signed frames alike: `encrypt` decides only what it sends. So upgrade every node first, then turn `encrypt` on one node at a time. A node that encrypts logs once about each peer that still only signs, and says `encrypting peer frames` when it starts. To read a node's traffic in `tcpdump` while debugging, turn `encrypt` off on that node.
+**Turning it on.** Every node answers handshakes and accepts encrypted and signed frames alike: `encrypt` decides only what it sends. So upgrade every node first, then turn `encrypt` on one node at a time. A node that encrypts logs once about each peer that still only signs, and says `encrypting peer frames` when it starts. To read a node's traffic in `tcpdump` while debugging, turn `encrypt` off on that node.
 
 **Checked against other implementations.** `interop/check.py` implements the handshake from the Noise specification on Python's `cryptography` package, and reproduces haplak-consensus's handshake messages byte for byte from a test vector (`cargo test --test interop_vector -- --ignored --nocapture`). It then decrypts a data frame and decompresses it with the `zstd` command.
 
@@ -342,7 +342,7 @@ All pseudo-random numbers come from the crate's own xoshiro256\*\* generator ([`
   "fsync": false,
   "quiet": false,
   "cluster": "demo",
-  "secret": null,
+  "secret_file": "node-secret",
   "encrypt": false,
   "client_port": 7202,
   "timing": {
@@ -365,10 +365,10 @@ All pseudo-random numbers come from the crate's own xoshiro256\*\* generator ([`
 | `udp_limit` | `1232` | Peer frames shorter than this many bytes use UDP; longer ones use TCP. At 512, any batch of three or more commands went by TCP; `examples/consensus-bench.rs --udp-limit` compares values. |
 | `fsync` | `false` | Whether to `fsync` the log and recorder state on every write (and the data directory after every file replacement). |
 | `quiet` | `false` | Whether to suppress the per-event output on stdout. |
-| `cluster` | `"haplak-consensus"` | The cluster's name; every peer frame carries it, and frames from another cluster are dropped. Every node must use the same value. Give clusters on the same network different names, especially if they share a secret (or have none). |
-| `secret` | none | A shared secret. When set, every peer frame is signed with HMAC-SHA256 (see [Peer frames](#peer-frames)) and unsigned or badly signed frames are dropped, so every node must use the same value. With or without it, a frame is also dropped unless it comes from the address configured for the node it claims to be from (for UDP the port too), and repeats are dropped by the replay window. With `encrypt`, frames are encrypted instead. Given as `--secret` it can be seen by other users of the host (in `ps`); prefer `secret_file`. |
-| `secret_file` | none | A file holding the shared secret instead (its contents, less one trailing newline), read when the node starts, so the secret appears neither in the config nor on the command line. Not together with `secret`. |
-| `encrypt` | `false` | Encrypt this node's peer frames, with keys agreed every two minutes and erased soon after; see [Encryption](#encryption). It needs a `secret` (or `secret_file`). Every node with a secret accepts encrypted and signed frames, so it can be turned on one node at a time. |
+| `cluster` | `"haplak-consensus"` | The cluster's name; every peer frame carries it, and frames from another cluster are dropped. Every node must use the same value. Give clusters on the same network different names, especially if they share a secret. |
+| `secret` | none: this or `secret_file` is needed | A shared secret of at least 32 bytes, the same for every node: a node without one does not start. Every peer frame is signed with it, with HMAC-SHA256 (see [Peer frames](#peer-frames)), and unsigned or badly signed frames are dropped. A frame is also dropped unless it comes from the address configured for the node it claims to be from (for UDP the port too), and repeats are dropped by the replay window. With `encrypt`, frames are encrypted instead. Given as `--secret` it can be seen by other users of the host (in `ps`); prefer `secret_file`. |
+| `secret_file` | none: this or `secret` is needed | A file holding the shared secret instead (its contents, less one trailing newline), read when the node starts, so the secret appears neither in the config nor on the command line. Not together with `secret`. |
+| `encrypt` | `false` | Encrypt this node's peer frames, with keys agreed every two minutes and erased soon after; see [Encryption](#encryption). Every node accepts encrypted and signed frames, so it can be turned on one node at a time. |
 | `client_port` | none | Accept client submissions over TCP on this port, on `127.0.0.1` and `::1` only. Without it there is no client listener. On a single box each node needs its own. |
 | `dns` | none | Serve DNS for the cluster; see [DNS](#dns-the-dns-feature). Without it no DNS is served. `"dns": {}` serves it with every default. |
 | `blobs.max_bytes` | `104857600` (100 MiB) | The largest file a node accepts. |
@@ -412,6 +412,7 @@ let node = haplak_consensus::spawn(NodeConfig {
     id: 0,
     peers: vec![/* Peer::new(id, addr), … for every node */],
     data_dir: Some("state/n0".into()),
+    secret_file: Some("node-secret".into()), // the same for every node
     timing: Timing { hedge_delay_ms: 50, ..Timing::default() },
     ..NodeConfig::default()
 })?;
@@ -651,7 +652,7 @@ It exits 1 on any violation. Try `--hedge-delay-ms 0 --loss 0.3` to make all pro
 
 ## The demo (`demo.sh`)
 
-`demo.sh` builds the release binary and writes five config files (`demo-run/n0.json` …, peer ports `BASE_PORT` to `BASE_PORT+4`, default 7100, and client ports `CLIENT_BASE_PORT` to `CLIENT_BASE_PORT+4`, default `BASE_PORT+100`). It then starts five nodes and runs the schedule above for about 30 seconds (the last 17 with every node up), submitting a string every 100 ms to a random live node. Finally it waits for the logs to converge, kills the nodes and runs the same checks as the simulator on the `log.jsonl` files. The node output is in `demo-run/n*.out`, and the timeline is in `demo-run/timeline.txt`. You can set `SEED`, `BASE_PORT`, `CLIENT_BASE_PORT`, `RUN` (the output directory), `HEARTBEAT_MS` (default: haplak-consensus's own), `ADAPTIVE_HEDGING` (`true` or `false`; default: haplak-consensus's own, `true`) and `ENCRYPT` (`1`: the nodes share a secret made for the run, and encrypt their frames) in the environment.
+`demo.sh` builds the release binary and writes five config files (`demo-run/n0.json` …, peer ports `BASE_PORT` to `BASE_PORT+4`, default 7100, and client ports `CLIENT_BASE_PORT` to `CLIENT_BASE_PORT+4`, default `BASE_PORT+100`). It then starts five nodes and runs the schedule above for about 30 seconds (the last 17 with every node up), submitting a string every 100 ms to a random live node. Finally it waits for the logs to converge, kills the nodes and runs the same checks as the simulator on the `log.jsonl` files. The node output is in `demo-run/n*.out`, and the timeline is in `demo-run/timeline.txt`. You can set `SEED`, `BASE_PORT`, `CLIENT_BASE_PORT`, `RUN` (the output directory), `HEARTBEAT_MS` (default: haplak-consensus's own), `ADAPTIVE_HEDGING` (`true` or `false`; default: haplak-consensus's own, `true`) and `ENCRYPT` (`1`: the nodes encrypt their frames) in the environment. The nodes share a secret made for the run.
 
 `demo.sh` can be extended: `HOOKS` names a bash file, sourced at start-up, that may define `hook_config I` (extra JSON for node I's config), `hook_after_action LABEL` (after the start and after each scheduled action), `hook_converged` (before the nodes are killed) and `hook_verify` (a non-zero status fails the demo).
 
@@ -744,7 +745,7 @@ demo-dns.sh            demo.sh with DNS, checking DNS answers throughout
 - **Duplicates are filtered when applied, not prevented.** A command can occupy a slot more than once (it is applied once); under heavy hedging this wastes some log space.
 - **Pending commands are not persisted.** If a node dies holding a command that it had not yet forwarded or got decided, the command is lost and the client sees an error or timeout. It is never committed twice.
 - **No reconfiguration.** The peer list is fixed for the life of the cluster.
-- **Authentication is a shared secret, not a PKI.** Any holder of the secret is a full peer and can sign frames as any node. Without a secret, only the source address is checked, which stops accidents but not an attacker who can spoof addresses. Peer messages are signed, or with `encrypt` encrypted. Clients are not authenticated; they are only restricted to the node's own host (a local port forward, such as an SSH tunnel, defeats that).
+- **Authentication is a shared secret, not a PKI.** Any holder of the secret is a full peer and can sign frames as any node. Peer messages are signed, or with `encrypt` encrypted. Clients are not authenticated; they are only restricted to the node's own host (a local port forward, such as an SSH tunnel, defeats that).
 - **Replay windows are not persisted.** A node that restarts accepts each peer's current incarnation from wherever it next hears it, so frames recorded before its restart can be replayed to it. They are genuine frames from that incarnation of the sender, so this is no worse than a network delaying them.
 - **Deduplication is bounded.** After 1024 decided commands above a gap in one origin's numbering, the gap is treated as decided; after 100 000 keys, the oldest are forgotten. A lost command or an old key that reappears after that is dropped (and anyone still waiting for it is told so) or re-executed respectively, never committed twice within those bounds. Which commands were duplicates is stored with each log entry, so replaying the log always agrees with what was applied the first time. The two limits (`ABOVE_LIMIT` and `KEY_LIMIT` in `src/pure/dedupe.rs`) are therefore protocol constants, like `PIPELINE`: every node must use the same values, and a node whose replay of its log disagrees with the stored flags refuses to start.
 - **A safety violation stops the node.** A decision that disagrees with a node's log can only mean that safety was lost somewhere (a bug, or damaged state). The node stops at once with an error, rather than carry on with a log that may differ from its peers'.

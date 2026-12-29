@@ -99,16 +99,15 @@ pub struct NodeConfig {
     #[cfg_attr(feature = "cli", arg(long))]
     pub quiet: bool,
     /// The cluster's name.  Every peer frame carries it, and frames from
-    /// another cluster are dropped, so clusters that share a secret (or have
-    /// none) do not mix.  Every node must use the same value.
+    /// another cluster are dropped, so clusters that share a secret do not mix.  Every node must use the same value.
     #[cfg_attr(feature = "cli", arg(long, default_value = DEFAULT_CLUSTER))]
     pub cluster: String,
-    /// Shared secret: every peer frame is then a JWS signed with HS256
-    /// (HMAC-SHA256), or encrypted with keys agreed through the secret (see
-    /// `encrypt`), and unsigned or badly signed frames are dropped.  Every
-    /// node must use the same value.  Without it, frames use `alg` `none` and
-    /// only the sender's address is checked.  On the command line it can be
-    /// seen by other users of the host (in `ps`); prefer --secret-file.
+    /// Shared secret, of at least 32 bytes: every peer frame is a JWS signed
+    /// with HS256 (HMAC-SHA256), or encrypted with keys agreed through the
+    /// secret (see `encrypt`), and any other is dropped.  Every node must use
+    /// the same value, and none starts without this or `secret_file`.  On the
+    /// command line it can be seen by other users of the host (in `ps`);
+    /// prefer --secret-file.
     #[cfg_attr(feature = "cli", arg(long))]
     pub secret: Option<String>,
     /// A file holding the shared secret (its contents, less one trailing
@@ -116,10 +115,9 @@ pub struct NodeConfig {
     #[cfg_attr(feature = "cli", arg(long, value_name = "PATH", conflicts_with = "secret"))]
     pub secret_file: Option<PathBuf>,
     /// Encrypt this node's peer frames, with keys agreed every two minutes in
-    /// handshakes authenticated by the secret (so it needs a secret), and
-    /// erased soon after.  Frames are then binary, not readable JSON.  Every
-    /// node with a secret accepts encrypted and signed frames alike, so a
-    /// cluster can turn this on one node at a time.
+    /// handshakes authenticated by the secret, and erased soon after.  Frames
+    /// are then binary, not readable JSON.  Every node accepts encrypted and
+    /// signed frames alike, so a cluster can turn this on one node at a time.
     #[cfg_attr(feature = "cli", arg(long))]
     pub encrypt: bool,
     /// Accept client submissions over TCP on this port, on 127.0.0.1 and ::1
@@ -167,6 +165,9 @@ impl Default for NodeConfig {
         }
     }
 }
+
+/// The fewest bytes a node's secret may have: HMAC-SHA256's strength.
+pub const MIN_SECRET_BYTES: usize = 32;
 
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 100 << 20;
 pub const DEFAULT_INCOMING_HOURS: u64 = 24;
@@ -339,8 +340,8 @@ impl NodeConfig {
         if self.secret.is_some() && self.secret_file.is_some() {
             return Err("give the secret or a secret_file, not both".into());
         }
-        if self.encrypt && self.secret.is_none() && self.secret_file.is_none() {
-            return Err("encrypt needs a secret or a secret_file, to authenticate its handshakes".into());
+        if self.secret.is_none() && self.secret_file.is_none() {
+            return Err("a node needs a secret or a secret_file (`node.secret_file` in a Haplak app's config), the same for every node of its cluster: `haplak cluster-config` and `haplak deploy init` write one".into());
         }
         if self.timing.tick_ms == 0 {
             return Err("tick_ms must be at least 1".into());
@@ -352,12 +353,12 @@ impl NodeConfig {
         Ok(self)
     }
 
-    /// The shared secret, if any: `secret`, or the contents of
-    /// `secret_file` less one trailing newline (read now, so that the
-    /// secret never appears in the config itself).
-    pub fn secret_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        match (&self.secret, &self.secret_file) {
-            (Some(s), _) => Ok(Some(s.as_bytes().to_vec())),
+    /// The shared secret: `secret`, or the contents of `secret_file` less
+    /// one trailing newline (read now, so that the secret never appears in
+    /// the config itself).  One of fewer than [`MIN_SECRET_BYTES`] is refused.
+    pub fn secret_bytes(&self) -> Result<Vec<u8>, String> {
+        let (what, bytes) = match (&self.secret, &self.secret_file) {
+            (Some(s), _) => ("the node's secret".to_string(), s.as_bytes().to_vec()),
             (None, Some(path)) => {
                 let mut bytes = std::fs::read(path).map_err(|e| format!("reading the secret file {}: {e}", path.display()))?;
                 if bytes.ends_with(b"\n") {
@@ -366,13 +367,14 @@ impl NodeConfig {
                         bytes.pop();
                     }
                 }
-                if bytes.is_empty() {
-                    return Err(format!("the secret file {} is empty", path.display()));
-                }
-                Ok(Some(bytes))
+                (format!("the secret file {}", path.display()), bytes)
             }
-            (None, None) => Ok(None),
+            (None, None) => return Err("the node has no secret".into()),
+        };
+        if bytes.len() < MIN_SECRET_BYTES {
+            return Err(format!("{what} has {} bytes, and needs at least {MIN_SECRET_BYTES}: `openssl rand -hex 32` makes a good one", bytes.len()));
         }
+        Ok(bytes)
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -405,10 +407,11 @@ impl NodeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TEST_SECRET;
 
     fn with_nodes(n: usize) -> NodeConfig {
         let peers = (0..n).map(|i| Peer::new(i as NodeId, SocketAddr::from(([127, 0, 0, 1], 9000 + i as u16)))).collect();
-        NodeConfig { peers, ..NodeConfig::default() }
+        NodeConfig { peers, secret: Some(TEST_SECRET.into()), ..NodeConfig::default() }
     }
 
     #[test]
@@ -452,21 +455,32 @@ mod tests {
     #[test]
     fn the_secret_can_come_from_a_file() {
         let path = std::env::temp_dir().join(format!("haplak-consensus-secret-{}", std::process::id()));
-        std::fs::write(&path, "s3cret\r\n").unwrap();
-        let cfg = NodeConfig { secret_file: Some(path.clone()), ..with_nodes(3) }.normalise().unwrap();
-        assert_eq!(cfg.secret_bytes().unwrap(), Some(b"s3cret".to_vec()), "less one trailing newline");
-        assert!(!serde_json::to_string(&cfg).unwrap().contains("s3cret"), "the config holds only the path");
-        std::fs::write(&path, "\n").unwrap();
-        assert!(cfg.secret_bytes().unwrap_err().contains("empty"));
-        assert!(NodeConfig { encrypt: true, ..cfg.clone() }.normalise().is_ok());
-        let err = NodeConfig { encrypt: true, ..with_nodes(3) }.normalise().unwrap_err();
-        assert!(err.contains("encrypt needs a secret"), "{err}");
-        let both = NodeConfig { secret: Some("x".into()), ..cfg.clone() };
+        std::fs::write(&path, format!("{TEST_SECRET}\r\n")).unwrap();
+        let cfg = NodeConfig { secret: None, secret_file: Some(path.clone()), ..with_nodes(3) }.normalise().unwrap();
+        assert_eq!(cfg.secret_bytes().unwrap(), TEST_SECRET.as_bytes(), "less one trailing newline");
+        assert!(!serde_json::to_string(&cfg).unwrap().contains(TEST_SECRET), "the config holds only the path");
+        let both = NodeConfig { secret: Some(TEST_SECRET.into()), ..cfg.clone() };
         assert!(both.normalise().unwrap_err().contains("not both"));
-        let missing = NodeConfig { secret_file: Some(path.with_extension("missing")), ..with_nodes(3) };
+        let missing = NodeConfig { secret_file: Some(path.with_extension("missing")), ..cfg.clone() };
         assert!(missing.secret_bytes().unwrap_err().contains("reading the secret file"));
-        assert_eq!(with_nodes(3).secret_bytes(), Ok(None));
+        // The newline isn't counted.
+        std::fs::write(&path, format!("{}\n", "x".repeat(MIN_SECRET_BYTES - 1))).unwrap();
+        let err = cfg.secret_bytes().unwrap_err();
+        assert!(err.contains(&format!("{} has 31 bytes", path.display())), "{err}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_node_needs_a_secret_that_is_long_enough() {
+        for encrypt in [false, true] {
+            let err = NodeConfig { secret: None, encrypt, ..with_nodes(3) }.normalise().unwrap_err();
+            assert!(err.contains("a node needs a secret or a secret_file"), "{err}");
+        }
+        let secret = |len: usize| NodeConfig { secret: Some("x".repeat(len)), ..with_nodes(3) }.secret_bytes();
+        for short in [0, 1, MIN_SECRET_BYTES - 1] {
+            assert!(secret(short).unwrap_err().contains("needs at least 32"), "{short} bytes");
+        }
+        assert!(secret(MIN_SECRET_BYTES).is_ok());
     }
 
     #[cfg(not(feature = "dns"))]

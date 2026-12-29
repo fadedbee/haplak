@@ -34,7 +34,7 @@ fn cluster(dir: &Path) -> Vec<Arc<Database>> {
         let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
         let mut nodes = Vec::new();
         for i in 0..3u16 {
-            match haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }) {
+            match haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() }) {
                 Ok(n) => nodes.push(n),
                 Err(_) => {
                     nodes.into_iter().for_each(|n: haplak_consensus::NodeHandle| drop(n.shutdown()));
@@ -237,7 +237,7 @@ fn what_became_of_an_email_is_recorded_once_a_majority_is_back() {
     assert_eq!(state(&db), State::Claimed, "it can't be recorded yet");
 
     let back = (sender + 1) % 3;
-    let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: back as u16, peers, data_dir: Some(dir.join(format!("n{back}"))), quiet: true, ..Default::default() }).unwrap();
+    let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: back as u16, peers, data_dir: Some(dir.join(format!("n{back}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() }).unwrap();
     let config = DbConfig { path: dir.join(format!("n{back}.redb")), ..DbConfig::default() };
     let other = Arc::new(Database::open(node, haplak_mail::models(Models::new()).unwrap(), config).unwrap());
     assert!(eventually(|| state(&db) == State::Sent), "{:?}", state(&db));

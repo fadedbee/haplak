@@ -38,6 +38,7 @@ fn node(dir: &Path, i: u16, peers: &[Peer]) -> NodeHandle {
         quiet: true,
         timing: haplak_consensus::Timing { heartbeat_ms: 100, ..haplak_consensus::Timing::default() },
         compaction: CompactionConfig { keep_slots: 10, keep_minutes: 0, segment_bytes: 4096, ..CompactionConfig::default() },
+        secret: Some(haplak_consensus::TEST_SECRET.into()),
         ..haplak_consensus::NodeConfig::default()
     })
     .unwrap()

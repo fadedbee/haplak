@@ -38,7 +38,7 @@ impl Node {
         let (peer, addr) = (port(), port());
         std::fs::write(dir.join("secret"), "a test node's secret, long enough to sign with").unwrap();
         let config = serde_json::json!({
-            "node": {"id": 0, "quiet": true, "data_dir": dir.join("log"), "peers": [{"id": 0, "addr": peer}]},
+            "node": {"id": 0, "quiet": true, "secret": haplak_consensus::TEST_SECRET, "data_dir": dir.join("log"), "peers": [{"id": 0, "addr": peer}]},
             "db": {"path": dir.join("things.redb")},
             "http": addr,
             "secret_file": dir.join("secret"),

@@ -183,7 +183,7 @@ fn a_reference_added_meanwhile_makes_clearing_run_again() {
     let peers: Vec<haplak_consensus::Peer> = (0..3).map(|i| haplak_consensus::Peer::new(i, ([127, 0, 0, 1], free_port()).into())).collect();
     let config = |i: u16| DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
     let node = |i: u16| {
-        haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..haplak_consensus::NodeConfig::default() }).unwrap()
+        haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers: peers.clone(), data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..haplak_consensus::NodeConfig::default() }).unwrap()
     };
     let dbs: Vec<Database> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..3u16).map(|i| s.spawn(move || Database::open(node(i), models(), config(i)).unwrap())).collect();

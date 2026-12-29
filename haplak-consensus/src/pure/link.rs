@@ -2,18 +2,17 @@
 //! with on the way out, and what every frame is checked against on the way
 //! in, before the core sees it.
 //!
-//! * **Out.**  A message becomes a signed (or unsigned) frame, or, when the
+//! * **Out.**  A message becomes a signed frame, or, when the
 //!   node encrypts, an encrypted one once a session with the peer exists
 //!   ([`super::session`]).  Until then it waits, up to [`HOLD_MAX`] messages
 //!   for at most [`HOLD_MS`], and is then dropped, as a lost datagram is.
 //!   Frames are numbered per peer and stream, from 0 in each incarnation.
 //! * **In.**  A frame must be for this node in this cluster, signed with the
-//!   secret or encrypted under a live session (when the node has a secret),
-//!   from the address configured for the node it comes from, and not a
-//!   repeat ([`super::replay`]).  Handshakes are answered.
+//!   secret or encrypted under a live session, from the address configured
+//!   for the node it comes from, and not a repeat ([`super::replay`]).  Handshakes are answered.
 //!
-//! A node with a secret accepts signed and encrypted frames alike; `encrypt`
-//! decides only what it sends.
+//! A node accepts signed and encrypted frames alike; `encrypt` decides only
+//! what it sends.
 //!
 //! Every frame carries round-trip timestamps, from which the link measures
 //! the round trip to each peer ([`super::rtt`]).  Its clock (`now_us`) is
@@ -66,8 +65,8 @@ pub struct LinkParams<'a> {
     /// This node's incarnation.
     pub inc: u32,
     pub cluster: &'a str,
-    pub secret: Option<&'a [u8]>,
-    /// Send encrypted frames (needs a secret).
+    pub secret: &'a [u8],
+    /// Send encrypted frames.
     pub encrypt: bool,
     /// Each node's configured address, by node id.
     pub addrs: Vec<SocketAddr>,
@@ -81,6 +80,13 @@ pub struct LinkParams<'a> {
     pub epoch_us: u64,
 }
 
+/// Whether an address configured as `configured` matches `src`.  An IPv4
+/// address is the same one written as an IPv4-mapped IPv6 address, which is
+/// how a socket listening for both sees it.
+fn ip_ok(configured: IpAddr, src: IpAddr) -> bool {
+    configured.is_unspecified() || configured.to_canonical() == src.to_canonical()
+}
+
 /// One node's peer frames: see the module documentation.
 pub struct Link {
     me: NodeId,
@@ -91,13 +97,15 @@ pub struct Link {
     /// The next counter for each peer, per stream (datagram, TCP).
     counters: Vec<[u64; 3]>,
     udp_limit: usize,
-    /// Present when the node has a secret: it then answers handshakes.
-    sessions: Option<Sessions>,
+    /// Handshakes are answered whether or not this node encrypts.
+    sessions: Sessions,
     encrypt: bool,
     /// Messages waiting for a session, with when they were sent.
     held: Vec<VecDeque<(u64, Msg)>>,
     /// Peers already warned about (they send signed frames, or speak another version).
     warned: Vec<bool>,
+    /// A connection has been refused, and said so ([`Link::may_connect`]).
+    refused_stranger: bool,
     notes: Vec<String>,
     /// For the round-trip timestamps, which must never jump: see
     /// [`LinkParams::epoch_us`].
@@ -118,7 +126,6 @@ pub struct Link {
 impl Link {
     pub fn new(p: LinkParams) -> Link {
         let n = p.addrs.len();
-        assert!(!p.encrypt || p.secret.is_some(), "encryption needs a secret");
         Link {
             me: p.me,
             inc: p.inc,
@@ -126,10 +133,11 @@ impl Link {
             replay: Replay::new(n),
             counters: vec![[0; 3]; n],
             udp_limit: p.udp_limit,
-            sessions: p.secret.map(|s| Sessions::new(p.me, n, p.inc, p.cluster, s, p.entropy)),
+            sessions: Sessions::new(p.me, n, p.inc, p.cluster, p.secret, p.entropy),
             encrypt: p.encrypt,
             held: vec![VecDeque::new(); n],
             warned: vec![false; n],
+            refused_stranger: false,
             notes: Vec::new(),
             epoch_us: p.epoch_us,
             stepped_us: 0,
@@ -154,15 +162,14 @@ impl Link {
             self.counters[to as usize][stream as usize] += 1;
             return vec![Out { to, stream, bytes }];
         }
-        let sessions = self.sessions.as_mut().expect("encrypt needs a secret");
-        if sessions.ready(now, to) {
+        if self.sessions.ready(now, to) {
             return self.seal(now_us, to, msg).into_iter().collect();
         }
         let held = &mut self.held[to as usize];
         if held.len() < HOLD_MAX {
             held.push_back((now, msg.clone()));
         }
-        sessions.start(now, to).map(|bytes| Out { to, stream: Stream::Datagram, bytes }).into_iter().collect()
+        self.sessions.start(now, to).map(|bytes| Out { to, stream: Stream::Datagram, bytes }).into_iter().collect()
     }
 
     /// The frame that carries `msg` to `to` on the bulk stream (files), or
@@ -172,16 +179,34 @@ impl Link {
         if to == self.me || to as usize >= self.addrs.len() {
             return None;
         }
+        let bytes = self.seal_on(now_us, to, Stream::Bulk, msg)?;
+        Some(Out { to, stream: Stream::Bulk, bytes })
+    }
+
+    /// A small frame to send first if `next`, a frame for a TCP connection,
+    /// is the first on a new one and is large ([`frame::FIRST_FRAME_MAX`]):
+    /// a heartbeat, with the length of this node's log.  A connection that
+    /// is already open doesn't need it.
+    pub fn opener(&mut self, now_us: u64, next: &Out, len: u64) -> Option<Vec<u8>> {
+        if next.stream == Stream::Datagram || next.bytes.len() <= frame::FIRST_FRAME_MAX {
+            return None;
+        }
+        self.seal_on(now_us, next.to, next.stream, &Msg::Status { len, hello: false })
+    }
+
+    /// The frame carrying `msg` to `to` on `stream`, whatever its size; none
+    /// while an encrypting node has no session with `to`.
+    fn seal_on(&mut self, now_us: u64, to: NodeId, stream: Stream, msg: &Msg) -> Option<Vec<u8>> {
         let stamp = self.stamp(now_us, to);
-        let ctr = self.counters[to as usize][Stream::Bulk as usize];
+        let ctr = self.counters[to as usize][stream as usize];
         let bytes = if self.encrypt {
             let (flags, plain) = frame::pack(&self.extras, msg);
-            self.sessions.as_mut()?.seal(now_us / 1000, to, Stream::Bulk, ctr, flags, stamp, &plain)?
+            self.sessions.seal(now_us / 1000, to, stream, ctr, flags, stamp, &plain)?
         } else {
-            self.framer.seal(to, self.inc, Stream::Bulk, ctr, stamp, msg)
+            self.framer.seal(to, self.inc, stream, ctr, stamp, msg)
         };
-        self.counters[to as usize][Stream::Bulk as usize] += 1;
-        Some(Out { to, stream: Stream::Bulk, bytes })
+        self.counters[to as usize][stream as usize] += 1;
+        Some(bytes)
     }
 
     /// The timestamps for a frame to `to`: the round trip's, and this node's clock.
@@ -196,7 +221,7 @@ impl Link {
         let stream = stream_for(DATA_HEADER + plain.len() + TAG_LEN, self.udp_limit);
         let stamp = self.stamp(now_us, to);
         let ctrs = &mut self.counters[to as usize];
-        let bytes = self.sessions.as_mut()?.seal(now_us / 1000, to, stream, ctrs[stream as usize], flags, stamp, &plain)?;
+        let bytes = self.sessions.seal(now_us / 1000, to, stream, ctrs[stream as usize], flags, stamp, &plain)?;
         ctrs[stream as usize] += 1;
         Some(Out { to, stream, bytes })
     }
@@ -309,7 +334,23 @@ impl Link {
     /// whose connections come from ephemeral ports) may be from `from`.  An
     /// unspecified configured address (0.0.0.0) matches any source.
     fn from_ok(addrs: &[SocketAddr], from: NodeId, src: IpAddr, src_port: Option<u16>) -> bool {
-        addrs.get(from as usize).is_some_and(|a| (a.ip().is_unspecified() || a.ip() == src) && src_port.is_none_or(|p| p == a.port()))
+        addrs.get(from as usize).is_some_and(|a| ip_ok(a.ip(), src) && src_port.is_none_or(|p| p == a.port()))
+    }
+
+    /// Whether to keep a connection to the peer port from `src`: only if it
+    /// is a peer's address, as any frame from another is refused.  This
+    /// node's own address will do too: a client that has mistaken the port
+    /// is told so.  The first refusal is noted, as the "stranger" may be a
+    /// peer whose address is wrong in the config.
+    pub fn may_connect(&mut self, src: IpAddr) -> bool {
+        // An unspecified address of this node's own says nothing of its peers'.
+        let own = self.addrs[self.me as usize].ip();
+        let ok = (0..).zip(&self.addrs).any(|(id, a)| if id == self.me { !own.is_unspecified() && ip_ok(own, src) } else { ip_ok(a.ip(), src) });
+        if !ok && !self.refused_stranger {
+            self.refused_stranger = true;
+            self.notes.push(format!("refused a connection to the peer port from {}, which is no peer's address (said once)", src.to_canonical()));
+        }
+        ok
     }
 
     fn warn_once(&mut self, from: NodeId, note: String) {
@@ -340,15 +381,12 @@ impl Link {
     }
 
     fn accept_binary(&mut self, now_us: u64, src: IpAddr, src_port: Option<u16>, bytes: &[u8]) -> Inbound {
-        if self.sessions.is_none() {
-            return Inbound::Refused;
-        }
         let now = now_us / 1000;
         if bytes[0] == frame::DATA {
             let (me, addrs, replay) = (self.me, &self.addrs, &self.replay);
             let header = |from, inc, h: &DataHeader| Header { from, to: me, inc, stream: h.stream, ctr: h.ctr, stamp: h.stamp };
             let admit = |from, inc, h: &DataHeader| Self::from_ok(addrs, from, src, src_port) && replay.would_accept(&header(from, inc, h));
-            let Some(o) = self.sessions.as_mut().expect("checked").open(now, bytes, admit) else { return Inbound::Refused };
+            let Some(o) = self.sessions.open(now, bytes, admit) else { return Inbound::Refused };
             let Some((extras, msg)) = frame::unpack(o.header.flags, &o.plain) else {
                 self.notes.push(format!("n{} sent an encrypted frame that is not a message (another version of haplak-consensus?)", o.from));
                 return Inbound::Refused;
@@ -373,7 +411,7 @@ impl Link {
         if !Self::from_ok(&self.addrs, h.from, src, src_port) {
             return Inbound::Refused;
         }
-        let Some(done) = self.sessions.as_mut().expect("checked").on_handshake(now, &h) else { return Inbound::Refused };
+        let Some(done) = self.sessions.on_handshake(now, &h) else { return Inbound::Refused };
         let mut out: Vec<Out> = done.send.into_iter().map(|bytes| Out { to: h.from, stream: Stream::Datagram, bytes }).collect();
         if done.ready {
             out.extend(self.flush(now_us, h.from));
@@ -388,9 +426,8 @@ impl Link {
         for held in &mut self.held {
             held.retain(|(at, _)| now - at < HOLD_MS);
         }
-        let Some(sessions) = self.sessions.as_mut() else { return Vec::new() };
         let held = &self.held;
-        sessions.tick(now, |p| !held[p as usize].is_empty()).into_iter().map(|(to, bytes)| Out { to, stream: Stream::Datagram, bytes }).collect()
+        self.sessions.tick(now, |p| !held[p as usize].is_empty()).into_iter().map(|(to, bytes)| Out { to, stream: Stream::Datagram, bytes }).collect()
     }
 
     /// Things worth telling the operator, once each.
@@ -408,7 +445,7 @@ mod tests {
         (0..3).map(|i| SocketAddr::from(([10, 0, 0, i as u8 + 1], 7000))).collect()
     }
 
-    fn link(me: NodeId, inc: u32, secret: Option<&[u8]>, encrypt: bool) -> Link {
+    fn link(me: NodeId, inc: u32, secret: &[u8], encrypt: bool) -> Link {
         Link::new(LinkParams {
             me,
             inc,
@@ -447,26 +484,24 @@ mod tests {
     #[test]
     fn drops_replays_spoofed_sources_and_frames_for_others() {
         let addrs = addrs();
-        for secret in [None, Some(&b"k"[..])] {
-            let mut g = link(0, 1, secret, false);
-            let mut sender = link(1, 4, secret, false);
-            let frame = sender.send(0, 0, &status(3)).remove(0).bytes;
-            let src = addrs[1];
-            assert_eq!(g.accept(0, src.ip(), Some(src.port()), &frame), Inbound::Message(1, status(3)), "{secret:?}");
-            assert_eq!(g.accept(0, src.ip(), Some(src.port()), &frame), Inbound::Refused, "a replay over UDP");
-            assert_eq!(g.accept(0, src.ip(), None, &frame), Inbound::Refused, "the same frame replayed over TCP");
-            let next = sender.send(0, 0, &status(3)).remove(0).bytes;
-            assert_eq!(g.accept(0, addrs[2].ip(), Some(7000), &next), Inbound::Refused, "from another peer's address");
-            assert_eq!(g.accept(0, src.ip(), Some(7001), &next), Inbound::Refused, "from another UDP port");
-            assert!(matches!(g.accept(0, src.ip(), Some(7000), &next), Inbound::Message(..)), "a refused frame does not use up its counter");
-            let for_2 = sender.send(0, 2, &status(3)).remove(0).bytes;
-            assert_eq!(g.accept(0, src.ip(), Some(7000), &for_2), Inbound::Refused, "a frame for node 2, replayed to node 0");
-        }
+        let mut g = link(0, 1, b"k", false);
+        let mut sender = link(1, 4, b"k", false);
+        let frame = sender.send(0, 0, &status(3)).remove(0).bytes;
+        let src = addrs[1];
+        assert_eq!(g.accept(0, src.ip(), Some(src.port()), &frame), Inbound::Message(1, status(3)));
+        assert_eq!(g.accept(0, src.ip(), Some(src.port()), &frame), Inbound::Refused, "a replay over UDP");
+        assert_eq!(g.accept(0, src.ip(), None, &frame), Inbound::Refused, "the same frame replayed over TCP");
+        let next = sender.send(0, 0, &status(3)).remove(0).bytes;
+        assert_eq!(g.accept(0, addrs[2].ip(), Some(7000), &next), Inbound::Refused, "from another peer's address");
+        assert_eq!(g.accept(0, src.ip(), Some(7001), &next), Inbound::Refused, "from another UDP port");
+        assert!(matches!(g.accept(0, src.ip(), Some(7000), &next), Inbound::Message(..)), "a refused frame does not use up its counter");
+        let for_2 = sender.send(0, 2, &status(3)).remove(0).bytes;
+        assert_eq!(g.accept(0, src.ip(), Some(7000), &for_2), Inbound::Refused, "a frame for node 2, replayed to node 0");
     }
 
     #[test]
     fn encrypted_messages_wait_for_the_handshake_then_flow() {
-        let mut nodes = vec![link(0, 1, Some(b"k"), true), link(1, 1, Some(b"k"), true), link(2, 1, Some(b"k"), false)];
+        let mut nodes = vec![link(0, 1, b"k", true), link(1, 1, b"k", true), link(2, 1, b"k", false)];
         let first = nodes[0].send(0, 1, &status(1));
         assert_eq!(first.len(), 1, "a handshake, not the message");
         assert_eq!(first[0].bytes[0], frame::INIT);
@@ -494,7 +529,7 @@ mod tests {
 
     #[test]
     fn large_messages_go_by_tcp_compressed() {
-        let mut nodes = vec![link(0, 1, Some(b"k"), true), link(1, 1, Some(b"k"), true), link(2, 1, Some(b"k"), true)];
+        let mut nodes = vec![link(0, 1, b"k", true), link(1, 1, b"k", true), link(2, 1, b"k", true)];
         let hs = nodes[0].send(0, 1, &status(0));
         deliver(&mut nodes, 0, hs);
         let cmd = |seq| crate::pure::types::Command { id: crate::pure::types::CmdId { node: 0, inc: 1, seq }, key: None, text: format!("command number {seq} {}", "x".repeat(60)), items: Vec::new() };
@@ -519,7 +554,7 @@ mod tests {
         use crate::pure::types::{CmdId, Command, Proposal, LEADER_PRIORITY};
         let cmd = Command { id: CmdId { node: 1, inc: 3, seq: 1000 }, key: None, text: "x".repeat(32), items: Vec::new() };
         let record = Msg::Record { pid: 0, slot: 1000, step: 4, p: Proposal { priority: LEADER_PRIORITY, proposer: 1, cmds: vec![cmd], stamp: 1_764_000_000_000 } };
-        let (mut a, mut b) = (link(0, 3, Some(b"k"), false), link(1, 3, Some(b"k"), false));
+        let (mut a, mut b) = (link(0, 3, b"k", false), link(1, 3, b"k", false));
         (a.epoch_us, b.epoch_us) = (1_764_000_000_000_000, 1_764_000_000_000_000);
         a.send(0, 1, &status(0));
         let back = b.send(1_000, 0, &status(0)).remove(0).bytes;
@@ -529,7 +564,7 @@ mod tests {
         let text = String::from_utf8_lossy(&frame);
         assert!(text.contains(r#""ts":1097459952,"echo":1096958952,"held":500000"#), "{text}");
         let signed = frame.len();
-        let mut nodes = vec![link(0, 3, Some(b"k"), true), link(1, 3, Some(b"k"), true), link(2, 3, Some(b"k"), true)];
+        let mut nodes = vec![link(0, 3, b"k", true), link(1, 3, b"k", true), link(2, 3, b"k", true)];
         let hs = nodes[0].send(0, 1, &status(0));
         deliver(&mut nodes, 0, hs);
         let encrypted = nodes[0].send(0, 1, &record).remove(0).bytes.len();
@@ -543,7 +578,7 @@ mod tests {
     fn a_system_clock_set_while_running_is_followed() {
         const T: u64 = 1_764_000_000_000_000;
         const FAST: u64 = 67_000_000;
-        let (mut a, mut b) = (link(0, 1, Some(b"k"), false), link(1, 1, Some(b"k"), false));
+        let (mut a, mut b) = (link(0, 1, b"k", false), link(1, 1, b"k", false));
         (a.epoch_us, b.epoch_us) = (T + FAST, T);
         let (from_a, from_b) = (addrs()[0], addrs()[1]);
         // A frame each way, 20 ms apart, until each has measured the other.
@@ -579,7 +614,7 @@ mod tests {
 
     #[test]
     fn held_messages_expire_and_are_bounded() {
-        let mut a = link(0, 1, Some(b"k"), true);
+        let mut a = link(0, 1, b"k", true);
         let hs = a.send(0, 1, &status(0));
         assert_eq!(hs.len(), 1);
         for i in 1..HOLD_MAX as u64 + 10 {
@@ -594,11 +629,11 @@ mod tests {
     }
 
     #[test]
-    fn nodes_without_a_secret_refuse_binary_frames() {
-        let mut nodes = vec![link(0, 1, Some(b"k"), true), link(1, 1, None, false), link(2, 1, None, false)];
+    fn handshakes_with_another_secret_or_version_are_refused() {
+        let mut nodes = vec![link(0, 1, b"k", true), link(1, 1, b"another", true), link(2, 1, b"k", false)];
         let hs = nodes[0].send(0, 1, &status(0));
         assert!(deliver(&mut nodes, 0, hs).is_empty());
-        let mut other = link(1, 1, Some(b"k"), false);
+        let mut other = link(1, 1, b"k", false);
         let mut init = nodes[0].tick(2_000_000);
         assert_eq!(init.len(), 1, "retried");
         let mut bytes = init.remove(0).bytes;
@@ -609,12 +644,66 @@ mod tests {
         assert!(notes.len() == 1 && notes[0].contains(&format!("n0 uses frame format version {}, not {}", frame::VERSION + 1, frame::VERSION)), "{notes:?}");
     }
 
+    /// Only peers may connect, whichever way their addresses are written.
+    #[test]
+    fn strangers_may_not_connect() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut a = link(0, 1, b"k", false);
+        for peer in ["10.0.0.2", "10.0.0.3", "::ffff:10.0.0.3", "10.0.0.1"] {
+            assert!(a.may_connect(ip(peer)), "{peer}");
+        }
+        assert!(a.take_notes().is_empty());
+        for stranger in ["10.0.0.4", "::ffff:10.0.0.4", "2001:db8::1"] {
+            assert!(!a.may_connect(ip(stranger)), "{stranger}");
+        }
+        assert_eq!(a.take_notes(), ["refused a connection to the peer port from 10.0.0.4, which is no peer's address (said once)"]);
+        // This node's own unspecified address lets nobody else in; a peer's lets anyone in.
+        a.addrs[0] = "0.0.0.0:7000".parse().unwrap();
+        assert!(!a.may_connect(ip("10.0.0.4")) && a.may_connect(ip("10.0.0.2")));
+        a.addrs[2] = "[::]:7000".parse().unwrap();
+        assert!(a.may_connect(ip("10.0.0.4")));
+        // A frame's source is compared in the same way.
+        let mut b = link(1, 1, b"k", false);
+        let frame = b.send(0, 0, &status(3)).remove(0).bytes;
+        assert_eq!(a.accept(0, ip("::ffff:10.0.0.2"), Some(7000), &frame), Inbound::Message(1, status(3)));
+    }
+
+    /// Only a large frame for a TCP connection has a small one to go before
+    /// it, which the peer accepts, before the large one or without it.
+    #[test]
+    fn a_large_frame_has_a_small_one_to_open_a_connection_with() {
+        for encrypt in [false, true] {
+            let mut nodes = vec![link(0, 1, b"k", encrypt), link(1, 1, b"k", encrypt), link(2, 1, b"k", encrypt)];
+            let hs = nodes[0].send(0, 1, &status(0));
+            deliver(&mut nodes, 0, hs);
+            let mut rng = Rng::from_key(&[7]);
+            // Text that zstd can't make much smaller.
+            let mut text = |len: usize| (0..len).map(|_| (b'!' + rng.below(90) as u8) as char).collect::<String>();
+            let mut forward = |len| Msg::Forward { cmds: vec![crate::pure::types::Command { id: crate::pure::types::CmdId { node: 0, inc: 1, seq: len as u64 }, key: None, text: text(len), items: Vec::new() }] };
+            let (small, medium, large) = (status(1), forward(20_000), forward(200_000));
+            for msg in [&small, &medium] {
+                let out = nodes[0].send(0, 1, msg).remove(0);
+                assert_eq!(nodes[0].opener(0, &out, 9), None, "encrypt {encrypt}: {} bytes", out.bytes.len());
+            }
+            let tcp = nodes[0].send(0, 1, &large).remove(0);
+            let bulk = nodes[0].send_bulk(0, 1, &large).unwrap();
+            for (out, stream) in [(tcp, Stream::Tcp), (bulk, Stream::Bulk)] {
+                assert_eq!(out.stream, stream);
+                let first = nodes[0].opener(0, &out, 9).expect("an opener");
+                assert!(first.len() < 1_000, "{} bytes", first.len());
+                let first = Out { to: 1, stream, bytes: first };
+                assert_eq!(deliver(&mut nodes, 0, vec![first]), vec![(1, 0, status(9))], "encrypt {encrypt}, {stream:?}");
+                assert_eq!(deliver(&mut nodes, 0, vec![out]).len(), 1, "encrypt {encrypt}, {stream:?}: the large one is still accepted");
+            }
+        }
+    }
+
     /// Two nodes measure the round trip between them from the timestamps
     /// their frames carry, signed or encrypted, from datagrams only.
     #[test]
     fn measures_round_trips_from_datagrams() {
         for encrypt in [false, true] {
-            let mut nodes = vec![link(0, 1, Some(b"k"), encrypt), link(1, 1, Some(b"k"), encrypt), link(2, 1, Some(b"k"), encrypt)];
+            let mut nodes = vec![link(0, 1, b"k", encrypt), link(1, 1, b"k", encrypt), link(2, 1, b"k", encrypt)];
             let (a, b) = (addrs()[0], addrs()[1]);
             // Node 0 sends at 1 ms; it arrives 7 ms later; node 1 answers 50 ms after that; 7 ms back.
             if encrypt {
@@ -643,7 +732,7 @@ mod tests {
             } else {
                 let stamp = nodes[0].stamp(70_000, 1);
                 let (flags, plain) = frame::pack(&Extras::default(), &Msg::Forward { cmds: Vec::new() });
-                tcp[0].bytes = nodes[0].sessions.as_mut().unwrap().seal(70, 1, Stream::Tcp, 0, flags, stamp, &plain).unwrap();
+                tcp[0].bytes = nodes[0].sessions.seal(70, 1, Stream::Tcp, 0, flags, stamp, &plain).unwrap();
             }
             assert!(matches!(nodes[1].accept(80_000, a.ip(), None, &tcp[0].bytes), Inbound::Message(..)));
             assert_eq!(nodes[1].rtt_us(), vec![None; 3]);

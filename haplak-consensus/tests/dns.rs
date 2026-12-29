@@ -29,6 +29,7 @@ fn configs(dir: &std::path::Path) -> (Vec<NodeConfig>, Vec<SocketAddr>) {
             peers: peers.clone(),
             data_dir: Some(dir.join(format!("n{i}"))),
             quiet: true,
+            secret: Some(haplak_consensus::TEST_SECRET.into()),
             // Fast heartbeats, so that a dead node drops out quickly.
             timing: haplak_consensus::Timing { heartbeat_ms: 100, ..haplak_consensus::Timing::default() },
             dns: Some(DnsConfig { addrs: addrs.clone(), listen: vec![dns[i]], alive_ms: Some(300), ..DnsConfig::default() }),
@@ -164,7 +165,7 @@ fn without_a_dns_config_nothing_is_served() {
     let dir = std::env::temp_dir().join(format!("haplak-consensus-dns-test-off-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let peers = vec![Peer::new(0, SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0])))];
-    let node = haplak_consensus::spawn(NodeConfig { peers, data_dir: Some(dir.clone()), quiet: true, ..NodeConfig::default() }).unwrap();
+    let node = haplak_consensus::spawn(NodeConfig { peers, data_dir: Some(dir.clone()), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..NodeConfig::default() }).unwrap();
     assert!(node.dns_addrs().is_empty());
     node.submit_wait("x", Duration::from_secs(5)).unwrap();
     node.shutdown().unwrap();

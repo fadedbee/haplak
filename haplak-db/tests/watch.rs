@@ -111,7 +111,7 @@ fn every_node_sends_the_same_events_in_the_same_order() {
             .map(|i| {
                 let (dir, peers) = (dir.clone(), peers.clone());
                 s.spawn(move || {
-                    let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, ..Default::default() }).unwrap();
+                    let node = haplak_consensus::spawn(haplak_consensus::NodeConfig { id: i, peers, data_dir: Some(dir.join(format!("n{i}"))), quiet: true, secret: Some(haplak_consensus::TEST_SECRET.into()), ..Default::default() }).unwrap();
                     let config = DbConfig { path: dir.join(format!("n{i}.redb")), max_retries: 1_000, write_timeout_ms: 60_000, ..DbConfig::default() };
                     Database::open(node, models(), config).unwrap()
                 })

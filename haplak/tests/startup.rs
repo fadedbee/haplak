@@ -20,7 +20,7 @@ fn free_port() -> u16 {
 fn config(dir: &std::path::Path, id: u16, peers: &[u16]) -> haplak::Config {
     let peers: Vec<_> = peers.iter().enumerate().map(|(i, port)| serde_json::json!({"id": i, "addr": format!("127.0.0.1:{port}")})).collect();
     serde_json::from_value(serde_json::json!({
-        "node": {"id": id, "quiet": true, "data_dir": dir.join(format!("n{id}")), "peers": peers},
+        "node": {"id": id, "quiet": true, "secret": haplak_consensus::TEST_SECRET, "data_dir": dir.join(format!("n{id}")), "peers": peers},
         "db": {"path": dir.join(format!("n{id}.redb"))},
         "http": "127.0.0.1:0",
         "secret_file": dir.join("secret"),

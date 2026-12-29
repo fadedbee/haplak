@@ -38,7 +38,7 @@ async fn the_client_is_the_one_the_header_names() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("secret"), "a test secret, long enough to sign with").unwrap();
     let config: haplak::Config = serde_json::from_value(serde_json::json!({
-        "node": {"id": 0, "quiet": true, "data_dir": dir.join("n0"), "peers": [{"id": 0, "addr": format!("127.0.0.1:{}", free_port())}]},
+        "node": {"id": 0, "quiet": true, "secret": haplak_consensus::TEST_SECRET, "data_dir": dir.join("n0"), "peers": [{"id": 0, "addr": format!("127.0.0.1:{}", free_port())}]},
         "db": {"path": dir.join("n0.redb")},
         "http": "127.0.0.1:0",
         "secret_file": dir.join("secret"),

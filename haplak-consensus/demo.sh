@@ -7,8 +7,8 @@
 # Environment: SEED (default 1), BASE_PORT (default 7100: node I's peer port is
 # BASE_PORT+I), CLIENT_BASE_PORT (default BASE_PORT+100: node I takes clients
 # on 127.0.0.1 and ::1 at CLIENT_BASE_PORT+I), RUN (default demo-run),
-# HEARTBEAT_MS (default: haplak-consensus's own, 10 s), ENCRYPT (1: the nodes share a
-# random secret, made for the run, and encrypt their peer frames),
+# HEARTBEAT_MS (default: haplak-consensus's own, 10 s), ENCRYPT (1: the nodes encrypt
+# their peer frames, which are otherwise signed with a random secret made for the run),
 # ADAPTIVE_HEDGING (true or false; default: haplak-consensus's own, true: the hedge
 # delay is 4 round trips, between 10 and 100 ms).
 #
@@ -54,11 +54,9 @@ rm -rf "$RUN"
 mkdir -p "$RUN/submits"
 
 # ---- config files --------------------------------------------------------
-security=""
-if [ "$ENCRYPT" = 1 ]; then
-    (umask 077 && head -c 32 /dev/urandom | base64 >"$RUN/secret") || exit 1
-    security=$',\n  "secret_file": "'"$RUN/secret"$'",\n  "encrypt": true'
-fi
+(umask 077 && head -c 32 /dev/urandom | base64 >"$RUN/secret") || exit 1
+security=$',\n  "secret_file": "'"$RUN/secret"$'"'
+if [ "$ENCRYPT" = 1 ]; then security+=$',\n  "encrypt": true'; fi
 peers=""
 for ((i = 0; i < N; i++)); do
     peers+="    {\"id\": $i, \"addr\": \"127.0.0.1:$((BASE_PORT + i))\"}"
