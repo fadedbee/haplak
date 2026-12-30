@@ -33,7 +33,7 @@ use crate::stream::Sent;
 use crate::upload::{Goes, UploadChanged, UploadRef, UploadWriter, io_problem};
 use haplak_config::{Counted, Network, Open, Seldom, TcpLimits};
 use haplak_message::Message;
-use crate::live_view::{AnyView, Factory, Letter, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
+use crate::live_view::{AnyView, Factory, Letter, Refresh, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
 use crate::session_cookie::SessionCookie;
 use crate::pure::figures::{self, By};
 use crate::pure::leave::{self, Leave};
@@ -1606,7 +1606,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         procs.remove(&msg.topic);
         *generation += 1;
         let (alive, alive_rx) = watch::channel(());
-        let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, at: None, tx: tx.clone(), alive: alive_rx };
+        let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, at: None, tx: tx.clone(), alive: alive_rx, refreshing: Default::default() };
         let flash = self.verify_flash(pl["flash"].as_str());
         let mut ctx = LiveContext::new(self.state.clone(), conn.session.clone(), location(path, query), flash, conn.lang.clone(), Some(mailbox));
         ctx.action = ls.routes[ri].action;
@@ -1688,7 +1688,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         vec![msg.reply(true, json!({"rendered": json, "liveview_version": LIVEVIEW_VERSION}))]
     }
 
-    /// A mailbox letter: `handle_info`, then whatever changed, pushed.
+    /// A mailbox letter: `handle_info` (or `refresh`), then whatever changed, pushed.
     async fn deliver(&self, procs: &mut HashMap<String, Process<S>>, letter: Letter) -> Vec<String> {
         let Some(p) = procs.get_mut(&letter.topic).filter(|p| p.generation == letter.generation) else {
             return Vec::new();
@@ -1702,6 +1702,23 @@ impl<S: Send + Sync + 'static> Live<S> {
         match at {
             Some(n) if !p.placed.has(n) => return Vec::new(),
             Some(n) if message.is::<Loaded>() => p.placed.changed(n),
+            _ if message.is::<Refresh>() => {
+                // What changes from now on asks for another.
+                if let Some(m) = &p.ctx.mailbox {
+                    m.refreshing.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+                }
+                let follow = p.ctx.follows.get(&at).cloned();
+                if let Some(f) = &follow {
+                    f.refreshing();
+                }
+                match at {
+                    Some(n) => p.placed.tell(&mut p.ctx, n, Happened::Refresh).await,
+                    None => p.view.refresh(&mut p.ctx).await,
+                }
+                if let Some(f) = &follow {
+                    f.refreshed();
+                }
+            }
             Some(n) => p.placed.tell(&mut p.ctx, n, Happened::Info(message)).await,
             None if message.is::<Loaded>() => {}
             None => p.view.handle_info(&mut p.ctx, message).await,

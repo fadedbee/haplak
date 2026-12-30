@@ -12,7 +12,7 @@ use crate::pure::params::Params;
 use crate::pure::rendered::Rendered;
 use crate::pure::template::{RenderContext, Template};
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
@@ -82,13 +82,32 @@ pub struct Mailbox {
     pub(crate) at: Option<u64>,
     pub(crate) tx: mpsc::UnboundedSender<Letter>,
     pub(crate) alive: watch::Receiver<()>,
+    /// Which of the view (`None`) and its components have a refresh waiting.
+    pub(crate) refreshing: Refreshing,
 }
+
+/// Which of a page's view (`None`) and its components (by number) have a refresh waiting.
+pub(crate) type Refreshing = Arc<Mutex<HashSet<Option<u64>>>>;
 
 pub(crate) struct Letter {
     pub topic: String,
     pub generation: u64,
     pub at: Option<u64>,
     pub message: Box<dyn Any + Send>,
+}
+
+/// The letter that asks for a [`LiveView::refresh`].
+pub(crate) struct Refresh;
+
+/// What has a page (or a component of one) refreshed, by its [`Mailbox::refresh`], and wants to
+/// know when that happens: haplak's `ctx.watch`, whose queries are watched afresh each time.
+/// It's dropped when the page goes, or the component.
+#[doc(hidden)]
+pub trait Follow: Any + Send + Sync {
+    /// `refresh` is about to run.
+    fn refreshing(&self) {}
+    /// It has.
+    fn refreshed(&self) {}
 }
 
 /// The view has gone (its tab closed or navigated away).
@@ -101,6 +120,16 @@ impl Mailbox {
             return Err(Gone);
         }
         self.tx.send(Letter { topic: self.topic.clone(), generation: self.generation, at: self.at, message: Box::new(message) }).map_err(|_| Gone)
+    }
+
+    /// Has the view's [`refresh`](LiveView::refresh) run, soon. Asked again before it has begun,
+    /// it runs once for both, so this may be called as often as something changes; asked while
+    /// it runs, it runs once more.
+    pub fn refresh(&self) -> Result<(), Gone> {
+        if !self.refreshing.lock().unwrap_or_else(|e| e.into_inner()).insert(self.at) {
+            return if self.alive.has_changed().is_err() { Err(Gone) } else { Ok(()) };
+        }
+        self.send(Refresh)
     }
 
     /// Resolves once the view has gone.
@@ -154,11 +183,13 @@ pub struct LiveContext<S> {
     pub(crate) events: Vec<(String, serde_json::Value)>,
     /// What `on_mount` (or the view) keeps here, one value of each type.
     pub(crate) store: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    /// What has the page (`None`), or each component, refreshed.
+    pub(crate) follows: HashMap<Option<u64>, Arc<dyn Follow>>,
 }
 
 impl<S> LiveContext<S> {
     pub(crate) fn new(state: Arc<S>, session: Session, url: String, flash: Flash, lang: Lang, mailbox: Option<Mailbox>) -> Self {
-        LiveContext { state, session, connected: mailbox.is_some(), url, action: "", flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), at: None, for_page: Mutex::default(), tasks: Default::default(), reporter: None, user_agent: None, connect_params: Params::new(), reply: None, csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new(), store: HashMap::new() }
+        LiveContext { state, session, connected: mailbox.is_some(), url, action: "", flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), at: None, for_page: Mutex::default(), tasks: Default::default(), reporter: None, user_agent: None, connect_params: Params::new(), reply: None, csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new(), store: HashMap::new(), follows: HashMap::new() }
     }
 
     /// For tests of views: a connected context with no socket behind it.
@@ -348,6 +379,7 @@ impl<S> LiveContext<S> {
     /// A component has gone, and with it what it had running.
     pub(crate) fn component_gone(&mut self, number: u64) {
         self.tasks.component_gone(number);
+        self.follows.remove(&Some(number));
         self.uploads.retain(|(at, u)| {
             let gone = *at == Some(number);
             if gone {
@@ -409,6 +441,15 @@ impl<S> LiveContext<S> {
     /// until connected.
     pub fn mailbox(&self) -> Option<Mailbox> {
         self.mailbox.clone().map(|m| Mailbox { at: self.at, ..m })
+    }
+
+    /// What has this page (or, in a component's callback, that component) refreshed: made by
+    /// `make`, the first time. `None` until connected.
+    #[doc(hidden)]
+    pub fn follow<F: Follow>(&mut self, make: impl FnOnce(Mailbox) -> F) -> Option<Arc<F>> {
+        let mailbox = self.mailbox()?;
+        let follow = self.follows.entry(self.at).or_insert_with(|| Arc::new(make(mailbox))).clone();
+        (follow as Arc<dyn Any + Send + Sync>).downcast().ok()
     }
 
     /// Allows an upload called `name` (in `mount`), with these limits, its
@@ -502,7 +543,23 @@ pub trait LiveView<S: Send + Sync + 'static>: Sized + Send + 'static {
     /// A message sent to the view's [`Mailbox`].
     async fn handle_info(&mut self, _ctx: &mut LiveContext<S>, _message: Box<dyn Any + Send>) {}
 
+    /// Something this page watches has changed: read what it shows again. It's what haplak's
+    /// `ctx.watch` calls, and [`Mailbox::refresh`]. However much has changed, one more is all
+    /// that ever waits.
+    async fn refresh(&mut self, _ctx: &mut LiveContext<S>) {
+        no_refresh::<Self>("LiveView");
+    }
+
     fn render(&self, ctx: &LiveContext<S>) -> Rendered;
+}
+
+/// Says, once for each type, that a page asks to be refreshed, but doesn't say how.
+pub(crate) fn no_refresh<V: 'static>(what: &str) {
+    static SAID: Mutex<BTreeSet<TypeId>> = Mutex::new(BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(TypeId::of::<V>()) {
+        let name = std::any::type_name::<V>();
+        eprintln!("{name} watches something, but has no `refresh`, so it won't show what has changed: give its `impl {what}` an `async fn refresh(&mut self, ctx: ..)` that reads again");
+    }
 }
 
 /// A live view with its type erased, so one socket can hold any.
@@ -511,6 +568,7 @@ pub(crate) trait AnyView<S: Send + Sync + 'static>: Send {
     async fn handle_params(&mut self, ctx: &mut LiveContext<S>, params: &Params);
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params);
     async fn handle_info(&mut self, ctx: &mut LiveContext<S>, message: Box<dyn Any + Send>);
+    async fn refresh(&mut self, ctx: &mut LiveContext<S>);
     fn render(&self, ctx: &LiveContext<S>) -> Rendered;
 }
 
@@ -524,6 +582,9 @@ impl<S: Send + Sync + 'static, V: LiveView<S>> AnyView<S> for V {
     }
     async fn handle_info(&mut self, ctx: &mut LiveContext<S>, message: Box<dyn Any + Send>) {
         LiveView::handle_info(self, ctx, message).await
+    }
+    async fn refresh(&mut self, ctx: &mut LiveContext<S>) {
+        LiveView::refresh(self, ctx).await
     }
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
         LiveView::render(self, ctx)

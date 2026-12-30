@@ -141,7 +141,8 @@ view or layout reads with `ctx.get`); a route's action is named in the router, w
 sessions end; `<.form>` adds its token against forgery when it has an `action`, as Phoenix's
 does, but takes no `for`; templates are compiled into the binary; and PubSub is replaced by
 database watches, which reach every page on every node because every node applies every
-change (Chapter 4).
+change. There's nothing to broadcast, and usually no message to handle: `ctx.watch` has the
+page's `refresh` run when what it shows has changed (Chapter 4). `handle_info` is for the rest.
 
 LiveComponents and streams are there too (Chapter 16), a little changed. A component's `mount`
 is given its assigns, and `update` runs only when they've changed. It's put on a page with

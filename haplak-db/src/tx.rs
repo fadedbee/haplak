@@ -126,6 +126,15 @@ impl<'s> Tx<'s> {
         Tx { txn: RawTx::new(snap), models, schema: models.schema(), recorded: snap.schema(), writable, items: Vec::new(), began }
     }
 
+    /// From now on, notes what it reads ([`RawTx::watching`]), for a [`crate::Stale`].
+    pub(crate) fn watching(&mut self) {
+        self.txn.watching();
+    }
+
+    pub(crate) fn take_watched(&mut self) -> crate::pure::watched::Wants {
+        self.txn.take_watched()
+    }
+
     /// The cluster's time when the call to `write` (or `read`) began: the same when a
     /// conflict makes the closure run again. For haplak's own crates, whose functions are
     /// given only a transaction: an app reads [`crate::Database::now`] before it, and passes
@@ -448,6 +457,26 @@ impl<'s> Tx<'s> {
 
     /// What this transaction has read so far, as its envelope records it: for tests that
     /// check a query reads what the calls it replaces read.
+    /// [`Tx::page`], for a query that may stop before it has used every row: how far it's watched
+    /// is up to [`Tx::page_used`].
+    pub(crate) fn page_unwatched<M: Model>(&mut self, source: &Source, desc: bool, limit: usize) -> Result<Vec<(Key, Key, M)>, Error> {
+        let watched = self.txn.take_watching();
+        let page = self.page(source, desc, limit);
+        self.txn.set_watching(watched);
+        page
+    }
+
+    /// Of a page of at most `limit` rows, `used` were, the last of them `last` (its entry's key,
+    /// and its own): so a change past that couldn't change what the query gives.
+    pub(crate) fn page_used<M: Model>(&mut self, source: &Source, desc: bool, limit: usize, used: usize, last: Option<(&Key, &Key)>) {
+        let end = if desc { End::Last } else { End::First };
+        match source {
+            Source::Get(key) => self.txn.note_rows(M::TABLE_ID, &KeyRange::only(key), end, usize::MAX, used, None),
+            Source::Keys { range, .. } => self.txn.note_rows(M::TABLE_ID, range, end, limit, used, last.map(|(_, pk)| pk)),
+            Source::Index { name, entries } => self.txn.note_entries(M::TABLE_ID, name, entries, end, limit, used, last),
+        }
+    }
+
     #[doc(hidden)]
     pub fn __recorded_reads(&self) -> Vec<Read> {
         self.txn.reads().to_vec()

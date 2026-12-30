@@ -356,15 +356,19 @@ impl<M: Model, R: 'static, Out, P> Query<M, R, Out, P> {
                     let mut source = source.clone();
                     loop {
                         let want = if uneven { EDGE_LIMIT } else { n - out.len() };
-                        let page = tx.page::<M>(&source, desc, want)?;
+                        let page = tx.page_unwatched::<M>(&source, desc, want)?;
                         let next = if page.len() == want { page.last().and_then(|(k, p, _)| source.rest(k, p, desc)) } else { None };
-                        for (_, _, m) in page {
+                        let (mut used, mut last) = (0, None);
+                        for (key, primary, m) in page {
                             self.take(tx, m, &mut out)?;
+                            (used, last) = (used + 1, Some((key, primary)));
                             if out.len() >= n {
+                                tx.page_used::<M>(&source, desc, used, used, last.as_ref().map(|(k, p)| (k, p)));
                                 out.truncate(n);
                                 return Ok(out);
                             }
                         }
+                        tx.page_used::<M>(&source, desc, want, used, last.as_ref().map(|(k, p)| (k, p)));
                         match next {
                             Some(rest) => source = rest,
                             None => break,

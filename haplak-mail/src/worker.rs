@@ -67,7 +67,10 @@ struct Worker {
 impl Worker {
     fn run(&self, stop: &AtomicBool) {
         let (me, nodes) = (self.db.node().id(), self.db.node().cluster_size());
-        let mut changes = self.db.watch::<Email>(..).ok();
+        let outbox = self.db.stale();
+        if let Err(err) = outbox.watch::<Email>(..) {
+            eprintln!("n{me}: mail: watching the outbox: {err}");
+        }
         while !stop.load(Ordering::Relaxed) {
             let now = self.db.now();
             let due = self.db.read(Freshness::Local, |tx| tx.range_by(EmailIndex::due_at, ..=now)).unwrap_or_default();
@@ -79,11 +82,7 @@ impl Worker {
             }
             // Wait a second, or until the outbox changes.
             let until = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < until && !stop.load(Ordering::Relaxed) {
-                if changes.as_mut().is_some_and(|w| w.try_next().is_some()) {
-                    while changes.as_mut().is_some_and(|w| w.try_next().is_some()) {}
-                    break;
-                }
+            while Instant::now() < until && !stop.load(Ordering::Relaxed) && !outbox.try_changed() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

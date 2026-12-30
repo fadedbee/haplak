@@ -11,7 +11,7 @@
 //! let rows = tx.range_by(ProductIndex::price_pence, ..)?;
 //! let cheapest = tx.views::<Stocked>(rows)?;          // rows read any other way
 //! let gone = tx.select(&query!(FROM Stocked WHERE stock <= 5 AND available = 0))?;
-//! let watch = db.watch::<Stocked>(id..=id)?;          // its row, and its lines
+//! let watch = db.watch::<Stocked>(id..=id)?;          // its row, and its total
 //! ```
 //!
 //! Nothing is stored for a view: each total is read as `tx.sum_by` reads it (one number,
@@ -52,7 +52,7 @@ impl<M: Model> Readable for M {
 /// What `db.watch` watches: a model's rows (giving [`Watch`]), or a view's (giving
 /// [`ViewWatch`]).
 pub trait Watchable: Readable {
-    type Watch;
+    type Watch: crate::watch::WatchOf;
     #[doc(hidden)]
     fn watch_in(db: &Database, range: KeyRange) -> Result<Self::Watch, Error>;
 }
@@ -72,7 +72,7 @@ pub trait View: Readable<Key = <Self::Of as Model>::Key> + Watchable<Watch = Vie
     /// The field holding its row.
     #[doc(hidden)]
     const ROW: &'static str;
-    type Of: Model;
+    type Of: Model<Key: serde::de::DeserializeOwned>;
 
     /// The view of `row`: its totals read, each as `tx.sum_by` reads it.
     fn of(tx: &mut Tx<'_>, row: Self::Of) -> Result<Self, Error> {

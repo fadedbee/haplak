@@ -149,10 +149,11 @@ forgets it. The browser keeps the list:
 2. Its name, and what tells one order from another. From these it makes each entry's HTML id:
    `orders-1`, `orders-2`.
 3. A new order, put at the front. Only this one is sent.
-4. The page fell so far behind that it missed some orders. It starts afresh.
+4. The page may have missed some orders. It starts afresh.
 
-Orders arrive from a watch, as changes to products did in Chapter 4, but this time the page
-wants to know *what* changed, not only that something did:
+The pages so far have a `refresh` (Chapter 4), which says only that something they watch has
+changed. This one wants the new order itself, so it watches the database directly, and has
+each event sent to its *mailbox*:\index{mailbox}
 
 ```{.rust include="ch16/src/pages/recent_orders.rs" anchor="follow"}
 ```
@@ -160,6 +161,14 @@ wants to know *what* changed, not only that something did:
 1. It watches first, and reads second. An order placed between the two arrives both ways,
    which does no harm: an entry the browser already has is replaced, not added again. Read
    first, and that order would be missed.
+
+Anything in the app can send a page a letter through its mailbox, of any type, and each arrives
+in `handle_info`, which opens it as the type it expects. (The plain HTTP render has no mailbox.)
+Use it for what `refresh` can't say: which row changed, that a timer has gone off, or what
+another page has to tell. Unlike refreshes, letters don't merge into one, so a watch that
+sends rows can fall behind: when more than a thousand or so changes are waiting, or the node has
+caught up all at once after being away, `Event::Lagged` arrives instead, that watch ends, and
+the page must read again and watch afresh, as this one does.
 
 In the template, `phx-update="stream"` tells the browser that the list is its to keep:
 

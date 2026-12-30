@@ -1,6 +1,6 @@
 [package]
 name = "haplak-view"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 description = "A Phoenix LiveView server in Rust, for the unmodified LiveView JavaScript client"
 license = "MIT OR Apache-2.0"

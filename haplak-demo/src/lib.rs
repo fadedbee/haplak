@@ -12,8 +12,9 @@
 //! `main.rs` runs it with `haplak::App`; [`router`] is the app itself, for tests too.
 
 use haplak::auth::{Auth, HasAuth, User};
-use haplak::db::Freshness;
+use haplak::db::{Database, Freshness};
 use haplak::view::{Assets, Catalogue, Live, LiveContext, LiveSession, LiveView, Page, Params, Refusal, Rendered, escape};
+use haplak::{HasDb, WatchDb};
 use std::sync::{Arc, LazyLock};
 
 /// The app's name, as people see it (in emails).
@@ -42,6 +43,12 @@ impl HasAuth for App {
     }
 }
 
+impl HasDb for App {
+    fn db(&self) -> &Arc<Database> {
+        &self.auth.db
+    }
+}
+
 /// The home page.
 #[derive(haplak::Template)]
 #[template("home.heex")]
@@ -51,9 +58,6 @@ struct Home {
     /// How many people have registered, kept up to date as they register on any node.
     users: u64,
 }
-
-/// A message to the home page: the users have changed.
-struct UsersChanged;
 
 async fn count_users(app: &App) -> u64 {
     app.auth.db.read_async(Freshness::Local, |tx| tx.count::<User>()).await.map_or(0, |n| n as u64)
@@ -66,21 +70,15 @@ impl LiveView<App> for Home {
         // Read at least as fresh as the session has seen, so a user registered on another
         // node a moment ago is found here.
         let user = ctx.state().auth.user(ctx.session()).await;
-        // Once connected, watch the users (before counting them, so no change falls in
-        // between), and have every change sent to this view; it stops when the tab goes.
-        if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = ctx.state().auth.db.watch::<User>(..)
-        {
-            watch.forward(move |_| mailbox.send(UsersChanged).is_ok());
-        }
+        // Before counting them, so no change falls in between.
+        ctx.watch::<User>(..)?;
         let users = count_users(ctx.state()).await;
         Ok(Home { name: user.map(|u| u.display_name), users })
     }
 
-    async fn handle_info(&mut self, ctx: &mut LiveContext<App>, message: Box<dyn std::any::Any + Send>) {
-        if message.is::<UsersChanged>() {
-            self.users = count_users(ctx.state()).await;
-        }
+    /// Someone has registered, or gone, on some node.
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+        self.users = count_users(ctx.state()).await;
     }
 
     fn render(&self, ctx: &LiveContext<App>) -> Rendered {

@@ -8,6 +8,50 @@ with the other crates released beside it, which have version numbers of their ow
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
 
+## 0.9.0 (unreleased)
+
+### Upgrading
+
+- **Data:** data from 0.8.0 opens as it is. Upgrade one node at a time.
+- **Pages that watch the database** should use `ctx.watch` and `refresh` (below) in place of a mailbox and
+  `handle_info`. The old way still compiles, but such a page stops updating after its first `Lagged`, unless
+  it makes a new watch. Say once where the database is, as new apps do:
+
+      impl HasDb for App {
+          fn db(&self) -> &Arc<Database> {
+              &self.db
+          }
+      }
+
+- **Breaking, `haplak-db`:** `ViewEvent` is now `ViewEvent<K>`, and its `Changed { slot, keys }` gives the keys of
+  the view's rows that changed. There's one event for a slot, however many rows changed in it.
+- **Breaking, `haplak`, `haplak-auth`, `haplak-export`, `haplak-mail`:** they need `haplak-db` 0.9.0, as an app that names it in its
+  own `Cargo.toml` then must too.
+
+### Added
+
+- **`haplak`:** `ctx.watch::<Product>(..)?` in a page's `mount` has its `refresh` run whenever a product changes, on
+  any node. There are `ctx.watch_by`, `ctx.watch_belonging_to` and `ctx.watch_query` too. They need the app's
+  state to have `HasDb`.
+- **`haplak`:** `ctx.select(&query!(..))` runs a query and watches whatever it read, joins, counts and totals
+  included, so a page that shows any query stays up to date. `ctx.select_one` and `ctx.select_value` do the same.
+- **`haplak-view`:** pages and stateful components can have a `refresh`, which `Mailbox::refresh()` runs. At most one
+  waits, so a page whose data changes quickly doesn't fall behind.
+- **`haplak-db`:** `db.stale()` watches as many things as you like, and says only that something has changed. It
+  never lags, and goes on after a snapshot. Its `read` watches whatever the read covers.
+- **`haplak-cli`:** new apps have `HasDb`, so `ctx.watch` works in them from the start.
+
+### Changed
+
+- **`haplak-db`:** a watch ends when the database stops, where it waited for ever.
+
+### Fixed
+
+- **`haplak`, `haplak-db`:** an open page could stop updating, until reloaded, after its node caught up from a
+  snapshot, or after one transaction changed over 1,024 of the rows it watched. Pages with `ctx.watch` don't.
+- **`haplak-db`:** the first watch made on a node could miss a change that was being committed at that moment.
+- **`haplak-mail`:** after a node caught up from a snapshot, each new email could wait a second before it was sent.
+
 ## 0.8.0 (2026-12-30)
 
 ### Upgrading

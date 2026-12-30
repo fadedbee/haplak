@@ -210,8 +210,8 @@ a change made in another tab, or on another node, shows at once:
 
 1. The session, as the page's WebSocket connection brought it: the same cookie.
 2. The basket's id, unchecked: a basket that doesn't exist yet simply has no lines.
-3. Watches the lines that belong to the basket: an event when one is added, changed or
-   removed. `tx.belonging_to::<BasketLine>(&basket)` reads them the same way.
+3. Watches the lines that belong to the basket: the page refreshes when one is added, changed
+   or removed. `tx.belonging_to::<BasketLine>(&basket)` reads them the same way.
 
 And "Put one back" is a live event:
 
@@ -228,9 +228,9 @@ buy, so they read and watch the view, not the product:
    total. `tx.get::<Stock, _>(&id)` and `tx.range::<Stock>(..)` read views by key, as
    they read products; `tx.views` makes them from rows read any other way.
 
-The catalogue's watch becomes `db.watch::<Stock>(..)`, and the product page's
-`db.watch::<Stock>(id..=id)`: an event when a product changes, or when a basket line of it
-does. A teapot put in a basket on one node changes every open catalogue and teapot page, on
+The catalogue's watch becomes `ctx.watch::<Stock>(..)?`, and the product page's
+`ctx.watch::<Stock>(id..=id)?`: a page refreshes when a product it shows changes, or when a
+basket line of it does. A teapot put in a basket on one node changes every open catalogue and teapot page, on
 every node, with no more code.
 
 ## Products Are Never Deleted

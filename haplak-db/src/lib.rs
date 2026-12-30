@@ -73,6 +73,7 @@ mod blob;
 mod query;
 pub mod store_redb;
 mod sequence;
+mod stale;
 mod tx;
 mod view;
 pub mod verify;
@@ -99,6 +100,7 @@ pub use crate::model::{bound_of, decode, encode, Index, IndexOn, Model, ModelCod
 pub use crate::blob::{Blob, BlobField};
 pub use crate::store_redb::RedbSnapshot;
 pub use crate::sequence::Sequence;
+pub use crate::stale::Stale;
 pub use crate::tx::Tx;
 pub use crate::query::{GroupQuery, Query, ValueQuery};
 #[doc(hidden)]
@@ -118,4 +120,21 @@ pub use haplak_consensus;
 pub mod testing {
     pub use crate::pure::time::agreed_time;
     pub use crate::deadline::run_deadlines;
+
+    /// How many watches there are of `db`, of either kind: a page's goes when its tab does.
+    pub fn watches(db: &crate::Database) -> usize {
+        db.shared().watchers.lock().unwrap().count()
+    }
+
+    /// Tells `db`'s watches what installing a snapshot does: that they may have missed anything.
+    pub fn as_if_a_snapshot_were_installed(db: &crate::Database) {
+        let next_slot = db.shared().state.lock().unwrap().next_slot;
+        db.shared().watchers.lock().unwrap().reset(next_slot);
+    }
+
+    /// Runs `f` once, after the next batch of writes has been worked out on this node, and
+    /// before it's committed: to see what happens to a watch made just then.
+    pub fn before_next_commit(db: &crate::Database, f: impl FnOnce() + Send + 'static) {
+        *db.shared().before_commit.lock().unwrap() = Some(Box::new(f));
+    }
 }

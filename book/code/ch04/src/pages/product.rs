@@ -7,16 +7,12 @@ use crate::pure::models::Product;
 use crate::pure::{paths, stock};
 use haplak::db::Error;
 use haplak::prelude::*;
-use std::any::Any;
 
 #[derive(haplak::Template)]
 #[template("product.heex")]
 pub struct ProductPage {
     product: Product,
 }
-
-/// A letter to the page: its product has changed.
-struct Changed;
 
 #[haplak::async_trait]
 impl LiveView<App> for ProductPage {
@@ -26,13 +22,9 @@ impl LiveView<App> for ProductPage {
         params: &Params,
     ) -> Result<Self, Refusal> {
         let id: u64 = params.value("id").parse().unwrap_or(0);
-        let db = ctx.state().db.clone();
-        let mailbox = ctx.mailbox(); // <1>
-        let watch = db.watch::<Product>(id..=id); // <2>
-        if let (Some(mailbox), Ok(watch)) = (mailbox, watch) {
-            watch.forward(move |_| mailbox.send(Changed).is_ok()); // <3>
-        }
-        let Some(product) = read(&db, id).await? else {
+        ctx.watch::<Product>(id..=id)?; // <1>
+        let read = read(&ctx.state().db, id).await?; // <2>
+        let Some(product) = read else {
             let missing = msg!("app-no-such-product");
             return Err(Refusal::not_found(missing));
         };
@@ -41,21 +33,14 @@ impl LiveView<App> for ProductPage {
     }
     // ANCHOR_END: mount
 
-    // ANCHOR: info
-    async fn handle_info(
-        &mut self,
-        ctx: &mut LiveContext<App>,
-        message: Box<dyn Any + Send>,
-    ) {
-        if message.is::<Changed>() {
-            let db = ctx.state().db.clone();
-            let id = self.product.id;
-            if let Ok(Some(product)) = read(&db, id).await {
-                self.product = product;
-            }
+    // ANCHOR: refresh
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+        let read = read(&ctx.state().db, self.product.id).await;
+        if let Ok(Some(product)) = read {
+            self.product = product;
         }
     }
-    // ANCHOR_END: info
+    // ANCHOR_END: refresh
 
     // ANCHOR: event
     async fn handle_event(

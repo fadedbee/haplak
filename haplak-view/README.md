@@ -545,6 +545,22 @@ until the view goes, as Phoenix's `:timer.send_interval` does.
 `ctx.open_connections()` counts the WebSockets open to the server. `Mailbox::gone()` resolves when the tab leaves, so a task feeding it
 can stop.
 
+`Mailbox::refresh()` says only that something the page shows may have changed, and runs its
+`refresh`, which should read it again. At most one refresh waits, however often it's called, so a
+page whose data changes quickly reads it as fast as it can, and never falls behind; letters to
+`handle_info` all arrive, one by one. A component's mailbox does the same for the component. In an
+app on haplak, `ctx.watch::<Product>(..)?` in `mount` is all that's needed:
+
+```rust
+async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+    if let Ok(products) = read(ctx).await {
+        self.products = products;
+    }
+}
+```
+
+A page that is told to refresh, and has no `refresh`, says so once on standard error.
+
 ### 6a. Hooks
 
 For what a template can't do (a rich text editor, a map, a chart), an app registers

@@ -18,6 +18,7 @@
 //! * [`file`](mod@file): how much of a database file is free;
 //! * [`memstore`]: an in-memory store, for tests and simulations;
 //! * [`rowcodec`]: how a stored row is laid out as bytes;
+//! * [`watched`]: what a watcher wants to hear of;
 //! * [`upgrade`]: what would happen to the data if other code opened it.
 
 #![deny(
@@ -46,3 +47,4 @@ pub mod store;
 pub mod time;
 pub mod txn;
 pub mod upgrade;
+pub mod watched;

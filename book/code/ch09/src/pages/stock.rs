@@ -9,7 +9,6 @@ use crate::pure::paths;
 use crate::pure::stock::{self, LOW, fewest_first};
 use haplak::db::{Database, Error};
 use haplak::prelude::*;
-use std::any::Any;
 use std::sync::Arc;
 
 #[derive(haplak::Template)]
@@ -17,10 +16,6 @@ use std::sync::Arc;
 pub struct StockPage {
     products: Vec<Stock>,
 }
-
-/// A letter to the page: some product has changed, or how many of one
-/// baskets hold.
-struct Changed;
 
 #[haplak::async_trait]
 impl LiveView<App> for StockPage {
@@ -30,25 +25,15 @@ impl LiveView<App> for StockPage {
         _: &Params,
     ) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("app-stock-title")));
-        let db = ctx.state().db.clone();
-        if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = db.watch::<Stock>(..)
-        {
-            watch.forward(move |_| mailbox.send(Changed).is_ok());
-        }
-        let products = listed(&db).await.map_err(unavailable)?;
+        ctx.watch::<Stock>(..)?;
+        let products =
+            listed(&ctx.state().db).await.map_err(unavailable)?;
         Ok(StockPage { products })
     }
     // ANCHOR_END: mount
 
-    async fn handle_info(
-        &mut self,
-        ctx: &mut LiveContext<App>,
-        message: Box<dyn Any + Send>,
-    ) {
-        if message.is::<Changed>()
-            && let Ok(products) = listed(&ctx.state().db).await
-        {
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+        if let Ok(products) = listed(&ctx.state().db).await {
             self.products = products;
         }
     }

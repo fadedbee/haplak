@@ -8,7 +8,7 @@ methods do: the same index reads, at the same cost, and in a transaction, confli
 the same writes.
 
 Its stage, `appG`, is the shop as Chapter 22 left it, with eight reads written as queries and
-nothing else changed. Each query below has, just under it, the code it replaced: Chapter 22's,
+nothing else changed (but for one `ctx.watch` that a query makes unneeded, below). Each query below has, just under it, the code it replaced: Chapter 22's,
 with the methods. Its tests are Chapter 22's, unchanged, and they pass; a check
 (`tools/check-appG.sh`) confirms that the only files that differ from Chapter 22's are those
 with queries.
@@ -115,6 +115,9 @@ baskets hold beside each:
 
 ```{.rust include="ch22/src/pages/product_list.rs" anchor="query"}
 ```
+
+The catalogue is a live page, so its query runs with `ctx.select`, which also watches what it
+reads ("Queries That Pages Follow", below).
 
 `FROM` takes a view (`Stock`, Chapter 6) as it takes a model, and gives its rows, as
 `tx.views` does: a product's fields, and the view's own beside them. Those can be selected,
@@ -313,8 +316,37 @@ let spent: u128 =
 let fewest: Option<u32> = tx.min_by(ProductIndex::stock, ..)?;
 ```
 
-`db.watch_query(&query)` watches the rows a query gives, as `db.watch` watches a range
-(Chapter 4): a row that comes to match it arrives, and one that stops matching leaves.
+## Queries That Pages Follow
+
+In Chapter 4 a page watches some rows, then reads them. With a query it can do both at once:
+`ctx.select` runs the query, as `tx.select` does, and watches whatever it read, in every table
+it joins. A page of today's orders, each with its customer, needs no `ctx.watch`:
+
+```rust
+async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+    let today = self.today;
+    let placed = ctx.select(&query!(
+        FROM Order JOIN User ON Order.customer = User.id
+        WHERE Order.placed_on = {today}
+    ));
+    if let Ok(placed) = placed.await {
+        self.placed = placed;
+    }
+}
+```
+
+`mount` reads in the same way. The page then refreshes when an order is placed today, on any
+node, and when one of these customers changes their name, but not when any other customer does.
+A query with a `LIMIT` is watched only as far as it read, so a change to a product further down
+the catalogue doesn't wake a page showing the first few.
+
+There's one rule. A join may read other rows next time, so each `refresh` starts the watching
+again: it must run every `ctx.select` whose answer the page shows. (What `ctx.watch` watches
+stays watched until the page closes.) `ctx.select_one` and `ctx.select_value` are the same, for
+one row and for one value.
+
+For code that isn't a page, and wants the rows themselves, `db.watch_query(&query)` gives an
+event for each row that comes to match a query, changes, or stops matching.
 
 ## What Stays a Method
 

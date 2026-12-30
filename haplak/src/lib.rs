@@ -41,10 +41,12 @@ mod tcp;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod up;
+mod watching;
 
 pub use crate::app::{App, Context, Error, Result, Running, STOP_GRACE, Settings};
 pub use crate::pure::security::Security;
 pub use crate::tcp::TcpLimits;
+pub use crate::watching::{HasDb, WatchDb};
 
 /// haplak's own messages (the status and data pages'), from `locales/` (every key starts `haplak-`).
 pub const CATALOGUE: haplak_view::Catalogue = haplak_view::catalogue!();
@@ -81,6 +83,8 @@ pub use haplak_view::{Component, FormData, Template, TextTemplate, asset, assets
 pub mod prelude {
     pub use haplak_db::{AgreedTime, Blob, ClusterTime, Database, Freshness, Id, Model, Ref, Tx, refused};
     pub use haplak_view::{AsyncDone, AsyncResult, Attrs, LiveComponent, LiveContext, LiveView, Params, Refusal, Rendered, Slot, Stream, Template, async_trait, js, msg};
+
+    pub use crate::{HasDb, WatchDb};
 
     #[cfg(feature = "auth")]
     pub use haplak_auth::{HasAuth, User};

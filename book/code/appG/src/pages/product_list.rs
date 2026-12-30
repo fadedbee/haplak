@@ -10,10 +10,8 @@ use crate::pure::components::ProductCard;
 use crate::pure::models::Stock;
 use crate::pure::pages::PAGE;
 use crate::pure::paths;
-use haplak::db::{Database, query};
+use haplak::db::query;
 use haplak::prelude::*;
-use std::any::Any;
-use std::sync::Arc;
 
 /// The most products the page will show at once.
 const MOST: usize = 200;
@@ -29,9 +27,6 @@ pub struct ProductList {
     admin: bool,
 }
 
-/// A letter to the page: some product has changed.
-struct Changed;
-
 #[haplak::async_trait]
 impl LiveView<App> for ProductList {
     async fn mount(
@@ -39,12 +34,6 @@ impl LiveView<App> for ProductList {
         _: &Params,
     ) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("app-products-title")));
-        let db = ctx.state().db.clone();
-        if let Some(mailbox) = ctx.mailbox()
-            && let Ok(watch) = db.watch::<Stock>(..)
-        {
-            watch.forward(move |_| mailbox.send(Changed).is_ok());
-        }
         let admin = is_admin(ctx.state(), ctx.session());
         Ok(ProductList {
             products: Vec::new(),
@@ -62,37 +51,19 @@ impl LiveView<App> for ProductList {
     ) {
         let asked = params.value("shown").parse().unwrap_or(PAGE); // <1>
         self.shown = asked.clamp(PAGE, MOST);
-        self.reload(&ctx.state().db).await;
+        self.refresh(ctx).await;
     }
     // ANCHOR_END: params
 
-    async fn handle_info(
-        &mut self,
-        ctx: &mut LiveContext<App>,
-        message: Box<dyn Any + Send>,
-    ) {
-        if message.is::<Changed>() {
-            self.reload(&ctx.state().db).await;
-        }
-    }
-
-    fn render(&self, ctx: &LiveContext<App>) -> Rendered {
-        ctx.render(self)
-    }
-}
-
-impl ProductList {
     // ANCHOR: reload
     /// Reads the first products, as many as the visitor has asked to see,
     /// and whether there are more.
-    async fn reload(&mut self, db: &Arc<Database>) {
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
         let want = self.shown + 1;
         // ANCHOR: query
-        let read = db.read_async(Freshness::Local, move |tx| {
-            tx.select(&query!(
-                FROM Stock USE INDEX (on_sale) LIMIT {want}
-            ))
-        });
+        let read = ctx.select(&query!(
+            FROM Stock USE INDEX (on_sale) LIMIT {want}
+        ));
         // ANCHOR_END: query
         if let Ok(mut rows) = read.await.map_err(unavailable) {
             self.more = rows.len() > self.shown;
@@ -101,6 +72,15 @@ impl ProductList {
         }
     }
 
+    // ANCHOR_END: reload
+
+    fn render(&self, ctx: &LiveContext<App>) -> Rendered {
+        ctx.render(self)
+    }
+}
+
+impl ProductList {
+    // ANCHOR: reload
     /// The address that shows a page more.
     fn more_path(&self) -> String {
         format!("{}?shown={}", paths::products(), self.shown + PAGE) // <2>

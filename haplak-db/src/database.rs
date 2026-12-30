@@ -669,8 +669,12 @@ impl Database {
     /// insert, update and removal, from the next slot applied on, in log order. Make the
     /// watch before reading what it shows, so nothing falls between them.
     ///
+    /// This is for code that wants the rows that changed, and it must handle
+    /// [`crate::Event::Lagged`]. A page, or anything else that then reads again, wants
+    /// [`Database::stale`] (in an app, `ctx.watch`), which has nothing to handle.
+    ///
     /// A view (`#[haplak_db::db_view]`) is watched the same way, by its model's keys, giving a
-    /// [`crate::ViewWatch`]: an event when one of its rows changes, or a row it totals does.
+    /// [`crate::ViewWatch`]: an event with the keys of the rows that changed, or whose totals did.
     pub fn watch<W: crate::view::Watchable>(&self, range: impl std::ops::RangeBounds<W::Key>) -> Result<W::Watch, Error> {
         W::watch_in(self, crate::tx::key_range(&range))
     }
@@ -698,13 +702,17 @@ impl Database {
     /// one reference to its model: the rows [`crate::Tx::belonging_to`] reads. A basket page
     /// watches its lines with `db.watch_belonging_to::<BasketLine>(&Id::<Basket>::new(id))`.
     pub fn watch_belonging_to<B: Model>(&self, to: &impl crate::reference::Owner) -> Result<Watch<B>, Error> {
+        Ok(crate::watch::watch(&self.shared.watchers, self.belonging::<B>(to)?))
+    }
+
+    /// The rows of `B` that refer to `to`.
+    pub(crate) fn belonging<B: Model>(&self, to: &impl crate::reference::Owner) -> Result<Filter, Error> {
         fn model_of<O: crate::reference::Owner>(_: &O) -> std::marker::PhantomData<O::Model> {
             std::marker::PhantomData
         }
         self.known::<B>()?;
         let index = crate::tx::referring_index_like::<B, _>(model_of(to))?;
-        let entries = crate::pure::envelope::KeyRange::only(&to.owner_key()).into();
-        Ok(crate::watch::watch(&self.shared.watchers, Filter::Index(index, entries)))
+        Ok(Filter::Index(index, crate::pure::envelope::KeyRange::only(&to.owner_key()).into()))
     }
 
     /// Watches the rows query `q` gives, as [`Database::watch`] does a range: it watches the
@@ -718,7 +726,7 @@ impl Database {
         Ok(crate::watch::watch_query(&self.shared.watchers, q.watched()))
     }
 
-    fn known<M: Model>(&self) -> Result<(), Error> {
+    pub(crate) fn known<M: Model>(&self) -> Result<(), Error> {
         if self.schema.models.contains_key(&M::TABLE_ID) { Ok(()) } else { Err(Error::UnknownModel { model: M::NAME.to_string() }) }
     }
 
@@ -815,6 +823,21 @@ impl Database {
         match snap.error() {
             Some(e) => Err(Error::Storage(e)),
             None => value,
+        }
+    }
+
+    /// As [`Database::read`], with what it read, and the slot it read at (every one before it was
+    /// applied): for a [`crate::Stale`]. An error here means that nothing was read.
+    pub(crate) fn read_watched<T>(&self, freshness: Freshness, f: impl FnOnce(&mut Tx) -> Result<T, Error>) -> Result<(Result<T, Error>, crate::pure::watched::Wants, u64), Error> {
+        self.catch_up(freshness)?;
+        let snap = self.snapshot()?;
+        let mut tx = Tx::new(&snap, &self.models, false, self.now());
+        tx.watching();
+        let value = f(&mut tx);
+        let wants = tx.take_watched();
+        match snap.error() {
+            Some(e) => Err(Error::Storage(e)),
+            None => Ok((value, wants, snap.next_slot())),
         }
     }
 

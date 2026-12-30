@@ -1330,7 +1330,9 @@ mark it `#[not_a_time]`. It also refuses clock types that other nodes can't trus
 ## 8. Watches
 
 A watch delivers every change to a model's rows, in log order, from the next slot
-applied. Make the watch *before* reading what it shows, so nothing falls between the two:
+applied. Make the watch *before* reading what it shows, so nothing falls between the two.
+(A live page seldom needs one: haplak's `ctx.watch` has its `refresh` run when what it shows has
+changed. Code that isn't a page has the same in [`db.stale()`](#knowing-only-that-something-has-changed).)
 
 ```rust
 let mut every_loan = db.watch::<Loan>(..)?; // make the watch before reading
@@ -1355,8 +1357,9 @@ Output: `loan 4 made in slot 24`, and Ann's watch saw the same slot.
 - Events are `Inserted { slot, new }`, `Updated { slot, old, new }`, `Deleted { slot, old }`
   and `Lagged`. `.slot()` gives the slot (`None` for `Lagged`).
 - `Lagged` means the watch missed changes: it fell more than `WATCH_CAPACITY` events
-  behind, or the node caught up from a snapshot, skipping slots. Read afresh and make a
-  new watch.
+  behind (one transaction may write that many rows), or the node caught up from a snapshot,
+  skipping slots. It's the watch's last event, so read afresh and make a new watch.
+- A watch also ends (`None`, not `Lagged`) when the database stops.
 - `watch_query(&query)` watches the rows a `query!` of whole rows gives, testing its `WHERE`.
 - To take events: `next().await` (async), `blocking_next()`, `try_next()`, or
   `forward(f)`, which runs `f` on a task until it returns `false`.
@@ -1385,9 +1388,9 @@ if let Some(Ok(Event::Inserted { new, .. })) = bookings.blocking_next() {
 
 Output: `4 seats free`, then `member 3 booked 2`.
 
-- A view's events are `ViewEvent::Changed { slot }` and `ViewEvent::Lagged`. `Changed` says
-  that a row of the view, or a row it adds up, has changed. It carries no rows, and the total
-  may turn out to be the same.
+- A view's events are `ViewEvent::Changed { slot, keys }` and `ViewEvent::Lagged`. `Changed`
+  gives the keys of the view's rows that differ, because the row itself changed, or one of its
+  totals did. It carries no rows. However many rows a slot changed, it's one event.
 - The range is of the view's model's keys, so bookings for other talks aren't delivered.
 - `watch_belonging_to::<B>(..)` delivers the rows `belonging_to` would read (Q8), as ordinary
   events. It needs only an `Id`, so it can be made before the row it names is read.
@@ -1414,6 +1417,35 @@ for _ in 0..2 {
 ```
 
 Output: `renamed Bradford Central to Bradford City`, then `closed Bradford City`.
+
+### Knowing only that something has changed
+
+Most code that watches doesn't want the rows: it wants to know when to read again. `db.stale()`,
+on an `Arc<Database>`, gives a `Stale`, which says just that, about as many things as you like:
+
+```rust
+let stale = db.stale();
+stale.watch::<Branch>(..)?; // before reading
+stale.watch::<Book>(..)?; // as many as the answer needs
+let count = |tx: &mut haplak_db::Tx| Ok((tx.count::<Branch>()?, tx.count::<Book>()?));
+let before = db.read_async(Freshness::Local, count).await?;
+db.write_async(|tx| tx.put(Branch { code: "YRK".into(), name: "York".into(), opened_on: date("1927-01-01"), town: "York".into() })).await?;
+db.write_async(|tx| tx.delete::<Branch, _>("YRK").map(|_| ())).await?;
+stale.changed().await?; // two changes since the last, told of once
+let after = db.read_async(Freshness::Local, count).await?;
+println!("{before:?}, then {after:?}; anything more: {}", stale.try_changed());
+```
+
+Output: `(3, 6), then (3, 6); anything more: false`.
+
+- However many changes there are, they're told of once, so a `Stale` can't fall behind, and has no
+  `Lagged`. A snapshot, or a transaction of any size, is a change like any other.
+- It has `watch`, `watch_by`, `watch_belonging_to` and `watch_query`, as the database has.
+  `changed().await` waits for the next change, and fails once the database has stopped;
+  `try_changed()` doesn't wait.
+- `stale.read(freshness, |tx| ..)`, or `read_async`, reads, and then watches whatever it read:
+  joins, counts and totals too, and a "first N" only as far as it went. Each read takes the place
+  of the one before. haplak's `ctx.select` is this, for a page.
 
 ## 9. Deadlines
 

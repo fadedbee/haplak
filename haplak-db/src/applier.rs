@@ -107,7 +107,10 @@ pub(crate) struct Shared {
     pub state: Mutex<State>,
     pub changed: Condvar,
     /// Who is watching which rows (see [`crate::watch`]).
-    pub watchers: Mutex<crate::watch::Watchers>,
+    pub watchers: Arc<Mutex<crate::watch::Watchers>>,
+    /// What a test runs once, between a batch's start and its commit.
+    #[cfg(feature = "testing")]
+    pub before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// The database file, replaced when a snapshot is installed (a reader that began
     /// before keeps the old file's view until it finishes).
     db: RwLock<Arc<redb::Database>>,
@@ -116,7 +119,14 @@ pub(crate) struct Shared {
 impl Shared {
     pub fn new(db: Arc<redb::Database>, next_slot: u64, next_index: u64, agreed_ms: u64) -> Shared {
         let state = State { next_slot, next_index, agreed_ms, ..State::default() };
-        Shared { state: Mutex::new(state), changed: Condvar::new(), watchers: Mutex::default(), db: RwLock::new(db) }
+        Shared {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            watchers: Arc::default(),
+            #[cfg(feature = "testing")]
+            before_commit: Mutex::default(),
+            db: RwLock::new(db),
+        }
     }
 
     /// The database file as it is now.
@@ -251,6 +261,8 @@ impl Applier {
         st.halted = reason;
         st.stopped = true;
         self.shared.changed.notify_all();
+        drop(st);
+        self.shared.watchers.lock().unwrap().stop();
     }
 
     fn commit_durable(&self) -> Result<(), String> {
@@ -306,7 +318,8 @@ impl Applier {
         }
         // Watchers missed the slots the snapshot skipped: they read afresh.
         if behind {
-            self.shared.watchers.lock().unwrap().reset();
+            let next_slot = self.shared.state.lock().unwrap().next_slot;
+            self.shared.watchers.lock().unwrap().reset(next_slot);
         }
         if let Some(d) = &self.digests {
             d.snapshot_installed(slot).map_err(|e| format!("installing the snapshot at slot {slot}: {e}"))?;
@@ -355,8 +368,8 @@ impl Applier {
         }
         let mut done: Vec<(String, Applied)> = Vec::new();
         let mut publish: Vec<(u64, u64)> = Vec::new();
-        // The rows each slot changed, for watchers (collected only while someone watches).
-        let watching = self.shared.watchers.lock().unwrap().any();
+        // The rows each slot changed, for watchers. (Collected even if nobody watches yet: a page
+        // may, and read what was there before, while this is being committed.)
         let mut changed: Vec<(u64, Vec<Change>)> = Vec::new();
         // The positions of commands that did not commit, by slot (for change exports).
         let mut aborted: Vec<(u64, Vec<u32>)> = Vec::new();
@@ -381,7 +394,7 @@ impl Applier {
                         outcomes.push(None);
                         continue;
                     }
-                    let outcome = match apply_command_with(&mut store, index, ev.time, &cmd.text, watching.then_some(&mut slot_changes)) {
+                    let outcome = match apply_command_with(&mut store, index, ev.time, &cmd.text, Some(&mut slot_changes)) {
                         Ok(o) => o,
                         Err(halt) => return Err(format!("slot {}: {halt}", ev.slot)),
                     };
@@ -424,11 +437,15 @@ impl Applier {
         };
         record_outcomes(&txn, &done).map_err(|e| format!("storage: {e}"))?;
         record_aborted(&txn, &aborted).map_err(|e| format!("storage: {e}"))?;
+        #[cfg(feature = "testing")]
+        if let Some(f) = self.shared.before_commit.lock().unwrap().take() {
+            f();
+        }
         txn.commit().map_err(|e| format!("storage: {e}"))?;
         if !changed.is_empty() {
             let mut watchers = self.shared.watchers.lock().unwrap();
-            for (slot, changes) in &changed {
-                watchers.deliver(*slot, changes);
+            for (slot, changes) in changed {
+                watchers.deliver(slot, changes);
             }
         }
         if let Some(d) = &self.digests {

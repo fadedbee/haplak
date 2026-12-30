@@ -107,39 +107,42 @@ changes too, at the same moment, though nobody touched it. That's a *watch*.
 
 ## Watches: Pushing Changes to Every Page on Every Node
 
-A watch\index{watch} delivers every committed change to a range of a table's rows, on the
-node where it was made, as that node applies the change. Since every node applies every
-change, a watch on any node sees changes made on all of them.
+A page can *watch*\index{watch} the rows it shows. When one of them changes, on any node, the
+page reads them again, and haplak-view sends the browser whatever that changed. Every node
+applies every change, so a page that watches its own node's copy hears of changes made on all
+of them.
 
-The product page watches its own product, from the moment its WebSocket connects:
+A page knows where the database is because the app says so, once. The creator wrote this in
+`src/lib.rs`:
+
+```{.rust include="ch04/src/lib.rs" anchor="has_db"}
+```
+
+So any page can watch it. The product page watches its own product:
 
 ```{.rust include="ch04/src/pages/product.rs" anchor="mount"}
 ```
 
-1. A page has a *mailbox* only once it's connected: the first, plain HTTP render has none,
-   and needs none, since it's sent once and done.
-2. A watch of one key: the product's own id, from and to itself.
-3. Every change becomes a letter, `Changed`, in the page's mailbox. When the page closes,
-   sending fails, and `forward` stops.
+1. A range of one key: the product's own id, from and to itself. (The first, plain HTTP render
+   is sent once and done, so there `ctx.watch` does nothing.)
+2. The page watches *before* it reads. A change between the two then costs a second read; the
+   other way round, the page could miss it.
 
-Letters arrive in `handle_info`, which reads the product again:
+When the product changes, `refresh` runs, and reads it again with the same function:
 
-```{.rust include="ch04/src/pages/product.rs" anchor="info"}
+```{.rust include="ch04/src/pages/product.rs" anchor="refresh"}
 ```
 
-After `handle_info`, as after every callback, haplak-view renders the page and sends the
-browser what changed: here, a number in one paragraph.
+After `refresh`, as after every callback, haplak-view renders the page and sends the
+browser what changed: here, a number in one paragraph. If the product changes ten times while
+the page is reading it, the page reads it once more, not ten times, so a busy shop can't leave
+a page behind. When the page closes, its watch goes too.
 
 The catalogue page watches the whole table, `..`, in the same way, so every open catalogue
 shows stock as it changes:
 
 ```{.rust include="ch04/src/pages/product_list.rs" anchor="products"}
 ```
-
-::: note
-The page watches *before* it reads. A change committed between the two is then both read
-and delivered, which costs a second read; the other order could miss it.
-:::
 
 A test runs the same scene, with all three nodes in the test's own process:
 

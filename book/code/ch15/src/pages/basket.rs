@@ -10,7 +10,6 @@ use crate::pure::paths;
 use haplak::db::{Database, Id};
 use haplak::prelude::*;
 use haplak::view::Money;
-use std::any::Any;
 use std::sync::Arc;
 
 /// A line as the page shows it.
@@ -31,9 +30,6 @@ pub struct BasketPage {
     total: Money,
 }
 
-/// A letter to the page: the basket has changed.
-struct Changed;
-
 #[haplak::async_trait]
 impl LiveView<App> for BasketPage {
     // ANCHOR: mount
@@ -43,28 +39,18 @@ impl LiveView<App> for BasketPage {
     ) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("app-basket-title")));
         let id = ctx.session().get(SESSION_KEY).cloned(); // <1>
-        let db = ctx.state().db.clone();
-        if let (Some(id), Some(mailbox)) = (&id, ctx.mailbox()) {
+        if let Some(id) = &id {
             let basket = Id::<Basket>::new(id.clone()); // <2>
-            let lines = db.watch_belonging_to::<BasketLine>(&basket); // <3>
-            if let Ok(watch) = lines {
-                watch.forward(move |_| mailbox.send(Changed).is_ok());
-            }
+            ctx.watch_belonging_to::<BasketLine>(&basket)?; // <3>
         }
-        let (lines, total) = shown(&db, id.clone()).await?;
+        let (lines, total) = shown(&ctx.state().db, id.clone()).await?;
         Ok(BasketPage { id, lines, total })
     }
     // ANCHOR_END: mount
 
-    async fn handle_info(
-        &mut self,
-        ctx: &mut LiveContext<App>,
-        message: Box<dyn Any + Send>,
-    ) {
-        if message.is::<Changed>()
-            && let Ok((lines, total)) =
-                shown(&ctx.state().db, self.id.clone()).await
-        {
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+        let read = shown(&ctx.state().db, self.id.clone()).await;
+        if let Ok((lines, total)) = read {
             (self.lines, self.total) = (lines, total);
         }
     }

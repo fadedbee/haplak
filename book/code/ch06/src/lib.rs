@@ -12,6 +12,7 @@ mod web;
 pub use seed::seed;
 
 use crate::pure::paths;
+use haplak::HasDb;
 use haplak::db::{Database, Models};
 use haplak::view::{
     Assets, Catalogue, Flash, Live, LiveContext, LiveSession, Page,
@@ -74,6 +75,15 @@ pub struct App {
     pub sessions: SessionCookie,
 }
 // ANCHOR_END: state
+
+// ANCHOR: has_db
+/// How the pages find the database, to watch it (`ctx.watch`).
+impl HasDb for App {
+    fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+}
+// ANCHOR_END: has_db
 
 // ANCHOR: layout
 /// The layout around every page: the bar, the page, the footer.

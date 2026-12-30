@@ -10,6 +10,7 @@ mod seed;
 pub use seed::seed;
 
 use crate::pure::paths;
+use haplak::HasDb;
 use haplak::db::{Database, Models};
 use haplak::view::{Assets, Catalogue, Live, LiveContext, LiveSession, Page, Rendered, escape};
 use std::sync::{Arc, LazyLock};
@@ -61,6 +62,13 @@ pub struct App {
     pub node: String,
 }
 // ANCHOR_END: state
+
+/// How the pages find the database, to watch it (`ctx.watch`).
+impl HasDb for App {
+    fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+}
 
 // ANCHOR: layout
 /// The layout around every page: the bar, the page, the footer.

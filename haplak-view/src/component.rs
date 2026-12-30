@@ -70,6 +70,12 @@ pub trait LiveComponent<S: Send + Sync + 'static>: Sized + Send + 'static {
     /// A message sent to its [`Mailbox`](crate::Mailbox).
     async fn handle_info(&mut self, _ctx: &mut LiveContext<S>, _message: Box<dyn Any + Send>) {}
 
+    /// Something it watches has changed, as for the page's own
+    /// [`refresh`](crate::LiveView::refresh).
+    async fn refresh(&mut self, _ctx: &mut LiveContext<S>) {
+        crate::live_view::no_refresh::<Self>("LiveComponent");
+    }
+
     /// Runs after each of the others, but not when only the page has changed: whatever it shows
     /// of the page's should be in its assigns.
     fn render(&self, ctx: &LiveContext<S>) -> Rendered;
@@ -129,6 +135,7 @@ trait AnyComponent<S: Send + Sync + 'static>: Send {
     async fn update(&mut self, ctx: &mut LiveContext<S>, assigns: &Assigns);
     async fn handle_event(&mut self, ctx: &mut LiveContext<S>, event: &str, params: &Params);
     async fn handle_info(&mut self, ctx: &mut LiveContext<S>, message: Box<dyn Any + Send>);
+    async fn refresh(&mut self, ctx: &mut LiveContext<S>);
     fn render(&self, ctx: &LiveContext<S>) -> Rendered;
 }
 
@@ -143,6 +150,9 @@ impl<S: Send + Sync + 'static, C: LiveComponent<S>> AnyComponent<S> for C {
     async fn handle_info(&mut self, ctx: &mut LiveContext<S>, message: Box<dyn Any + Send>) {
         LiveComponent::handle_info(self, ctx, message).await
     }
+    async fn refresh(&mut self, ctx: &mut LiveContext<S>) {
+        LiveComponent::refresh(self, ctx).await
+    }
     fn render(&self, ctx: &LiveContext<S>) -> Rendered {
         LiveComponent::render(self, ctx)
     }
@@ -152,6 +162,7 @@ impl<S: Send + Sync + 'static, C: LiveComponent<S>> AnyComponent<S> for C {
 pub(crate) enum Happened<'a> {
     Event(&'a str, &'a Params),
     Info(Box<dyn Any + Send>),
+    Refresh,
 }
 
 struct One<S: Send + Sync + 'static> {
@@ -205,6 +216,7 @@ impl<S: Send + Sync + 'static> Placed<S> {
         match what {
             Happened::Event(event, params) => one.component.handle_event(ctx, event, params).await,
             Happened::Info(message) => one.component.handle_info(ctx, message).await,
+            Happened::Refresh => one.component.refresh(ctx).await,
         }
         ctx.at = None;
         self.stale.insert(number);

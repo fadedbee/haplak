@@ -11,7 +11,6 @@ use crate::pure::stock::{self, LOW, fewest_first};
 use haplak::db::{Database, Date, Error};
 use haplak::prelude::*;
 use haplak::view::Money;
-use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,10 +23,6 @@ pub struct StockPage {
     takings: Vec<(Date, u128)>,
 }
 
-/// A letter to the page: some product has changed, or how many of one
-/// baskets hold, or an order has been placed.
-struct Changed;
-
 #[haplak::async_trait]
 impl LiveView<App> for StockPage {
     // ANCHOR: mount
@@ -36,29 +31,19 @@ impl LiveView<App> for StockPage {
         _: &Params,
     ) -> Result<Self, Refusal> {
         ctx.set_title(ctx.t(&msg!("app-stock-title")));
-        let db = ctx.state().db.clone();
-        if let Some(mailbox) = ctx.mailbox()
-            && let Ok(products) = db.watch::<Stock>(..)
-            && let Ok(orders) = db.watch::<Order>(..)
-        {
-            let to_orders = mailbox.clone();
-            products.forward(move |_| mailbox.send(Changed).is_ok());
-            orders.forward(move |_| to_orders.send(Changed).is_ok());
-        }
-        let products = listed(&db).await.map_err(unavailable)?;
-        let takings = last_week(&db).await.map_err(unavailable)?;
+        ctx.watch::<Stock>(..)?;
+        ctx.watch::<Order>(..)?;
+        let db = &ctx.state().db;
+        let products = listed(db).await.map_err(unavailable)?;
+        let takings = last_week(db).await.map_err(unavailable)?;
         Ok(StockPage { products, takings })
     }
     // ANCHOR_END: mount
 
-    async fn handle_info(
-        &mut self,
-        ctx: &mut LiveContext<App>,
-        message: Box<dyn Any + Send>,
-    ) {
-        if message.is::<Changed>()
-            && let Ok(products) = listed(&ctx.state().db).await
-            && let Ok(takings) = last_week(&ctx.state().db).await
+    async fn refresh(&mut self, ctx: &mut LiveContext<App>) {
+        let db = &ctx.state().db;
+        if let Ok(products) = listed(db).await
+            && let Ok(takings) = last_week(db).await
         {
             self.products = products;
             self.takings = takings;

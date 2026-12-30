@@ -800,6 +800,19 @@ fn blobs_and_async(db: &Arc<Database>) -> R<()> {
             }
         }
         // ANCHOR_END: watch_async
+
+        // ANCHOR: stale
+        let stale = db.stale();
+        stale.watch::<Branch>(..)?; // before reading
+        stale.watch::<Book>(..)?; // as many as the answer needs
+        let count = |tx: &mut haplak_db::Tx| Ok((tx.count::<Branch>()?, tx.count::<Book>()?));
+        let before = db.read_async(Freshness::Local, count).await?;
+        db.write_async(|tx| tx.put(Branch { code: "YRK".into(), name: "York".into(), opened_on: date("1927-01-01"), town: "York".into() })).await?;
+        db.write_async(|tx| tx.delete::<Branch, _>("YRK").map(|_| ())).await?;
+        stale.changed().await?; // two changes since the last, told of once
+        let after = db.read_async(Freshness::Local, count).await?;
+        println!("{before:?}, then {after:?}; anything more: {}", stale.try_changed());
+        // ANCHOR_END: stale
         println!("async: {books} books, renamed in slot {}, leaflet {} bytes", renamed.slot, text.len());
         Ok::<_, Error>(())
     })?;

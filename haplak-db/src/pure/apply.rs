@@ -134,7 +134,7 @@ pub enum Outcome {
 }
 
 /// One row a committed transaction changed: what it was and what it is (`None`: no row).
-/// The applier hands these to watchers.
+/// The applier tells watchers of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub model: TableId,

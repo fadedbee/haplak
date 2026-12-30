@@ -403,13 +403,13 @@ fn a_view_reads_and_watches_like_its_model() {
     })
     .unwrap();
     // The watch saw ann's line (product 1's total), not bob's (product 2's).
-    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { .. }))));
+    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { keys, .. })) if keys == [1]));
     assert!(teapot.try_next().is_none(), "bob's line was another product's");
     // A change to the row itself is seen too, and so is a line leaving (its basket deleted).
     set_stock(&db, 1, 4).unwrap();
-    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { .. }))));
+    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { keys, .. })) if keys == [1]));
     db.write(|tx| tx.delete::<Basket, _>("ann").map(drop)).unwrap();
-    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { .. }))));
+    assert!(matches!(teapot.blocking_next(), Some(Ok(haplak_db::ViewEvent::Changed { keys, .. })) if keys == [1]));
     let available = db.read(Freshness::Local, |tx| Ok(tx.get::<Stocked, _>(&1u64)?.unwrap().available)).unwrap();
     assert_eq!(available, 4);
     drop(teapot);

@@ -1,6 +1,6 @@
 [package]
 name = "haplak-db"
-version = "0.8.0"
+version = "0.9.0"
 edition.workspace = true
 description = "A clustered, Rust-native database: transactions are decided by haplak-consensus's replicated log, so every node holds the same contents"
 license = "MIT OR Apache-2.0"
@@ -39,6 +39,10 @@ haplak-consensus = { path = "../haplak-consensus", features = ["cli"] }
 clap = { version = "4.6.7", features = ["derive"] }
 proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[[test]]
+name = "stale"
+required-features = ["testing"]
 
 # docs.rs documents every feature (2FA, SQL exports, TLS and the rest), not just the defaults.
 [package.metadata.docs.rs]

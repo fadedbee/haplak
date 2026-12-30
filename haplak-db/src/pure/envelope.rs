@@ -125,7 +125,7 @@ mod b64 {
 
 /// A half-open range of keys, `from` (inclusive) to `to` (exclusive); `None` is unbounded.
 /// Keys are prefix-free, so the range up to and including `k` ends at `k` followed by `00`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyRange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +210,7 @@ pub type Entry = (Key, Key);
 /// The part of an index a scan covers. An index's entries are in order of their key, and, for
 /// equal keys, of their rows' primary keys, so a scan may start or end at an entry: part of
 /// the way through the rows that share a key.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntryRange {
     keys: KeyRange,
     from: Option<(Key, Key)>,
