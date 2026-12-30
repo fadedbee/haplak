@@ -5,8 +5,8 @@
 //! - `<tag a="x" b={expr} c>` ... `</tag>`.  Void elements (`<input>`) take
 //!   no closing tag, and any element may be closed with `/>`.
 //! - `:if={cond}`, `:for={pattern <- iter}`, `:key={expr}` and
-//!   `:let={name = expr}` (binding `name` for the tag and its children) on a tag, and `:animate`,
-//!   which has no value.
+//!   `:let={name = expr}` (binding `name` for the tag and its children) on a tag, and `:animate` and
+//!   `:highlight`, which have no value.
 //! - `<.name field={expr}>inner</.name>` calls a component, and `<:name :let={x} attr="y">`
 //!   directly within it is one of its slots.
 //! - `{expr}` in a tag puts an `Attrs`' attributes there.
@@ -57,14 +57,23 @@ impl Element {
         })
     }
 
-    /// Whether it has `:animate`.
-    pub fn animated(&self) -> bool {
-        self.attrs.iter().any(|a| matches!(a, Attr::Static { name, .. } if name == ANIMATE))
+    /// Whether it has `word`, one of [`WORDS`].
+    pub fn says(&self, word: &str) -> bool {
+        self.attrs.iter().any(|a| matches!(a, Attr::Static { name, .. } if name == word))
+    }
+
+    /// The first of [`WORDS`] that it has.
+    pub fn word(&self) -> Option<&'static str> {
+        WORDS.iter().copied().find(|w| self.says(w))
     }
 }
 
-/// The special attribute that has no value.
+/// What comes and goes moves.
 pub const ANIMATE: &str = ":animate";
+/// What comes, changes and goes is coloured.
+pub const HIGHLIGHT: &str = ":highlight";
+/// The special attributes that have no value.
+pub const WORDS: [&str; 2] = [ANIMATE, HIGHLIGHT];
 
 pub enum Attr {
     /// `name="value"` (with its quotes, as written) or a bare `name`.
@@ -263,11 +272,12 @@ impl<'a> Parser<'a> {
         let name = self.rest()[..len].to_string();
         self.i += len;
         self.skip_space();
-        if name == ANIMATE && self.rest().starts_with('=') {
-            return self.err(at, "`:animate` has no value: colours, times and effects are set in the app's stylesheet (--haplak-added, say)");
+        let word = WORDS.contains(&name.as_str());
+        if word && self.rest().starts_with('=') {
+            return self.err(at, format!("`{name}` has no value: colours, times and effects are set in the app's stylesheet (--haplak-added, say)"));
         }
         if !self.rest().starts_with('=') {
-            if name.starts_with(':') && name != ANIMATE {
+            if name.starts_with(':') && !word {
                 return self.err(at, format!("{name} needs a value: {name}={{...}}"));
             }
             return Ok(Attr::Static { name, value: None });

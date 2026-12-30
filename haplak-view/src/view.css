@@ -20,26 +20,19 @@
   margin-inline-start: 0.6rem; padding: 0.1rem 0.7rem; border: 0; border-radius: 999px;
   font: inherit; color: #333; background: #fff; cursor: pointer;
 }
-[data-haplak-now="added"] {
-  --haplak-lit: var(--haplak-added, rgb(96 140 104 / 30%));
-  animation: haplak-lit var(--haplak-added-time, 1s) ease-in, var(--haplak-added-effect, haplak-open) var(--haplak-open-time, 250ms) ease-out;
-}
-[data-haplak-now="changed"] {
-  --haplak-lit: var(--haplak-changed, var(--haplak-added, rgb(96 140 104 / 30%)));
-  animation: haplak-lit var(--haplak-changed-time, 1s) ease-in;
-}
-[data-haplak-now="removed"] {
-  --haplak-lit: var(--haplak-removed, rgb(176 96 96 / 30%));
-  animation: haplak-stay-lit var(--haplak-removed-time, var(--haplak-open-time, 250ms)) both, var(--haplak-removed-effect, haplak-close) var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-out both;
-}
+[data-haplak-lit="added"] { --haplak-lit: var(--haplak-added, rgb(96 140 104 / 30%)); }
+[data-haplak-lit="changed"] { --haplak-lit: var(--haplak-changed, var(--haplak-added, rgb(96 140 104 / 30%))); }
+[data-haplak-lit="removed"] { --haplak-lit: var(--haplak-removed, rgb(176 96 96 / 30%)); }
+[data-haplak-lit] { animation: haplak-lit var(--haplak-highlight-time, 1s) ease-in; }
+[data-haplak-now="added"] { animation: var(--haplak-animate-in, haplak-open) var(--haplak-animate-time, 250ms) ease-out; }
+[data-haplak-now="added"][data-haplak-lit] { animation: haplak-lit var(--haplak-highlight-time, 1s) ease-in, var(--haplak-animate-in, haplak-open) var(--haplak-animate-time, 250ms) ease-out; }
+[data-haplak-now="removed"] { animation: var(--haplak-animate-out, haplak-close) var(--haplak-animate-time, 250ms) ease-out both; }
+[data-haplak-now="removed"][data-haplak-lit] { animation: haplak-stay-lit var(--haplak-animate-time, 250ms) both, var(--haplak-animate-out, haplak-close) var(--haplak-animate-time, 250ms) ease-out both; }
 .haplak-fold { display: flow-root; }
-[data-haplak-now="added"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-open-time, 250ms) ease-out; }
-[data-haplak-now="added"][data-haplak-fold] > * > .haplak-fold { animation: haplak-open var(--haplak-open-time, 250ms) ease-out; }
-[data-haplak-now="removed"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-in reverse both; }
-[data-haplak-now="removed"][data-haplak-fold] > * > .haplak-fold { animation: haplak-close var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-out both; }
-@media (prefers-reduced-motion: reduce) {
-  [data-haplak-now="added"] { animation: haplak-lit var(--haplak-added-time, 1s) ease-in; }
-}
+[data-haplak-now="added"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-animate-time, 250ms) ease-out; }
+[data-haplak-now="added"][data-haplak-fold] > * > .haplak-fold { animation: haplak-open var(--haplak-animate-time, 250ms) ease-out; }
+[data-haplak-now="removed"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-animate-time, 250ms) ease-in reverse both; }
+[data-haplak-now="removed"][data-haplak-fold] > * > .haplak-fold { animation: haplak-close var(--haplak-animate-time, 250ms) ease-out both; }
 @keyframes haplak-lit { from { background-color: var(--haplak-lit); } }
 @keyframes haplak-stay-lit { from, to { background-color: var(--haplak-lit); } }
 @keyframes haplak-open {

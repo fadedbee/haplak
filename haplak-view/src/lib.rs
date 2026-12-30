@@ -99,6 +99,7 @@ pub use crate::pages::OpenPages;
 #[doc(hidden)]
 pub use crate::live_view::Follow;
 pub use crate::live_view::{Gone, LiveContext, LiveView, Mailbox, Nav, Refusal, Session};
+pub use crate::pure::animate::Highlight;
 pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIMITED_CLASS, LIVEVIEW_VERSION, LOCALE_KEY, Live, LiveSession, OnMount, PHOENIX_VERSION, Page, RECONNECTING_CLASS, SERVED_BY_CLASS, UPDATED_CLASS, ZONE_KEY, client_addr, default_layout, request_lang, WAITING_CLASS};
 pub use crate::session_cookie::{ISSUED_KEY, SessionCookie};
 pub use crate::pure::upload::{Entry, EntryMeta, EntryState, UploadConfig};

@@ -196,7 +196,7 @@ fn an_attribute_a_component_does_not_have_is_shown_at_its_line() {
 
 /// Each template has one mistake, so that one crate shows them all.
 #[test]
-fn what_animate_needs_is_said_where_it_is_missing() {
+fn what_animate_and_highlight_need_is_said_where_it_is_missing() {
     let cases = [
         ("no_key", "<li :for={n <- &@rows} :animate>{n}</li>", "1:1: :animate on a list needs a :key"),
         ("nested", "<p :for={n <- &@rows} :key={n}>\n  <b :for={m <- &@rows} :key={m} :animate>{m}</b></p>", "2:3: :animate needs an id here"),
@@ -204,9 +204,16 @@ fn what_animate_needs_is_said_where_it_is_missing() {
         ("in_slot", "<.list rows={&@rows}><:row :let={n}><b :if={*n > 1} :animate>{n}</b></:row></.list>", "1:37: :animate needs an id here"),
         ("on_slot", "<.list rows={&@rows}><:row :let={n} :animate>{n}</:row></.list>", "a slot takes :let and :if, not :animate"),
         ("component", "<.list rows={&@rows} :animate/>", "<.list> is a component"),
-        ("void", "<input :animate>", "<input> has none"),
+        ("void", "<input :highlight>", "<input> has none"),
+        ("still", "<b :animate>b</b>", "to light this <b> as its text changes, write :highlight"),
+        ("still_too", "<b :highlight :animate>b</b>", ":animate opens and folds what comes and goes"),
         ("removes", "<b :if={true} :animate phx-remove=\"x\">b</b>", ":animate writes phx-remove itself"),
         ("value", "<b :animate={true}>b</b>", "`:animate` has no value"),
+        ("lit_no_key", "<li :for={n <- &@rows} :highlight>{n}</li>", "1:1: :highlight on a list needs a :key"),
+        ("lit_nested", "<p :for={n <- &@rows} :key={n}><b :if={*n > 1} :highlight>{n}</b></p>", "1:32: :highlight needs an id here"),
+        ("lit_on_slot", "<.list rows={&@rows}><:row :let={n} :highlight>{n}</:row></.list>", "a slot takes :let and :if, not :highlight"),
+        ("lit_component", "<.list rows={&@rows} :highlight/>", ":highlight goes on an element, and <.list> is a component"),
+        ("lit_value", "<b :highlight=\"yes\">b</b>", "`:highlight` has no value"),
     ];
     let mut files: Vec<(String, String)> = cases.iter().map(|(name, t, _)| (format!("templates/{name}.heex"), format!("{t}\n"))).collect();
     files.push(("templates/list.heex".into(), "<p :for={r <- @rows}><i :for={row <- &@row}>{row.render(r)}</i></p>\n".into()));

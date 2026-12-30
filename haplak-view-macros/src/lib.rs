@@ -27,7 +27,7 @@ mod parse;
 mod props;
 mod routes;
 
-use parse::{ANIMATE, Attr, Element, Node, Pos, assigns, parse, split_for};
+use parse::{ANIMATE, Attr, Element, HIGHLIGHT, Node, Pos, WORDS, assigns, parse, split_for};
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
@@ -563,7 +563,7 @@ struct Gen {
     /// Each expression (or `:let`) from the template, where it was, and its code: written
     /// a line each by [`generated`], so that rustc's errors in them show the template's place.
     lines: Vec<Line>,
-    /// The template's struct, for the ids that `:animate` writes: `home-page` for `HomePage`.
+    /// The template's struct, for the ids that `:animate` and `:highlight` write: `home-page` for `HomePage`.
     owner: String,
     /// How many elements have been given such an id.
     named: usize,
@@ -834,20 +834,20 @@ impl Gen {
     fn element(&mut self, b: &mut Block, el: &Element) -> syn::Result<()> {
         let rv = crate::krate();
         if el.is_component() {
-            if el.animated() {
-                return Err(self.error(&el.pos, format!("{ANIMATE} goes on an element, and <{}> is a component: put it in the component's own template, or on an element around it", el.name)));
+            if let Some(word) = el.word() {
+                return Err(self.error(&el.pos, format!("{word} goes on an element, and <{}> is a component: put it in the component's own template, or on an element around it", el.name)));
             }
             let call = self.component(el)?;
             b.slot(call);
             return Ok(());
         }
         b.text(&format!("<{}", el.name));
-        if el.animated() {
-            self.animation(b, el)?;
+        if let Some(word) = el.word() {
+            self.effects(b, el, word)?;
         }
         for a in &el.attrs {
             match a {
-                Attr::Static { name, .. } if name == ANIMATE => {}
+                Attr::Static { name, .. } if WORDS.contains(&name.as_str()) => {}
                 Attr::Static { name, value: Some(v) } => {
                     if READ_ATTRS.contains(&name.as_str()) {
                         self.check_text(v, &el.pos)?;
@@ -892,21 +892,26 @@ impl Gen {
         Ok(())
     }
 
-    /// The attributes that `:animate` puts on an element: `data-haplak-animate`, which says what it
-    /// does (haplak-view's `app.js` does it), and for one that comes and goes, `phx-remove`, and
-    /// an id, unless it has its own. By that the browser knows which is which: without them it
-    /// goes by their order, so the last row of a list would seem to be the new one.
-    fn animation(&mut self, b: &mut Block, el: &Element) -> syn::Result<()> {
+    /// The attributes that `:animate` and `:highlight` put on an element: `data-haplak-animate` and
+    /// `data-haplak-highlight`, which say what it does (haplak-view's `app.js` does it); for one
+    /// that's animated, `phx-remove`; and for one that comes and goes, an id, unless it has its
+    /// own. By that the browser knows which is which: without them it goes by their order, so the
+    /// last row of a list would seem to be the new one.
+    fn effects(&mut self, b: &mut Block, el: &Element, word: &str) -> syn::Result<()> {
         let rv = crate::krate();
         let (row, comes) = (el.special(":for").is_some(), el.special(":if").is_some());
         if !row && !comes {
-            if el.void {
-                return Err(self.error(&el.pos, format!("{ANIMATE} shows that an element's text has changed, and <{}> has none", el.name)));
+            if el.says(ANIMATE) {
+                let msg = format!("{ANIMATE} opens and folds what comes and goes, so it needs a :for or an :if: to light this <{}> as its text changes, write {HIGHLIGHT}", el.name);
+                return Err(self.error(&el.pos, msg));
             }
-            b.text(" data-haplak-animate=\"value\"");
+            if el.void {
+                return Err(self.error(&el.pos, format!("{HIGHLIGHT} shows that an element's text has changed, and <{}> has none", el.name)));
+            }
+            b.text(" data-haplak-highlight=\"value\"");
             return Ok(());
         }
-        if has_attr(el, "phx-remove") {
+        if el.says(ANIMATE) && has_attr(el, "phx-remove") {
             return Err(self.error(&el.pos, format!("{ANIMATE} writes phx-remove itself: use one or the other")));
         }
         if !has_attr(el, "id") {
@@ -914,11 +919,11 @@ impl Gen {
             if self.loops > usize::from(row) {
                 return Err(self.error(
                     &el.pos,
-                    format!("{ANIMATE} needs an id here, as this <{}> is within something that may be drawn several times: id={{format!(\"tag-{{}}-{{}}\", post.id, tag.id)}}, say", el.name),
+                    format!("{word} needs an id here, as this <{}> is within something that may be drawn several times: id={{format!(\"tag-{{}}-{{}}\", post.id, tag.id)}}, say", el.name),
                 ));
             }
             if row && el.special(":key").is_none() {
-                return Err(self.error(&el.pos, format!("{ANIMATE} on a list needs a :key, which says which entry is which: :key={{row.id}}, say")));
+                return Err(self.error(&el.pos, format!("{word} on a list needs a :key, which says which entry is which: :key={{row.id}}, say")));
             }
             self.named += 1;
             b.text(&format!(" id=\"{}-{}", self.owner, self.named));
@@ -928,7 +933,13 @@ impl Gen {
             }
             b.text("\"");
         }
-        b.text(&format!(" data-haplak-animate=\"{}\" phx-remove='{REMOVE}'", if row { "row" } else { "both" }));
+        let kind = if row { "row" } else { "both" };
+        if el.says(ANIMATE) {
+            b.text(&format!(" data-haplak-animate=\"{kind}\" phx-remove='{REMOVE}'"));
+        }
+        if el.says(HIGHLIGHT) {
+            b.text(&format!(" data-haplak-highlight=\"{kind}\""));
+        }
         Ok(())
     }
 
@@ -1014,8 +1025,8 @@ impl Gen {
         let name = &el.name[1..];
         let method = field(name).ok_or_else(|| self.error(&el.pos, format!("{name:?} is not a slot's name")))?;
         let (mut cond, mut attrs) = (quote! { true }, Vec::new());
-        if el.animated() {
-            return Err(self.error(&el.pos, format!("a slot takes :let and :if, not {ANIMATE}: put it on an element within")));
+        if let Some(word) = el.word() {
+            return Err(self.error(&el.pos, format!("a slot takes :let and :if, not {word}: put it on an element within")));
         }
         for a in &el.attrs {
             match a {

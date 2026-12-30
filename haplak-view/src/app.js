@@ -433,24 +433,27 @@
     return Transport;
   }
 
-  // What `:animate` in a template does. The client calls the four functions in `dom` as it changes
-  // the page. They find what came, what went and what changed, and mark it `data-haplak-now`, for
-  // view.css to animate, for as long as the browser says that takes.
+  // What `:animate` (movement) and `:highlight` (colour) in a template do. The client calls the four
+  // functions in `dom` as it changes the page. They find what came, what went and what changed, and
+  // mark what's to move `data-haplak-now`, and what's to be coloured `data-haplak-lit`, for view.css
+  // to do, for as long as the browser says that takes.
   // tools/browser-lab/animate.mjs tests it, in real browsers.
   function Animator() {
-    var NOW = "data-haplak-now", FOLD = "data-haplak-fold";
+    var NOW = "data-haplak-now", LIT = "data-haplak-lit", FOLD = "data-haplak-fold";
     // What the script sets on an element as it's animated, for view.css and the app's keyframes.
-    var GIVEN = ["--haplak-height", "--haplak-gap", "--haplak-added-effect", "--haplak-removed-effect"];
+    var GIVEN = ["--haplak-height", "--haplak-gap", "--haplak-animate-in", "--haplak-animate-out"];
     // Moving these in the page would reload them, or lose what's being typed.
     var DELICATE = "input, select, textarea, iframe, video, audio, object, embed, [contenteditable]";
     var LONGEST_MS = 10000;
+    // The app's switches for its every page (`Live::animate` and `Live::highlight`).
+    var never = said("animate") === "never", colour = said("highlight");
     // The pages that have been drawn once, by their elements: nothing in them flashes until then.
     var drawn = new WeakSet();
-    // The change being made: its page, whether to animate, and what it adds, takes and changes.
+    // The change being made: its page, whether to show it, and what it adds, takes and changes.
     var changing = false, page = null, may = false, added = [], leaving = [], changed = [];
     // The visitor followed a link to other rows of the same page, which aren't news.
     var asked = false;
-    // What's animated now, but not what's going: each element's mark, when it began, and its timers.
+    // What's marked now, but not what's going: what each element did, when it began, and its timers.
     var lit = new Map();
     // What's going: the client keeps back every change to the page until all of these are done.
     var going = [];
@@ -462,8 +465,18 @@
         try { f(a, b); } catch (e) { console.error("haplak: :animate failed", e); }
       };
     }
-    function kind(el) { return el.nodeType === 1 ? el.getAttribute("data-haplak-animate") : null; }
-    function calm() { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; }
+    function said(what) {
+      var meta = document.querySelector("meta[name='haplak-" + what + "']");
+      return meta ? meta.content : "";
+    }
+    // Whether anything moves: not if the app or the visitor would rather that it didn't.
+    function moving() { return !never && !window.matchMedia("(prefers-reduced-motion: reduce)").matches; }
+    function moves(el) { return el.hasAttribute("data-haplak-animate") && moving(); }
+    // When the element is coloured: as it comes and goes ("row"), as its text changes ("value"), or "both".
+    function lights(el) {
+      if (el.nodeType !== 1 || colour === "never") { return null; }
+      return el.getAttribute("data-haplak-highlight") || (colour === "always" ? el.getAttribute("data-haplak-animate") : null);
+    }
 
     var begin = safe(function (container) {
       lit.forEach(function (l, el) { unfold(el); });
@@ -476,18 +489,19 @@
     var updating = safe(function (from, to) {
       // The new HTML knows nothing of the marks, so would take them away.
       if (lit.has(from)) {
-        [NOW, FOLD].forEach(function (a) { if (from.hasAttribute(a)) { to.setAttribute(a, from.getAttribute(a)); } });
+        [NOW, LIT, FOLD].forEach(function (a) { if (from.hasAttribute(a)) { to.setAttribute(a, from.getAttribute(a)); } });
         GIVEN.forEach(function (p) {
           var v = from.style.getPropertyValue(p);
           if (v) { to.style.setProperty(p, v); }
         });
       }
-      var k = may && kind(from);
+      var k = may && lights(from);
       if ((k === "value" || k === "both") && from.textContent !== to.textContent) { changed.push(from); }
     });
     var adding = safe(function (el) {
-      var k = may && kind(el);
-      if (k === "row" || k === "both") { added.push(el); }
+      if (!may || el.nodeType !== 1) { return; }
+      var k = lights(el);
+      if (k === "row" || k === "both" || moves(el)) { added.push(el); }
     });
     var end = safe(function () {
       changing = false;
@@ -499,7 +513,7 @@
         start(come, go);
         // (A row that is still opening goes on doing so.)
         mark(other.filter(function (el) { return el.isConnected && !(lit.has(el) && lit.get(el).what === "added"); })
-          .map(function (el) { return { el: el, what: "changed" }; }));
+          .map(function (el) { return { el: el, what: "changed", lit: true }; }));
       } catch (e) {
         go.forEach(function (g) { g.done(); });
         throw e;
@@ -512,7 +526,7 @@
     document.addEventListener("haplak:remove", function (e) {
       var done = e.detail && e.detail.done;
       if (typeof done !== "function") { return; }
-      if (changing && may) { leaving.push({ el: e.target, what: "removed", done: done }); } else { done(); }
+      if (changing && may && moving()) { leaving.push({ el: e.target, what: "removed", done: done }); } else { done(); }
     });
     window.addEventListener("phx:page-loading-start", function (e) { asked = !!e.detail && e.detail.kind === "patch"; });
     window.addEventListener("phx:page-loading-stop", function () { asked = false; });
@@ -547,6 +561,8 @@
       come = come.filter(function (el) { return el.isConnected && !come.some(function (o) { return o !== el && o.contains(el); }); });
       var all = come.map(function (el) { return { el: el, what: "added" }; }).concat(go), lists = new Map();
       all.forEach(function (c) {
+        c.move = moves(c.el);
+        c.lit = !!lights(c.el);
         var list = c.el.parentElement;
         lists.set(list, (lists.get(list) || 0) + 1);
       });
@@ -554,9 +570,8 @@
         var most = parseInt(getComputedStyle(list).getPropertyValue("--haplak-animate-most"), 10);
         lists.set(list, count <= (isNaN(most) ? 20 : most));
       });
-      var still = calm();
       mark(all.filter(function (c) {
-        var ok = lists.get(c.el.parentElement) && !(still && c.what === "removed") && alone(c.el);
+        var ok = lists.get(c.el.parentElement) && alone(c.el);
         if (!ok && c.done) { c.done(); }
         return ok;
       }));
@@ -566,20 +581,19 @@
       if (!el.id || document.querySelectorAll("[id=\"" + CSS.escape(el.id) + "\"]").length < 2) { return true; }
       if (!warned[el.id]) {
         warned[el.id] = true;
-        console.warn("haplak: two elements have the id \"" + el.id + "\", so :animate can't tell them apart. Give each an id of its own.");
+        console.warn("haplak: two elements have the id \"" + el.id + "\", so :animate and :highlight can't tell them apart. Give each an id of its own.");
       }
       return false;
     }
 
-    // Marks each element, and sees to the end of it. Everything is measured before anything is
+    // Marks each element (`move`, `lit` or both), and sees to the end of it. Everything is measured before anything is
     // changed, so that the browser lays the page out once, not once for each row.
     function mark(all) {
-      var still = calm();
       all.forEach(function (c) {
         clear(c.el);
-        if (c.what === "changed" || still) { return; }
+        if (!c.move) { return; }
         var style = getComputedStyle(c.el), list = getComputedStyle(c.el.parentElement);
-        var name = "--haplak-" + c.what + "-effect", effect = style.getPropertyValue(name).trim();
+        var name = c.what === "added" ? "--haplak-animate-in" : "--haplak-animate-out", effect = style.getPropertyValue(name).trim();
         var folds = !effect || effect === "haplak-open" || effect === "haplak-close";
         c.given = {};
         if (style.display === "table-row") {
@@ -603,7 +617,8 @@
         (c.boxes || []).forEach(function (b, i) { b.style.setProperty("--haplak-height", c.heights[i]); });
         if (c.fold) { c.el.setAttribute(FOLD, ""); }
         if (c.what === "removed") { c.el.inert = true; }
-        c.el.setAttribute(NOW, c.what);
+        if (c.move) { c.el.setAttribute(NOW, c.what); }
+        if (c.lit) { c.el.setAttribute(LIT, c.what); }
       });
       all.forEach(function (c) {
         var parts = c.fold ? Array.from(c.el.children).concat(c.boxes || []) : [];
@@ -656,6 +671,7 @@
       lit.delete(el);
       unfold(el);
       el.removeAttribute(NOW);
+      el.removeAttribute(LIT);
       GIVEN.forEach(function (p) { el.style.removeProperty(p); });
       if (!el.getAttribute("style")) { el.removeAttribute("style"); }
       void el.offsetWidth; // so that the same mark, put back at once, starts again

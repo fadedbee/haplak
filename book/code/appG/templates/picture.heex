@@ -12,7 +12,8 @@
 <form phx-change="check" phx-submit="save">
   <.live_file_input upload={&@picture}/>
   <ul>
-    <li :for={e <- &@picture.entries()} :key={e.meta.entry_ref}>
+    <li :for={e <- &@picture.entries()} :key={e.meta.entry_ref}
+        :animate>
       <.live_img_preview entry={e}/>
       <span>{&e.meta.name}</span>: <span>{e.status()}</span>
     </li>

@@ -2,7 +2,7 @@
 //! test client as the JavaScript client would drive it.
 
 use haplak_view::testing::{LiveClient, Outcome, http, page_ticket};
-use haplak_view::{Form, Leave, Live, Rehome, Message, LiveContext, LiveSession, LiveView, Mailbox, OpenPages, Params, Refusal, Rendered, Session, SessionCookie, SocketLimits, Template, csrf_valid};
+use haplak_view::{Form, Highlight, Leave, Live, Rehome, Message, LiveContext, LiveSession, LiveView, Mailbox, OpenPages, Params, Refusal, Rendered, Session, SessionCookie, SocketLimits, Template, csrf_valid};
 use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -297,6 +297,25 @@ async fn serve_with_pages() -> (SocketAddr, Arc<Demo>, OpenPages) {
         .route("/busy", axum::routing::get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy\n") }));
     tokio::spawn(async move { axum::serve(listener, live.router_with(more)).await });
     (addr, state, pages)
+}
+
+#[tokio::test]
+async fn a_page_says_which_switches_the_app_has_used() {
+    let live = || Live::new(Arc::new(Demo::default()), SECRET).live_session(LiveSession::new("public").live::<Counter>("/counter"));
+    for (live, colour, movement) in [
+        (live(), None, None),
+        (live().highlight(Highlight::Always), Some("always"), None),
+        (live().highlight(Highlight::Never), Some("never"), None),
+        (live().highlight(Highlight::Never).highlight(Highlight::AsWritten).animate(false), None, Some("never")),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, live.router()).await });
+        let page = http(addr, "GET", "/counter", None, &[]).await.unwrap().body;
+        let (head, _) = page.split_once("</head>").unwrap();
+        let said = |what: &str| head.split_once(&format!("<meta name=\"haplak-{what}\" content=\"")).map(|(_, v)| v.split('"').next().unwrap().to_string());
+        assert_eq!((said("highlight").as_deref(), said("animate").as_deref()), (colour, movement), "{head}");
+    }
 }
 
 #[tokio::test]

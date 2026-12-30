@@ -26,7 +26,21 @@ hold only highlights.
 - **Breaking, `haplak-db`:** `ViewEvent` is now `ViewEvent<K>`, and its `Changed { slot, keys }` gives the keys of
   the view's rows that changed. There's one event for a slot, however many rows changed in it.
 - **Breaking, `haplak`, `haplak-auth`, `haplak-export`, `haplak-mail`:** they need `haplak-db` 0.9.0, as an app that names it in its
-  own `Cargo.toml` then must too.
+  own `Cargo.toml` then must too. `haplak` and `haplak-auth` need `haplak-view` 0.8.0 in the same way.
+- **Breaking, `haplak-view`, `haplak-view-macros`:** `:animate` now only moves. For the colours it had, add `:highlight`
+  beside it, or, for a whole app, `.highlight(Highlight::Always)` to its `Live`. **Without either, rows lose their
+  colours, and nothing says so.**
+- **Breaking, `haplak-view`, `haplak-view-macros`:** `:animate` on an element without `:for` or `:if` (a number, say)
+  doesn't compile: write `:highlight`.
+- **Breaking, `haplak-view`:** six CSS properties have new names. The old ones do nothing, silently, so look for them in
+  your stylesheets:
+
+  | Was | Now |
+  |---|---|
+  | `--haplak-added-time`, `--haplak-changed-time` | `--haplak-highlight-time` |
+  | `--haplak-open-time`, `--haplak-removed-time` | `--haplak-animate-time` |
+  | `--haplak-added-effect` | `--haplak-animate-in` |
+  | `--haplak-removed-effect` | `--haplak-animate-out` |
 
 ### Added
 
@@ -35,6 +49,10 @@ hold only highlights.
   state to have `HasDb`.
 - **`haplak`:** `ctx.select(&query!(..))` runs a query and watches whatever it read, joins, counts and totals
   included, so a page that shows any query stays up to date. `ctx.select_one` and `ctx.select_value` do the same.
+- **`haplak-view`, `haplak-view-macros`:** `:highlight` colours an element for a moment as it comes, changes or goes,
+  with or without `:animate`.
+- **`haplak-view`:** `Live::highlight` and `Live::animate` switch colours and movement for a whole app, whatever its
+  templates say: `.highlight(Highlight::Never)` leaves only movement, and `.animate(false)` only colour.
 - **`haplak-view`:** pages and stateful components can have a `refresh`, which `Mailbox::refresh()` runs. At most one
   waits, so a page whose data changes quickly doesn't fall behind.
 - **`haplak-db`:** `db.stale()` watches as many things as you like, and says only that something has changed. It
@@ -47,6 +65,7 @@ hold only highlights.
 
 ### Fixed
 
+- **`haplak-view`:** a row with `:animate` and no colour keeps its own background as it folds away.
 - **`haplak`, `haplak-db`:** an open page could stop updating, until reloaded, after its node caught up from a
   snapshot, or after one transaction changed over 1,024 of the rows it watched. Pages with `ctx.watch` don't.
 - **`haplak-db`:** the first watch made on a node could miss a change that was being committed at that moment.

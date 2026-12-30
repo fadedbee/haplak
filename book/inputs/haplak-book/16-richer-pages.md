@@ -176,7 +176,7 @@ In the template, `phx-update="stream"` tells the browser that the list is its to
 ```
 
 The container needs an `id`, and each entry takes the one that comes with it. (Leave either
-out, and the crate doesn't compile.)
+out, and the crate doesn't compile.) The last section of this chapter is about `:animate`.
 
 The page goes with the other admin pages, so a customer who asks for it is refused (Chapter
 8). Its test places two orders, and looks for the second above the first:
@@ -193,24 +193,25 @@ them all either, `keep_first(500)` after `Stream::new` has it drop the oldest.
 
 The stock page has kept itself up to date since Chapter 8. But when a teapot sells while an
 admin is looking at it, one number among many becomes another, and it's easily missed. One
-word, `:animate`, has the page point it out:
+word, `:highlight`, has the page point it out:
 
 ```{.html include="ch16/templates/stock.heex" from="  <li :for" to="    <span class="}
 ```
 
-- **On a row** (an element with `:for`), a new one opens and is green for a moment, and one
-  that goes turns red and folds away.
-- **On anything else,** a change to its text turns it green for a moment. Here, that's each
-  product's stock, and how many have been sold.
+Each product's stock, and how many have been sold, are green for a moment when they change.
 
-`layout.heex` has it too, on the "Served by" line, which lights up when the page moves to
-another node.
+The row itself has another word, `:animate`, which is for movement. On an element with `:for`,
+a new row opens, and one that goes folds away, so that the eye can follow what the list is
+doing. The orders above have it too, and a new one slides open at the top as it's placed. So
+do the lines of the basket. The two words can go together: a row with both is green as it
+opens, and red as it folds.
 
 A row needs its `:key`, which says *which* product it is, wherever it is in the list. Without
 one, the browser could only compare the first row with the first and the second with the
 second, so a product that moved to the top would look like a change to every row. Always key a
 row by what names it, such as its `id`, and never by its place in the list. (A list that has
-`:animate` but no `:key` doesn't compile.)
+either word but no `:key` doesn't compile, unless its rows have an `id` of their own, as a
+stream's do.)
 
 haplak-view writes the row's HTML id from the key, so a product's row keeps its id as it moves.
 The test gives the scarcest product enough stock to send it to the end of the list:
@@ -222,10 +223,14 @@ The colours and speeds are CSS properties, for you to change in `app.css`, for t
 or for one list:
 
 ```css
-.products { --haplak-added: rgb(90 120 170 / 30%); --haplak-added-time: 2s; }
+.products { --haplak-changed: rgb(90 120 170 / 30%); --haplak-highlight-time: 2s; }
 ```
 
 haplak-view's README lists them all, and shows how to give rows an effect of your own.
+
+If you'd rather have colour on everything that moves, or none at all, that's one line where
+`lib.rs` makes its `Live`, whatever the templates say: `.highlight(Highlight::Always)` or
+`.highlight(Highlight::Never)`. (`Highlight` is in `haplak::view`.)
 
 ## Summary
 
@@ -235,7 +240,7 @@ piece of code. The catalogue grows in place: its URL says how many products to s
 reads that many, and the keyed list sends the browser only the new ones. A stateful component
 has fields and events of its own, so each product's quick look opens and closes without the
 page's help. And a stream is a list that the browser keeps and the server forgets, so the
-staff's page of orders can grow all day. With `:animate`, a page that updates by itself shows
-what has just changed.
+staff's page of orders can grow all day. With `:highlight` and `:animate`, a page that updates
+by itself shows what has just changed.
 
 In the next chapter, the shop speaks French.

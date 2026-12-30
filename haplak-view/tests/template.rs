@@ -242,7 +242,7 @@ struct HomePage {
 }
 
 #[test]
-fn animate_writes_ids_from_the_keys_and_says_what_each_element_does() {
+fn animate_and_highlight_write_ids_from_the_keys_and_say_what_each_element_does() {
     let page = HomePage { items: vec![item(7, "Earl Grey", 3)], busy: true };
     let remove = haplak_view::js::dispatch("haplak:remove", haplak_view::js::this()).to_string();
     // The builder's command, but that the client waits for the row to go.
@@ -252,10 +252,12 @@ fn animate_writes_ids_from_the_keys_and_says_what_each_element_does() {
     assert_eq!(
         page.render(&RenderContext::new(&Lang::default())).to_html(),
         format!(
-            "<ul>\n<li id=\"home-page-1-Earl_20_Grey\" {row}>Earl Grey: <b data-haplak-animate=\"value\">3</b></li>\n</ul>\n\
-             <p id=\"home-page-2\" {both} class=\"busy\">busy</p>\n\
+            "<ul>\n<li id=\"home-page-1-Earl_20_Grey\" {row} data-haplak-highlight=\"row\">Earl Grey: <b data-haplak-highlight=\"value\">3</b></li>\n</ul>\n\
+             <p id=\"home-page-2\" {both} data-haplak-highlight=\"both\" class=\"busy\">busy</p>\n\
              <ol><li {row} id=\"own-7\">7</li></ol>\n\
-             <div id=\"home-page-3-7\" {row}><i {both} id=\"i-7\">shown</i></div>"
+             <div id=\"home-page-3-7\" {row}><i {both} id=\"i-7\">shown</i></div>\n\
+             <p id=\"home-page-4-7\" data-haplak-highlight=\"row\">7</p>\n\
+             <p id=\"home-page-5\" data-haplak-highlight=\"both\" phx-remove=\"[]\">busy</p>"
         )
     );
 }

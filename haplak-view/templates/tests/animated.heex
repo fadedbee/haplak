@@ -1,6 +1,8 @@
 <ul>
-<li :for={i <- &@items} :key={&i.name} :animate>{&i.name}: <b :animate>{i.count}</b></li>
+<li :for={i <- &@items} :key={&i.name} :animate :highlight>{&i.name}: <b :highlight>{i.count}</b></li>
 </ul>
-<p :if={@busy} class="busy" :animate>busy</p>
+<p :if={@busy} class="busy" :highlight :animate>busy</p>
 <ol><li :for={i <- &@items} id={format!("own-{}", i.id)} :animate>{i.id}</li></ol>
 <div :for={i <- &@items} :key={i.id} :animate><i :if={i.shown} id={format!("i-{}", i.id)} :animate>shown</i></div>
+<p :for={i <- &@items} :key={i.id} :highlight>{i.id}</p>
+<p :if={@busy} :highlight phx-remove="[]">busy</p>

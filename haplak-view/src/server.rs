@@ -9,6 +9,7 @@
 //! are pushed as `diff` messages.
 
 use crate::asset::Assets;
+use crate::pure::animate::{Highlight, switches};
 use crate::pure::error::{Panic, Report, status_message, wants_page};
 use crate::error::{ErrorReporter, JournalReporter};
 use crate::panic::catching;
@@ -86,7 +87,8 @@ const APP_JS: &str = include_str!("app.js");
 /// that changes can't be saved, `.haplak-limited` ([`LIMITED_CLASS`]), and the one that a click or
 /// a form is still waiting for its answer, `.haplak-waiting` ([`WAITING_CLASS`]).
 ///
-/// The rest is for `:animate`: `app.js` marks what came, changed or went `data-haplak-now`. An app
+/// The rest is for `:animate` and `:highlight`: `app.js` marks what's to move `data-haplak-now`, and
+/// what's to be coloured `data-haplak-lit`, with what it did (`added`, `changed` or `removed`). An app
 /// sets the custom properties in its own stylesheet, wherever it likes, so their defaults are
 /// written where they're used, and not on `:root`.
 const VIEW_CSS: &str = include_str!("view.css");
@@ -316,6 +318,8 @@ pub struct Live<S> {
     /// Every rate limit's counts on this node.
     limits: Arc<Limits>,
     socket_limits: SocketLimits,
+    highlight: Highlight,
+    animate: bool,
     /// The sockets open from each network.
     sockets: Arc<Mutex<Open>>,
     seldom: Arc<Seldom<Over>>,
@@ -348,6 +352,8 @@ impl<S: Send + Sync + 'static> Live<S> {
             error_page: None,
             limits: Arc::default(),
             socket_limits: SocketLimits::default(),
+            highlight: Highlight::default(),
+            animate: true,
             sockets: Arc::default(),
             seldom: Arc::default(),
             who: Arc::new(|_| None),
@@ -412,6 +418,22 @@ impl<S: Send + Sync + 'static> Live<S> {
     /// holds a long document.
     pub fn socket_limits(mut self, limits: SocketLimits) -> Self {
         self.socket_limits = limits;
+        self
+    }
+
+    /// The colours of every page, in one line: [`Highlight::Always`] gives them to all that has
+    /// `:animate`, and [`Highlight::Never`] takes them away, whatever the templates say. By default,
+    /// what has `:highlight` is coloured. A page that's already open keeps what it has until it's
+    /// reloaded.
+    pub fn highlight(mut self, highlight: Highlight) -> Self {
+        self.highlight = highlight;
+        self
+    }
+
+    /// Whether what has `:animate` moves, in every page (it does, by default). `false` leaves the
+    /// colours of `:highlight`: see [`highlight`](Self::highlight) for those.
+    pub fn animate(mut self, on: bool) -> Self {
+        self.animate = on;
         self
     }
 
@@ -935,7 +957,7 @@ impl<S: Send + Sync + 'static> Live<S> {
             Some(r) => format!("<meta name=\"haplak-rehome\" content=\"{}\">\n", escape(&r.page_json(&rehome::ticket(&self.signer, &ctx.session, t)).to_string())),
             None => String::new(),
         };
-        let head = format!("<meta name=\"csrf-token\" content=\"{csrf}\">\n{moving}{}", *SCRIPT_TAGS);
+        let head = format!("<meta name=\"csrf-token\" content=\"{csrf}\">\n{moving}{}{}", switches(self.highlight, self.animate), *SCRIPT_TAGS);
         let t = |key| escape(&ctx.lang.t(&Message::new(key)));
         let (reconnecting, updated, reload) = (t("view-reconnecting"), t("view-updated"), t("view-reload"));
         let (limited, waiting) = (t("view-limited"), t("view-waiting"));

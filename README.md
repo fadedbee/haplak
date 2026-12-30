@@ -53,8 +53,9 @@ $ cd shop
 $ ./run.sh
 ```
 
-A release reaches this repository a little before crates.io. To create an app from a checkout
-instead:
+This repository may be ahead of crates.io: it also has finished work that isn't released yet, whose
+crates already have the coming release's version numbers. Each release has a tag (`haplak/0.8.0`).
+To create an app from a checkout instead:
 
 ```console
 $ git clone https://github.com/fadedbee/haplak

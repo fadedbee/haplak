@@ -616,81 +616,100 @@ Menus, dialogs and the like need no JavaScript of the app's, nor a round trip (L
 
 ### 6a.2. Showing what has changed
 
-A page that updates by itself doesn't show *what* changed. Put `:animate` on what should: a new row
-opens, and is green for a moment; one that goes turns red and folds away; a changed value is green for
-a moment. There's no JavaScript to write, and nothing animates unless its element asks.
+A page that updates by itself doesn't show *what* changed. Two words do, each for one thing:
+`:animate` is movement, and `:highlight` is colour. There's no JavaScript to write, and nothing moves or
+lights up unless its element asks.
 
 ```heex
-<li :for={vote <- &@latest} :key={vote.id} :animate>{&vote.choice}</li>
-<td><span :animate>{votes}</span></td>
-<p :if={@problem.is_some()} role="alert" :animate>{@problem.clone()}</p>
-<footer class="haplak-served-by" :animate>{t("app-served-by", node = @node)}</footer>
+<li :for={vote <- &@latest} :key={vote.id} :animate>{&vote.choice}</li>              <!-- moves -->
+<li :for={vote <- &@latest} :key={vote.id} :animate :highlight>{&vote.choice}</li>   <!-- moves, in colour -->
+<td><b :highlight>{votes}</b></td>                                                   <!-- lit as it changes -->
+<p :if={@problem.is_some()} role="alert" :animate :highlight>{@problem.clone()}</p>
 ```
 
-| `:animate` on | Coming | Going | Its text changes |
-|---|---|---|---|
-| an element with `:for` (a row) | opens, green | red, folds away | nothing: put `:animate` on the value inside, so that only what changed is lit |
-| an element with `:if` | opens, green | red, folds away | green |
-| any other element (a value) | nothing | nothing | green |
+| Word | On | Coming | Going | Its text changes |
+|---|---|---|---|---|
+| `:animate` | an element with `:for` (a row) or `:if` | opens | folds away | nothing |
+| `:highlight` | an element with `:for` (a row) | green | red, if it has `:animate` too: else it goes at once | nothing: put `:highlight` on the value inside, so that only what changed is lit |
+| `:highlight` | an element with `:if` | green | as a row | green |
+| `:highlight` | any other element (a value) | nothing | nothing | green |
 
-The colour fills the element, so to light a number and not the whole of its table cell, or a line of text and
-not the page's width, put `:animate` on a `<span>` around it. (A block, such as a footer, can have `width: fit-content` instead.)
+The colour is there for a moment, and fades. It fills the element, so to light a number and not the whole of its
+table cell, or a line of text and not the page's width, put `:highlight` on a `<b>` or a `<span>` around it. (A block
+can have `width: fit-content` instead.)
 
-**An app adjusts it in its own stylesheet,** for all its pages (`:root`), one list or one row:
+**One line changes a whole app,** where it builds its `Live`, whatever its templates say:
+
+```rust
+Live::new(app, &ctx.secret)
+    .highlight(Highlight::Always)
+```
+
+| Switch | What happens |
+|---|---|
+| `.highlight(Highlight::Always)` | everything with `:animate` is coloured too, as if it had `:highlight`. (A changed number still needs its own `:highlight`, as nothing else says which element to light) |
+| `.highlight(Highlight::Never)` | nothing is coloured. What has `:animate` still moves |
+| `.animate(false)` | nothing moves. What has `:highlight` is still coloured |
+
+The default is `Highlight::AsWritten`: what the templates say. A page that's already open learns of a change to these
+when it's reloaded.
+
+**An app adjusts the colours, times and effects in its own stylesheet,** for all its pages (`:root`), one list or one row:
 
 ```css
-.votes  { --haplak-added: rgb(90 120 170 / 30%); --haplak-added-time: 2s; }
-.prices { --haplak-removed-effect: haplak-fade-out; }
+.votes  { --haplak-added: rgb(90 120 170 / 30%); --haplak-highlight-time: 2s; }
+.prices { --haplak-animate-out: haplak-fade-out; }
 
 @keyframes from-the-side { from { transform: translateX(-2rem); opacity: 0; } }
-.orders { --haplak-added-effect: from-the-side; }
+.orders { --haplak-animate-in: from-the-side; }
 ```
 
 | Property | Default | What it is |
 |---|---|---|
 | `--haplak-added` | `rgb(96 140 104 / 30%)` | the colour of what's new |
 | `--haplak-changed` | as `--haplak-added` | the colour of a changed value |
-| `--haplak-removed` | `rgb(176 96 96 / 30%)` | the colour of what's going |
-| `--haplak-added-time`, `--haplak-changed-time` | `1s` | how long the colour takes to fade |
-| `--haplak-open-time` | `250ms` | how long a row takes to open |
-| `--haplak-removed-time` | as `--haplak-open-time` | how long a row takes to go |
-| `--haplak-added-effect` | `haplak-open` | how it comes: `haplak-open`, `haplak-fade`, `none`, or `@keyframes` of the app's |
-| `--haplak-removed-effect` | `haplak-close` | how it goes: `haplak-close`, `haplak-fade-out`, `none`, or the app's |
-| `--haplak-animate-most` | `20` | a list to which one update brings, or from which it takes, more rows than this animates none of them |
+| `--haplak-removed` | `rgb(176 96 96 / 30%)` | the colour of what's going, for as long as it takes to go |
+| `--haplak-highlight-time` | `1s` | how long the colour of what's new or changed takes to fade |
+| `--haplak-animate-time` | `250ms` | how long a row takes to open, and to fold away |
+| `--haplak-animate-in` | `haplak-open` | how it comes: `haplak-open`, `haplak-fade`, `none`, or `@keyframes` of the app's |
+| `--haplak-animate-out` | `haplak-close` | how it goes: `haplak-close`, `haplak-fade-out`, `none`, or the app's |
+| `--haplak-animate-most` | `20` | a list to which one update brings, or from which it takes, more rows than this neither moves nor colours them |
 
 **Each row needs an `id`,** and haplak-view writes it, from the `:key`. The browser pairs the rows it has
 with those of the new page by their ids, and those without one by position: with a row added at the top
 of a list without ids, it changes every row's text, adds one at the *bottom*, and that's the one that
-would turn green. (The `:key` itself stays on the server.) So:
+would open, or turn green. (The `:key` itself stays on the server.) So:
 
-- The `id` is the template's struct, the number of the animated element in it, and the key:
+- The `id` is the template's struct, the number of the element among those with either word, and the key:
   `home-page-1-42`. An `id` of the app's own is used instead, as a stream's rows do.
-- `:animate` on a `:for` without a `:key`, or on a `:for` or an `:if` within another `:for` without an
+- Either word on a `:for` without a `:key`, or on a `:for` or an `:if` within another `:for` without an
   `id`, is a build error, which says what to write.
 - **Key a row by what names it,** its primary key. Never by its place in the list: the first row is then
   always 0, and whatever comes to the top only "changes" it.
-- Two elements with the same `id` (one component used twice in a page, say) aren't animated, and the
+- Two elements with the same `id` (one component used twice in a page, say) neither move nor light up, and the
   browser's console says so. `LiveClient::html`, in tests, panics with the `id`.
 - A value needs none, unless an `:if` with the same tag comes before it. Then give it an `id`, or put
-  `:animate` on the `:if`.
+  `:highlight` on the `:if`.
 
-What isn't animated:
+What neither moves nor lights up:
 
-- the page's first render, though what changed while a page was reconnecting is. So a "Served by" line
-  is lit as its page moves to another node;
+- the page's first render, though what changed while a page was reconnecting does. So a "Served by" line
+  with `:highlight` is lit as its page moves to another node;
 - rows that come and go because the visitor followed a `<.patch>` link (the next page of results);
 - anything in a hidden tab.
 
 A row closes exactly as another opens, so a list that loses one as it gains one keeps its height, and what's
-below stays still. That needs the two times to be the same. In a table, have the borders collapse
+below stays still. In a table, have the borders collapse
 (`border-collapse: collapse`), and in a list with a `gap`, use a flex column: the space between a table's
 cells, or a grid's rows, comes and goes at once.
 
 A row that is going never holds up the page: it's taken away at once if anything more arrives, or the
-visitor clicks. For a visitor who asks for less motion (`prefers-reduced-motion`), what's new or
-changed is coloured, and nothing opens or folds. `:animate` can't go on a component's tag, a slot, an
-element with a `phx-remove` of its own, or (without a `:for` or an `:if`) one that has no text, such as
-`<input>`: each is a build error.
+visitor clicks. For a visitor who asks for less motion (`prefers-reduced-motion`), `:highlight` still
+colours, and `:animate` does nothing.
+
+Neither word can go on a component's tag or a slot. `:animate` can't go on an element with a `phx-remove` of
+its own, or one without a `:for` or an `:if`, as there's nothing to open or fold. `:highlight` can't go on one
+that never has text, such as `<input>`, unless it has a `:for` or an `:if`. Each is a build error, which says what to write.
 
 ### 6b. Telling pages to leave
 
@@ -887,7 +906,8 @@ starts an expression. One struct may derive both, for an email's two parts.
 | `<p class={expr}>` | an attribute; `false` or `None` leaves it out, `true` gives a bare one |
 | `<li :for={x <- @items} :key={x.id}>` | a list; a field is borrowed, so it is not moved |
 | `<p :if={cond}>` | a branch (with `:for`, it filters the entries) |
-| `<li :for={x <- @items} :key={x.id} :animate>`, `<span :animate>` | [shows what has changed](#6a2-showing-what-has-changed), for a moment |
+| `<li :for={x <- @items} :key={x.id} :animate>` | [a row that opens as it comes, and folds away as it goes](#6a2-showing-what-has-changed) |
+| `<b :highlight>{@count}</b>` | [lit for a moment as it changes](#6a2-showing-what-has-changed); on a row, as it comes and goes |
 | `<.card title={expr}>inner</.card>` | a component: a `Card` with that `title`, and its insides as `inner: Rendered`, rendered with its own template |
 | `<.table rows={@rows}><:col :let={row} label="Name">{&row.name}</:col></.table>` | a component given named blocks, or slots: see below |
 | `<.card title={expr} class="wide" data-id="7">`, `<div {@rest}>` | attributes that aren't fields go to a field `rest: Attrs`, if it has one, for its template to put where it likes |
@@ -1010,7 +1030,7 @@ haplak calls as it starts).
   against a port of the client's code. What needs a real browser (components, streams, commands,
   focus, portals and uploads elsewhere) is checked in Firefox and Chromium by
   `node tools/browser-lab/parts.mjs`, in haplak's repository, which drives the example `parts`. `:animate`
-  is checked in both by `node tools/browser-lab/animate.mjs`, beside it.
+  and `:highlight` are checked in both by `node tools/browser-lab/animate.mjs`, beside it.
 
 ## Files
 
@@ -1043,8 +1063,8 @@ haplak calls as it starts).
 | `src/pure/sockets.rs` | `SocketLimits` |
 | `src/pure/ready.rs` | what a node answers a page that asks whether to come |
 | `src/app.js`, `tests/js/` | the start script (probes, asking, moving, animating), and its tests under Node.js |
-| `src/view.css` | haplak-view's own styles: its notices, and `:animate` |
-| `src/pure/animate.rs` | the ids of animated rows: a key's part, and finding two the same |
+| `src/view.css` | haplak-view's own styles: its notices, `:animate` and `:highlight` |
+| `src/pure/animate.rs` | the ids of rows with `:animate` or `:highlight` (a key's part, and finding two the same), and an app's switches for both |
 | `src/live_view.rs` | `LiveView`, `LiveContext`, `Mailbox`, `Refusal` |
 | `src/server.rs` | `Live` and `LiveSession`: HTTP render, layouts, socket, navigation, scripts |
 | `src/testing.rs` | `LiveClient` and `http` (the `testing` feature) |

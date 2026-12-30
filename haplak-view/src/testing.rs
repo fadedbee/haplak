@@ -309,12 +309,12 @@ impl LiveClient {
         &self.tracked
     }
 
-    /// The view's HTML, as the browser has it. Panics if two elements with `:animate` have the same
-    /// id, as the browser couldn't tell them apart (a component drawn twice in the page, say).
+    /// The view's HTML, as the browser has it. Panics if two elements with `:animate` or
+    /// `:highlight` have the same id, as the browser couldn't tell them apart (a component drawn twice in the page, say).
     pub fn html(&self) -> String {
         let html = self.tree.to_html();
         if let Some(id) = crate::pure::animate::repeated_id(&html) {
-            panic!("two elements have the id {id:?}, so :animate can't tell them apart: give each an id of its own");
+            panic!("two elements have the id {id:?}, so :animate and :highlight can't tell them apart: give each an id of its own");
         }
         html
     }
