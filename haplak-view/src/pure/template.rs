@@ -14,6 +14,16 @@
 //!   labelled input with the form's value and the field's error.  Other
 //!   attributes go on the `<input>`.
 //! - `<.form_problem form={f}/>`: the problem with the whole form.
+//! - `<.inputs_for :let={line} form={f} name="lines">`: its block for each of a form's
+//!   [items](Form::items), whose inputs are `<.input form={line} name="quantity"/>`.
+//! - `<.async_result :let={dns} value={@dns}>`: its block once an
+//!   [`AsyncResult`](crate::AsyncResult) has loaded, `<:loading>` until then, and
+//!   `<:failed :let={why}>` if it couldn't be (the message, unless this says otherwise).
+//! - `<.live_component kind={QuickView} id="quick" assigns={@chosen}/>`: a stateful component
+//!   (see [`LiveComponent`](crate::LiveComponent)).
+//! - `<.focus_wrap id="dialog-box">`: keeps the Tab key within its block, for a dialog.
+//! - `<.portal id="menu-portal" target="body">`: puts its block
+//!   elsewhere in the page, out of the way of the styles of where it's written.
 //! - `<.flash_group flash={@flash}/>`: the flash messages, which clear when
 //!   clicked.
 //! - `<.live_file_input upload={&@photo}/>` and `<.live_img_preview entry={e}/>`:
@@ -24,7 +34,10 @@ use super::flash::Flash;
 use super::form::Form;
 use super::html::escape;
 use super::i18n::Lang;
+use super::js::Myself;
 use haplak_message::Message;
+use haplak_view_macros::Component;
+use super::html::Attrs;
 use super::rendered::{Dynamic, Rendered, Statics};
 
 pub trait Template {
@@ -39,17 +52,29 @@ pub trait Template {
 pub struct RenderContext<'a> {
     lang: &'a Lang,
     csrf_token: &'a str,
+    component: Option<u64>,
 }
 
 impl<'a> RenderContext<'a> {
     /// With no CSRF token, for a template rendered outside a page (in an
     /// email, or a test): a route refuses what its `<.form>`s post.
     pub fn new(lang: &'a Lang) -> Self {
-        RenderContext { lang, csrf_token: "" }
+        RenderContext { lang, csrf_token: "", component: None }
     }
 
     pub fn with_csrf_token(self, csrf_token: &'a str) -> Self {
         RenderContext { csrf_token, ..self }
+    }
+
+    /// As it is within a stateful component, by its number.
+    pub(crate) fn within(self, component: Option<u64>) -> Self {
+        RenderContext { component, ..self }
+    }
+
+    /// The stateful component whose template this is in: what `phx-target={@myself}` has its
+    /// events sent to. (In a page's own template, that's the page.)
+    pub fn myself(&self) -> Myself {
+        Myself(self.component)
     }
 
     pub fn lang(&self) -> &'a Lang {
@@ -179,7 +204,7 @@ impl Template for Input<'_> {
             S,
             vec![
                 label,
-                Dynamic::Text(escape(self.name)),
+                Dynamic::Text(escape(&self.form.input_name(self.name))),
                 Dynamic::Text(escape(self.form.value(self.name))),
                 Dynamic::Nested(self.attrs.clone()),
                 close,
@@ -190,6 +215,7 @@ impl Template for Input<'_> {
 }
 
 /// `<.form_problem form={f}/>`: the problem with the whole form, if any.
+#[derive(Component)]
 pub struct FormProblem<'a> {
     pub form: &'a Form,
 }
@@ -205,6 +231,7 @@ impl Template for FormProblem<'_> {
 
 /// `<.flash_group flash={@flash}/>`: the `info` and `error` flash, then any of another kind
 /// (whose class it is), each cleared when clicked (by the built-in `lv:clear-flash` event).
+#[derive(Component)]
 pub struct FlashGroup<'a> {
     pub flash: &'a Flash,
 }
@@ -220,6 +247,58 @@ impl Template for FlashGroup<'_> {
         let others = self.flash.others().rev().fold(nothing(), |after, (kind, m)| Dynamic::Nested(Rendered::new(OTHER, vec![text(kind), text(kind), text(&cx.lang().t(m)), after])));
         Rendered::new(S, vec![one(INFO, self.flash.info()), one(ERROR, self.flash.error()), others])
     }
+}
+
+/// `<.focus_wrap id="dialog-box" class="dialog">...</.focus_wrap>`: a `<div>` that keeps the
+/// keyboard's focus within it as the user tabs, as a dialog should.
+#[derive(Component)]
+pub struct FocusWrap<'a> {
+    pub id: &'a str,
+    pub rest: Attrs,
+    pub inner: Rendered,
+}
+
+impl Template for FocusWrap<'_> {
+    fn render(&self, _: &RenderContext) -> Rendered {
+        const S: &[&str] = &[
+            "<div id=\"",
+            "\" phx-hook=\"Phoenix.FocusWrap\"",
+            "><div id=\"",
+            "-start\" tabindex=\"0\" aria-hidden=\"true\"></div>",
+            "<div id=\"",
+            "-end\" tabindex=\"0\" aria-hidden=\"true\"></div></div>",
+        ];
+        let id = || Dynamic::Text(escape(self.id));
+        Rendered::new(S, vec![id(), self.rest.to_dynamic(), id(), Dynamic::Nested(self.inner.clone()), id()])
+    }
+}
+
+/// `<.portal id="menu-portal" target="body">...</.portal>`: its block (in a `<div>` with the id
+/// `menu-portal-content`) is moved by the browser into the element that `target` (a CSS selector)
+/// matches, where no style of what's around it here (`overflow: hidden`, say) can cut it off. Its
+/// events still come here.
+#[derive(Component)]
+pub struct Portal<'a> {
+    pub id: &'a str,
+    /// `body`, if not given.
+    #[prop(default = "body")]
+    pub target: &'a str,
+    pub inner: Rendered,
+}
+
+impl Template for Portal<'_> {
+    fn render(&self, _: &RenderContext) -> Rendered {
+        const S: &[&str] = &["<template id=\"", "\" data-phx-portal=\"", "\"><div id=\"", "-content\">", "</div></template>"];
+        let id = || Dynamic::Text(escape(self.id));
+        Rendered::new(S, vec![id(), Dynamic::Text(escape(self.target)), id(), Dynamic::Nested(self.inner.clone())])
+    }
+}
+
+/// What `<.async_result>` shows for what couldn't be loaded, without a `<:failed>` slot.
+#[doc(hidden)]
+pub fn failed(why: &Message, cx: &RenderContext) -> Rendered {
+    const S: &[&str] = &["<p class=\"error\" role=\"alert\">", "</p>"];
+    Rendered::new(S, vec![Dynamic::Text(escape(&cx.lang().t(why)))])
 }
 
 #[cfg(test)]

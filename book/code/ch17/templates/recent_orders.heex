@@ -1,0 +1,10 @@
+<h1>{t("app-recent-orders-heading")}</h1>
+<p class="muted">{t("app-recent-orders-help")}</p>
+<ul id="recent-orders" class="products" phx-update="stream">
+  <li :for={(id, order) <- @orders} id={id}>
+    <span>
+      {t("app-order-number", id = order.id.to_string(), at = order.placed_at)}
+    </span>
+    <span class="price">{Money::gbp(order.total_pence)}</span>
+  </li>
+</ul>

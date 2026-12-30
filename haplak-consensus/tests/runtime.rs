@@ -552,6 +552,83 @@ fn strangers_cannot_fill_the_peer_port() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A node that's stopped says so: the others stop counting it at once, not
+/// once it has been silent for a while, and count it again once it's back.
+#[test]
+fn a_stopped_node_says_goodbye() {
+    for encrypt in [false, true] {
+        let dir = temp_dir(&format!("goodbye-{encrypt}"));
+        let cfgs = configs(3, &dir, |_, c| {
+            c.encrypt = encrypt;
+            c.timing.heartbeat_ms = 10_000; // so silence would tell only after 25 s
+        });
+        let mut nodes: Vec<NodeHandle> = cfgs.iter().map(|c| haplak_consensus::spawn(c.clone()).expect("starts")).collect();
+        let peers = |n: &NodeHandle| n.status().snapshot().nodes.iter().map(|p| (p.functioning, p.stopped)).collect::<Vec<_>>();
+        const UP: (bool, bool) = (true, false);
+        const GONE: (bool, bool) = (false, true);
+        eventually(10, "all three hear each other", || nodes.iter().all(|n| peers(n) == [UP; 3]));
+        // More than datagrams carry, so TCP connections are open too.
+        nodes[2].submit_wait("x".repeat(100_000), Duration::from_secs(10)).expect("committed");
+
+        nodes.pop().unwrap().shutdown().unwrap();
+        eventually(2, "both know that node 2 has gone", || nodes.iter().all(|n| peers(n) == [UP, UP, GONE]));
+        assert!(nodes[0].status().snapshot().quorum());
+        assert_eq!(nodes[0].status().functioning(Duration::from_secs(60)), [true, true, false], "as the DNS asks");
+        nodes[0].submit_wait("two are enough", Duration::from_secs(10)).expect("committed");
+
+        nodes.push(haplak_consensus::spawn(cfgs[2].clone()).expect("starts again"));
+        eventually(10, "it's back", || nodes.iter().all(|n| peers(n) == [UP; 3]));
+
+        nodes.pop().unwrap().shutdown().unwrap();
+        nodes.pop().unwrap().shutdown().unwrap();
+        eventually(2, "node 0 knows that it's alone", || peers(&nodes[0]) == [UP, GONE, GONE]);
+        assert!(!nodes[0].status().snapshot().quorum());
+
+        // One that crashes says nothing.
+        nodes.push(haplak_consensus::spawn(cfgs[1].clone()).expect("starts again"));
+        eventually(10, "it's back", || peers(&nodes[0]) == [UP, UP, GONE]);
+        nodes.pop().unwrap().crash().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(peers(&nodes[0]), [UP, UP, GONE], "not noticed yet");
+        nodes.pop().unwrap().shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A connection from a peer's address whose first frame is large is closed
+/// before that frame is read.
+#[test]
+fn a_large_first_frame_is_refused() {
+    use haplak_consensus::pure::frame::{Framer, Stream, FIRST_FRAME_MAX};
+    use haplak_consensus::pure::msg::Msg;
+    use std::io::{Read, Write};
+    let dir = temp_dir("large-first");
+    let cfgs = configs(3, &dir, |_, _| {});
+    let node = haplak_consensus::spawn(cfgs[0].clone()).expect("starts");
+    let connect = || {
+        let s = std::net::TcpStream::connect(cfgs[0].addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(1_500))).unwrap();
+        s
+    };
+    let closed = |s: &mut std::net::TcpStream| match s.read(&mut [0u8; 16]) {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+    };
+    let large = (FIRST_FRAME_MAX as u32 + 1).to_be_bytes();
+    let mut s = connect();
+    s.write_all(&large).unwrap();
+    assert!(closed(&mut s), "refused from its length alone");
+    // After a small valid frame, a large one may follow.
+    let first = Framer::new(TEST_SECRET.as_bytes(), &cfgs[0].cluster, 1).seal(0, 1, Stream::Tcp, 0, Default::default(), &Msg::Status { len: 0, hello: false });
+    let mut s = connect();
+    s.write_all(&(first.len() as u32).to_be_bytes()).unwrap();
+    s.write_all(&first).unwrap();
+    s.write_all(&large).unwrap();
+    assert!(!closed(&mut s), "still open, waiting for the rest");
+    node.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A node that has something large to send on a new connection sends
 /// something small first, so that its peer can know who is connecting.
 #[test]

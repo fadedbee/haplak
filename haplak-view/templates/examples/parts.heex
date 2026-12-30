@@ -1,0 +1,48 @@
+<main>
+  <h1>Parts</h1>
+  <p id="menu-place">
+    <button id="menu-button" phx-click={js::toggle("#menu").toggle_attribute("aria-expanded", "true", "false", js::this())} aria-expanded="false">Menu</button>
+    <span id="menu" class="menu" hidden phx-click-away={js::hide("#menu")}>
+      <a href="#one">One</a>
+    </span>
+    <button id="open" phx-click={js::push_focus(js::this()).show("#dialog").focus_first("#dialog-box")}>Open</button>
+  </p>
+  <.portal id="dialog-portal" target="body">
+    <div id="dialog" hidden>
+      <.focus_wrap id="dialog-box" role="dialog" aria-label="A dialog">
+        <button id="count" phx-click="count">{@count}</button>
+        <button id="close" phx-click={js::hide("#dialog").pop_focus().push("closed")}>Close</button>
+      </.focus_wrap>
+    </div>
+  </.portal>
+  <p id="closed">{@closed}</p>
+  <p id="width">{&@width}</p>
+  <p id="report"><.async_result :let={text} value={@report}><:loading>Loading…</:loading>{text}</.async_result></p>
+  <button id="reload" phx-click="report">Again</button>
+  <p><.table rows={&@fruit} id="fruit" class="wide">
+    <:col :let={f} label="Name">{f.0}</:col>
+    <:col :let={f} label="Pence"><b>{f.1}</b></:col>
+  </.table></p>
+  <.live_component :for={name <- &@counters} :key={name} kind={Counter} id={name} assigns={name.to_string()}/>
+  <button id="swap" phx-click="swap">Swap</button>
+  <button id="drop" phx-click="drop">Drop</button>
+  <ul id="lines" phx-update="stream">
+    <li :for={(id, line) <- @lines} id={id}>{&line.1} <.live_component kind={Counter} id={&id} assigns={id.clone()}/> <button class="remove" phx-click="remove" phx-value-id={line.0}>×</button></li>
+  </ul>
+  <button id="add" phx-click="add">Add</button>
+  <button id="clear" phx-click="clear">Clear</button>
+  <form id="photo" phx-change="chosen" phx-submit="keep">
+    <.live_file_input upload={&@photo}/>
+    <i :for={e <- @photo.entries()}>{&e.meta.name} {e.progress}%</i>
+    <button>Keep</button>
+  </form>
+  <p id="kept">{&@kept}</p>
+  <p id="asker" phx-hook="Asker" phx-update="ignore"></p>
+  <form id="order" phx-change="order">
+    <.inputs_for :let={line} form={@order} name="lines">
+      <p><.input form={line} name="qty"/><button type="button" class="less" phx-click="less" phx-value-index={line.index()}>−</button></p>
+    </.inputs_for>
+    <button type="button" id="more" phx-click="more">More</button>
+  </form>
+  <p id="total">{@total}</p>
+</main>

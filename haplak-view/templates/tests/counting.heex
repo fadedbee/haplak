@@ -1,0 +1,6 @@
+<section id={format!("part-{}", @name)}>{&@name}: {@count}
+<button phx-click="inc" phx-target={@myself}></button><button phx-click="tell" phx-target={@myself}></button><button phx-click="slowly" phx-target={@myself}></button><button phx-click="photo" phx-target={@myself}></button><button phx-click="save" phx-target={@myself}></button>
+<.live_component :if={@count >= 3} kind={Counting} id={format!("in-{}", @name)} assigns={format!("in-{}", @name)}/>
+<.async_result :for={slow <- &@slow} :let={s} value={slow}>{s}</.async_result>
+<form :for={photo <- &@photo} phx-change="chosen" phx-target={@myself}><.live_file_input upload={photo}/><i :for={e <- photo.entries()}>{&e.meta.name} {e.progress}%</i></form>
+<p :if={!@saved.is_empty()}>saved {&@saved}</p><!-- end --></section>

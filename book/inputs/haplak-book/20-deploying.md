@@ -243,8 +243,8 @@ build's output.
 ## Delegating a Domain to Your Cluster
 
 The nodes serve the domain's DNS themselves. Each answers for `kettle-and-crumb.example`
-(and `www.`) with the addresses of the nodes it has heard from in the last 2.5 seconds, so
-browsers are sent only to nodes that are up: its own address first, then the others, nearest
+(and `www.`) with the addresses of the nodes it has heard from in the last 2.5 seconds, but
+for any that have said they're stopping, so browsers are sent only to nodes that are up: its own address first, then the others, nearest
 first (a later section says why). `node0.` to `node2.` name each node, up or not; `leader.`
 names the node currently leading the cluster, for operators; and any name under `live.` is
 answered as the shop's own, for live pages that move (below).
@@ -469,10 +469,10 @@ or if Haplak's own format has changed, which it may until Haplak 1.0.
 **What Haplak's version numbers promise.** From 1.0.0, the first release for production,
 they'll obey the rules of *semantic versioning*\index{semantic versioning}: only a new major
 version (1.0 to 2.0) may break an app. Until then, only the minor and patch numbers change. A new
-minor version (0.6 to 0.7) may break your code, configs and data, so read its section of
-Haplak's `CHANGELOG.md` before you upgrade. A new patch version (0.7.0 to 0.7.1) breaks
-nothing. Cargo knows this rule: `haplak = "0.7.0"` in `Cargo.toml` takes a newer patch, but
-never 0.8.
+minor version (0.7 to 0.8) may break your code, configs and data, so read its section of
+Haplak's `CHANGELOG.md` before you upgrade. A new patch version (0.8.0 to 0.8.1) breaks
+nothing. Cargo knows this rule: `haplak = "0.8.0"` in `Cargo.toml` takes a newer patch, but
+never 0.9.
 :::
 
 **The backup** is made on the first node to be upgraded, just before it is, since an export

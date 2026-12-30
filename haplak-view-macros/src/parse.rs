@@ -5,8 +5,12 @@
 //! - `<tag a="x" b={expr} c>` ... `</tag>`.  Void elements (`<input>`) take
 //!   no closing tag, and any element may be closed with `/>`.
 //! - `:if={cond}`, `:for={pattern <- iter}`, `:key={expr}` and
-//!   `:let={name = expr}` (binding `name` for the tag and its children) on a tag.
-//! - `<.name field={expr}>inner</.name>` calls a component.
+//!   `:let={name = expr}` (binding `name` for the tag and its children) on a tag, and `:animate`,
+//!   which has no value.
+//! - `<.name field={expr}>inner</.name>` calls a component, and `<:name :let={x} attr="y">`
+//!   directly within it is one of its slots.
+//! - `{expr}` in a tag puts an `Attrs`' attributes there.
+//! - `@myself` is the stateful component whose template it is, for `phx-target`.
 //! - No interpolation inside `<script>`, `<style>` or `<!-- comments -->`.
 
 pub struct Pos {
@@ -37,6 +41,11 @@ pub struct Element {
 }
 
 impl Element {
+    /// `<:name>`: a block for the component it's in.
+    pub fn is_slot(&self) -> bool {
+        self.name.starts_with(':')
+    }
+
     pub fn is_component(&self) -> bool {
         self.name.starts_with('.')
     }
@@ -47,12 +56,22 @@ impl Element {
             _ => None,
         })
     }
+
+    /// Whether it has `:animate`.
+    pub fn animated(&self) -> bool {
+        self.attrs.iter().any(|a| matches!(a, Attr::Static { name, .. } if name == ANIMATE))
+    }
 }
+
+/// The special attribute that has no value.
+pub const ANIMATE: &str = ":animate";
 
 pub enum Attr {
     /// `name="value"` (with its quotes, as written) or a bare `name`.
     Static { name: String, value: Option<String> },
     Dynamic { name: String, expr: String, pos: Pos },
+    /// `{expr}` alone: the attributes in an `Attrs`.
+    Spread { expr: String, pos: Pos },
 }
 
 const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
@@ -121,7 +140,7 @@ impl<'a> Parser<'a> {
                     Some((p, _)) => return self.err(at, format!("</{name}> closes <{p}>")),
                     None => return self.err(at, format!("</{name}> has no opening tag")),
                 }
-            } else if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '.') {
+            } else if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '.' || c == ':') {
                 flush(&mut text, &mut nodes);
                 nodes.push(Node::Element(self.element()?));
             } else if rest.starts_with('{') {
@@ -192,6 +211,9 @@ impl<'a> Parser<'a> {
         if name == "." {
             return self.err(at, "a component needs a name: <.name>");
         }
+        if name == ":" {
+            return self.err(at, "a slot needs a name: <:name>");
+        }
         let mut attrs = Vec::new();
         let self_closed = loop {
             self.skip_space();
@@ -230,7 +252,9 @@ impl<'a> Parser<'a> {
     fn attr(&mut self, tag: &str) -> Result<Attr, String> {
         let at = self.i;
         if self.rest().starts_with('{') {
-            return self.err(at, format!("<{tag}>: attributes from an expression ({{...}} without a name) are not supported"));
+            let pos = self.pos();
+            let expr = self.braced()?;
+            return Ok(Attr::Spread { expr, pos });
         }
         let len = self.rest().find(|c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/' | '"' | '\'' | '{')).unwrap_or(self.rest().len());
         if len == 0 {
@@ -239,8 +263,11 @@ impl<'a> Parser<'a> {
         let name = self.rest()[..len].to_string();
         self.i += len;
         self.skip_space();
+        if name == ANIMATE && self.rest().starts_with('=') {
+            return self.err(at, "`:animate` has no value: colours, times and effects are set in the app's stylesheet (--haplak-added, say)");
+        }
         if !self.rest().starts_with('=') {
-            if name.starts_with(':') {
+            if name.starts_with(':') && name != ANIMATE {
                 return self.err(at, format!("{name} needs a value: {name}={{...}}"));
             }
             return Ok(Attr::Static { name, value: None });
@@ -276,7 +303,7 @@ fn flush(text: &mut String, nodes: &mut Vec<Node>) {
     }
 }
 
-/// `@name` → `self.name`, outside string literals.
+/// `@name` → `self.name`, outside string literals, but `@myself` → `cx.myself()`.
 pub fn assigns(expr: &str) -> String {
     let mut out = String::with_capacity(expr.len() + 8);
     let mut chars = expr.chars().peekable();
@@ -297,6 +324,13 @@ pub fn assigns(expr: &str) -> String {
                 }
             }
             '@' if !prev.is_some_and(|p| p.is_alphanumeric() || p == '_') && chars.peek().is_some_and(|n| n.is_alphabetic() || *n == '_') => {
+                let word: String = chars.clone().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if word == "myself" {
+                    out.push_str("cx.myself()");
+                    chars.nth(word.len() - 1);
+                    prev = Some('y');
+                    continue;
+                }
                 out.push_str("self.");
             }
             c => out.push(c),
@@ -378,11 +412,13 @@ mod tests {
         assert_eq!(err("{x"), "1:1: an unclosed {");
         assert_eq!(err("<p :if>"), "1:4: :if needs a value: :if={...}");
         assert_eq!(err("</p>"), "1:1: </p> has no opening tag");
+        assert_eq!(err("<.table><: a></.table>"), "1:9: a slot needs a name: <:name>");
     }
 
     #[test]
     fn assigns_become_fields_outside_strings() {
         assert_eq!(assigns("@a.b + f(@c) + \"@d\" + x@e"), "self.a.b + f(self.c) + \"@d\" + x@e");
+        assert_eq!(assigns("push(\"x\").target(@myself), @myself_too"), "push(\"x\").target(cx.myself()), self.myself_too");
         assert_eq!(split_for(" (k, v) <- @map.iter() "), Some((" (k, v) ", " @map.iter() ")));
         assert_eq!(split_for("x <- f(a <- b)"), Some(("x ", " f(a <- b)")));
         assert_eq!(split_for("x in y"), None);

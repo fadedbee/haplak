@@ -1,0 +1,8 @@
+<main>
+<.live_component :for={name <- &@names} :key={name} kind={Counting} id={name.split(':').next().unwrap_or_default()} assigns={name.clone()}/>
+<p id="heard">{&@heard}<!-- end --></p><p id="width">{&@width}<!-- end --></p>
+<ul :if={@listing} id="items" phx-update="stream"><li :for={(id, i) <- @items} id={id}>{&i.1}</li><!-- end --></ul>
+<div id="counters" phx-update="stream"><div :for={(id, name) <- @counters} id={id}><.live_component kind={Counting} id={&name} assigns={String::clone(&name)}/></div></div>
+<p id="report"><.async_result :let={n} value={@report}><:loading>loading</:loading>report {n}</.async_result></p>
+<p>{&@done}</p>
+</main>

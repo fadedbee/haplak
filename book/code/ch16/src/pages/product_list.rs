@@ -2,6 +2,7 @@
 //! time the visitor asks, with how many are left to buy, kept up to date as
 //! products and baskets change on any node.
 
+use super::quick_view::QuickView;
 use super::unavailable;
 use crate::App;
 use crate::admin::is_admin;

@@ -27,7 +27,10 @@ use crate::pure::route::{Pattern, path_and_query};
 use crate::pure::token::{DEFAULT_MAX_AGE_SECS, Signer};
 use crate::pure::upload::{decode_binary, EntryMeta, EntryState};
 use crate::pure::i18n::{I18n, Lang};
-use crate::upload::{UploadChanged, UploadRef, UploadWriter, io_problem};
+use crate::component::{Happened, Placed};
+use crate::loading::{Loaded, TaskLetter};
+use crate::stream::Sent;
+use crate::upload::{Goes, UploadChanged, UploadRef, UploadWriter, io_problem};
 use haplak_config::{Counted, Network, Open, Seldom, TcpLimits};
 use haplak_message::Message;
 use crate::live_view::{AnyView, Factory, Letter, LiveContext, LiveView, Mailbox, Nav, Refusal, Session, ViewFactory};
@@ -82,30 +85,11 @@ const APP_JS: &str = include_str!("app.js");
 /// the site. An app's stylesheet may restyle `.haplak-reconnecting`, `.haplak-updated`, the notice
 /// that changes can't be saved, `.haplak-limited` ([`LIMITED_CLASS`]), and the one that a click or
 /// a form is still waiting for its answer, `.haplak-waiting` ([`WAITING_CLASS`]).
-const VIEW_CSS: &str = "\
-.haplak-reconnecting, .haplak-updated, .haplak-limited, .haplak-waiting {
-  display: none; position: fixed; z-index: 2147483647; inset-block-start: 0.75rem; inset-inline: 0;
-  margin-inline: auto; width: max-content; max-width: calc(100% - 2rem); box-sizing: border-box;
-  padding: 0.4rem 0.9rem; border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
-  font: 0.9rem/1.3 system-ui, sans-serif; color: #fff; background: #333;
-}
-.haplak-reconnecting, .haplak-waiting { inset-block: 0; margin-block: auto; height: max-content; pointer-events: none; }
-:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error + .haplak-reconnecting { display: block; animation: haplak-reconnecting 0.2s 2s both; }
-:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by { position: relative; visibility: hidden; }
-:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by::after {
-  content: var(--haplak-reconnecting); visibility: visible; white-space: nowrap;
-  position: absolute; inset-block-start: 0; inset-inline-start: 0;
-}
-[data-phx-main]:not(.phx-client-error):has(.phx-click-loading, .phx-submit-loading) ~ .haplak-waiting { display: block; animation: haplak-reconnecting 0.2s 1s both; }
-@keyframes haplak-reconnecting { from { opacity: 0; } to { opacity: 1; } }
-.haplak-updated:not([hidden]), .haplak-limited:not([hidden]) { display: block; }
-.haplak-limited { pointer-events: none; }
-.haplak-updated:not([hidden]) + .haplak-limited { inset-block-start: 3.25rem; }
-.haplak-updated button {
-  margin-inline-start: 0.6rem; padding: 0.1rem 0.7rem; border: 0; border-radius: 999px;
-  font: inherit; color: #333; background: #fff; cursor: pointer;
-}
-";
+///
+/// The rest is for `:animate`: `app.js` marks what came, changed or went `data-haplak-now`. An app
+/// sets the custom properties in its own stylesheet, wherever it likes, so their defaults are
+/// written where they're used, and not on `:root`.
+const VIEW_CSS: &str = include_str!("view.css");
 
 /// The class of the notice put after every live page's container, saying (in the viewer's
 /// language) that the page is reconnecting. Without it, a page whose node has stopped looks
@@ -636,6 +620,7 @@ struct Conn {
     /// Why it came back after its page lost a socket, at which name, and in how many attempts,
     /// as the page says (`pure::figures`).
     came_back: Option<(figures::Why, By, u64)>,
+    user_agent: Option<String>,
 }
 
 /// The client's address, for connect info: serve the router with
@@ -685,6 +670,10 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     crate::pure::cookie::find(headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()), name)
 }
 
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    headers.get(header::USER_AGENT)?.to_str().ok().map(str::to_string)
+}
+
 fn location(path: &str, query: &str) -> String {
     if query.is_empty() { path.to_string() } else { format!("{path}?{query}") }
 }
@@ -714,6 +703,8 @@ struct Process<S: Send + Sync + 'static> {
     view: Box<dyn AnyView<S>>,
     layout: Option<AppLayout<S>>,
     ctx: LiveContext<S>,
+    placed: Placed<S>,
+    /// The page as the client has it (less its streams' entries).
     rendered: Rendered,
     sent_title: Option<String>,
     /// Dropped with the process, which tells its mailboxes it has gone.
@@ -721,17 +712,26 @@ struct Process<S: Send + Sync + 'static> {
 }
 
 impl<S: Send + Sync + 'static> Process<S> {
-    /// Renders again: what changed, with the title if that changed too.
-    fn diff(&mut self) -> Option<Value> {
-        let new = render(self.view.as_ref(), self.layout.as_ref(), &self.ctx);
+    /// What changed, with the title if that changed too.
+    fn diff(&mut self, new: Rendered) -> Option<Value> {
         let mut d = rendered::diff(&self.rendered, &new);
+        if let Some(d) = &mut d {
+            rendered::share_statics(d);
+        }
         self.rendered = new;
+        self.rendered.forget_streams().iter().for_each(Sent::tell);
+        if let Some(c) = self.placed.diff() {
+            d.get_or_insert_with(|| json!({}))["c"] = c;
+        }
         if self.ctx.title != self.sent_title {
             self.sent_title = self.ctx.title.clone();
             d.get_or_insert_with(|| json!({}))["t"] = json!(self.sent_title.clone().unwrap_or_default());
         }
         if let Some(events) = events_json(&mut self.ctx) {
             d.get_or_insert_with(|| json!({}))["e"] = events;
+        }
+        if let Some(reply) = self.ctx.reply.take() {
+            d.get_or_insert_with(|| json!({}))["r"] = reply;
         }
         d
     }
@@ -750,6 +750,40 @@ fn render<S: Send + Sync + 'static>(view: &dyn AnyView<S>, layout: Option<&AppLa
         Some(l) => l(ctx, inner),
         None => inner,
     }
+}
+
+/// Renders the page with its components, once the view has heard what they've sent it. Either may
+/// ask to go elsewhere, which stops it: `None`.
+async fn draw<S: Send + Sync + 'static>(view: &mut dyn AnyView<S>, layout: Option<&AppLayout<S>>, ctx: &mut LiveContext<S>, placed: &mut Placed<S>) -> Option<Rendered> {
+    for _ in 0..MAX_PATCHES {
+        for message in ctx.take_page_messages() {
+            view.handle_info(ctx, message).await;
+        }
+        if ctx.nav.is_some() {
+            return None;
+        }
+        let drawn = draw_once(view, layout, ctx, placed).await;
+        if ctx.nav.is_none() && ctx.for_page.get_mut().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return Some(drawn);
+        }
+    }
+    if ctx.nav.is_some() {
+        return None;
+    }
+    // A component sends something each time the page changes, and the page changes: the rest waits.
+    Some(draw_once(view, layout, ctx, placed).await)
+}
+
+async fn draw_once<S: Send + Sync + 'static>(view: &mut dyn AnyView<S>, layout: Option<&AppLayout<S>>, ctx: &mut LiveContext<S>, placed: &mut Placed<S>) -> Rendered {
+    let mut r = render(view, layout, ctx);
+    placed.place(&mut r, ctx).await;
+    r
+}
+
+/// How a file that may be sent is to be.
+enum Made {
+    Writer(Box<dyn crate::upload::UploadWriter>),
+    Elsewhere(crate::pure::external::External),
 }
 
 /// Where a callback asked to go, as the client expects it in a reply or push.
@@ -872,6 +906,8 @@ impl<S: Send + Sync + 'static> Live<S> {
         ctx.connections = self.pages.counter().clone();
         ctx.client = client;
         ctx.host = host_of(&headers);
+        ctx.user_agent = user_agent(&headers);
+        ctx.reporter = Some(self.reporter.clone());
         if let Some(h) = &ls.on_mount
             && let Err(r) = h(&mut ctx).await
         {
@@ -882,10 +918,12 @@ impl<S: Send + Sync + 'static> Live<S> {
             Err(r) => return self.refused(r, &ctx.flash, &ctx.lang),
         };
         view.handle_params(&mut ctx, &params).await;
+        let mut placed = Placed::default();
+        let drawn = draw(view.as_mut(), ls.layout.as_ref(), &mut ctx, &mut placed).await;
         if let Some(nav) = ctx.nav.take() {
             return self.see_other(&nav.into_url(), &ctx.flash);
         }
-        let html = render(view.as_ref(), ls.layout.as_ref(), &ctx).to_html();
+        let html = drawn.map(|r| placed.html(&r)).unwrap_or_default();
         let t = now();
         let id = random_id();
         // The token records the session it was drawn with, so that a socket moving to another
@@ -1020,7 +1058,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         let came_back = figures::came_back(q.get(figures::MOVED_PARAM), q.get(figures::TRIES_PARAM))
             .map(|(why, tries)| (why, By::of(self.pages.rehome(), moved, text(header::HOST).unwrap_or("")), tries));
         let host = if moved { origin.map(str::to_string) } else { host_of(&headers) };
-        let conn = Conn { session, client, lang, host, moved, came_back };
+        let conn = Conn { session, client, lang, host, moved, came_back, user_agent: user_agent(&headers) };
         // A browser that offered protocols drops a socket whose answer chooses none.
         let up = if rehome::offers_protocol(protocols) { up.protocols([rehome::PROTOCOL]) } else { up };
         let largest = self.socket_limits.message_bytes;
@@ -1040,12 +1078,15 @@ impl<S: Send + Sync + 'static> Live<S> {
                 .came_back(why, by, tries);
         }
         // Told to leave, the page is sent why, at its moment in the spread, and the socket closed,
-        // unless the node only can't serve: then the page leaves once it finds a node that can.
+        // unless the node only can't serve: then the page is told at once, to say so, and leaves
+        // once it finds a node that can, for which it starts looking at that moment.
         let mut page = self.pages.opened(&conn.session);
         let number = page.number;
         let mut told = *page.leave.borrow_and_update();
         let mut said = None;
-        let at = tokio::time::sleep(leave::delay(number, leave::SPREAD));
+        let moment = leave::delay(number, leave::SPREAD);
+        let tell_after = |told| if told == Some(Leave::CannotServe) { std::time::Duration::ZERO } else { moment };
+        let at = tokio::time::sleep(tell_after(told));
         tokio::pin!(at);
         // Once its session has ended (`OpenPages::close_where`), the page does nothing more, and
         // its socket closes at `closing`.
@@ -1158,12 +1199,13 @@ impl<S: Send + Sync + 'static> Live<S> {
                 }
                 Ok(()) = page.leave.changed() => {
                     told = *page.leave.borrow_and_update();
-                    at.as_mut().reset(tokio::time::Instant::now() + leave::delay(number, leave::SPREAD));
+                    at.as_mut().reset(tokio::time::Instant::now() + tell_after(told));
                     if told.is_none() && said.take().is_some() { vec![leave::stay_message()] } else { Vec::new() }
                 }
                 () = &mut at, if told.is_some() && told != said => {
                     let why = told.expect("checked by the branch");
-                    self.queue(&out, WsMessage::Text(leave::message_with(why, &self.pages.go()).into()));
+                    let wait = (why == Leave::CannotServe).then_some(moment);
+                    self.queue(&out, WsMessage::Text(leave::message_with(why, &self.pages.go(), wait).into()));
                     if why == Leave::Stopping {
                         self.queue(&out, WsMessage::Close(None));
                         break;
@@ -1274,17 +1316,20 @@ impl<S: Send + Sync + 'static> Live<S> {
     /// its `lvu:` channel.  If any may not, none are (as Phoenix does).
     async fn preflight(&self, p: &mut Process<S>, inflight: &mut InFlights, topic: &str, payload: &Value) -> Value {
         let upload_ref = payload["ref"].as_str().unwrap_or("");
-        let Some(u) = p.ctx.upload_by_ref(upload_ref) else {
+        let Some((at, u)) = p.ctx.upload_by_ref(upload_ref) else {
             return json!({"ref": upload_ref, "error": [[upload_ref, "no such upload"]], "entries": {}});
         };
         let metas: Vec<EntryMeta> = payload["entries"].as_array().into_iter().flatten().filter_map(EntryMeta::from_json).collect();
         let (ok, mut errors) = u.lock().upload.preflight(&metas);
-        let maker = u.lock().maker.clone();
+        let goes = u.lock().goes.clone();
         let mut made = Vec::new();
         for m in ok {
-            let maker = maker.clone();
-            let meta = m.clone();
-            match tokio::task::spawn_blocking(move || maker.make(&meta)).await.unwrap_or_else(|_| Err(io_problem("the writer failed"))) {
+            let (goes, meta) = (goes.clone(), m.clone());
+            let make = move || match goes {
+                Goes::Here(maker) => maker.make(&meta).map(Made::Writer),
+                Goes::Elsewhere(start) => start(&meta).map(Made::Elsewhere),
+            };
+            match tokio::task::spawn_blocking(make).await.unwrap_or_else(|_| Err(io_problem("the writer failed"))) {
                 Ok(w) => made.push((m, w)),
                 Err(why) => {
                     if let Some(e) = u.lock().upload.entry_mut(&m.entry_ref) {
@@ -1303,12 +1348,22 @@ impl<S: Send + Sync + 'static> Live<S> {
                     e.state = EntryState::Chosen;
                     e.preflighted = false;
                 }
-                tokio::task::spawn_blocking(move || w.abort());
+                if let Made::Writer(w) = w {
+                    tokio::task::spawn_blocking(move || w.abort());
+                }
             }
             json!({"ref": upload_ref, "error": errors.iter().map(|(r, why)| json!([r, why.key])).collect::<Vec<_>>(), "entries": {}})
         } else {
             let mut tokens = Map::new();
             for (m, w) in made {
+                let w = match w {
+                    Made::Writer(w) => w,
+                    Made::Elsewhere(e) => {
+                        tokens.insert(m.entry_ref.clone(), e.to_json());
+                        u.lock().results.insert(m.entry_ref.clone(), Box::new(e));
+                        continue;
+                    }
+                };
                 let token = self.signer.sign("upload", &json!({"t": topic, "e": m.entry_ref}), now());
                 tokens.insert(m.entry_ref.clone(), json!(token));
                 let key = format!("lvu:{}", m.entry_ref);
@@ -1317,11 +1372,12 @@ impl<S: Send + Sync + 'static> Live<S> {
                 }
                 inflight.insert(
                     key,
-                    InFlight { view: topic.into(), upload: u.clone(), entry_ref: m.entry_ref.clone(), writer: Some(w), received: 0, size: m.size, max, joined: false, mailbox: p.ctx.mailbox() },
+                    InFlight { view: topic.into(), upload: u.clone(), entry_ref: m.entry_ref.clone(), writer: Some(w), received: 0, size: m.size, max, joined: false, mailbox: p.ctx.mailbox().map(|m| Mailbox { at, ..m }) },
                 );
             }
             json!({"ref": upload_ref, "config": u.lock().upload.config_json(), "entries": tokens})
         };
+        at.iter().for_each(|n| p.placed.changed(*n));
         let (diff, going) = self.settle(p).await;
         if let (Value::Object(r), Value::Object(b)) = (&mut resp, reply_body(diff, going)) {
             r.extend(b);
@@ -1367,8 +1423,17 @@ impl<S: Send + Sync + 'static> Live<S> {
                 };
                 let pl = &msg.payload;
                 let entry_ref = pl["entry_ref"].as_str().unwrap_or("");
-                if let Some(u) = p.ctx.upload_by_ref(pl["ref"].as_str().unwrap_or("")) {
-                    let reached = u.lock().upload.progress(entry_ref, &pl["progress"]);
+                if let Some((at, u)) = p.ctx.upload_by_ref(pl["ref"].as_str().unwrap_or("")) {
+                    at.iter().for_each(|n| p.placed.changed(*n));
+                    let reached = {
+                        let mut g = u.lock();
+                        let reached = g.upload.progress(entry_ref, &pl["progress"]);
+                        // One that goes elsewhere has nothing more to store here.
+                        if matches!(g.goes, Goes::Elsewhere(_)) && let Some(e) = g.upload.entry_mut(entry_ref).filter(|e| e.state == EntryState::Storing) {
+                            e.state = EntryState::Stored;
+                        }
+                        reached
+                    };
                     let key = format!("lvu:{entry_ref}");
                     if pl["progress"].get("error").is_some() {
                         if let Some(mut f) = inflight.remove(&key) {
@@ -1390,7 +1455,8 @@ impl<S: Send + Sync + 'static> Live<S> {
                 // The files chosen in each upload, as a change event says.
                 if let Some(uploads) = pl["uploads"].as_object() {
                     for (upload_ref, entries) in uploads {
-                        if let Some(u) = p.ctx.upload_by_ref(upload_ref) {
+                        if let Some((at, u)) = p.ctx.upload_by_ref(upload_ref) {
+                            at.iter().for_each(|n| p.placed.changed(*n));
                             let metas: Vec<EntryMeta> = entries.as_array().into_iter().flatten().filter_map(EntryMeta::from_json).collect();
                             u.lock().upload.sync(&metas);
                         }
@@ -1412,6 +1478,9 @@ impl<S: Send + Sync + 'static> Live<S> {
                     && p.ctx.rate_limited(&format!("session:{}", self.sessions[p.session].name), &rates)
                 {
                     // Over the session's limit: dropped, with the flash saying so.
+                } else if let Some(number) = pl["cid"].as_u64() {
+                    // For a component: nothing, if it has just gone.
+                    p.placed.tell(&mut p.ctx, number, Happened::Event(event, &params)).await;
                 } else {
                     p.view.handle_event(&mut p.ctx, event, &params).await;
                 }
@@ -1439,6 +1508,20 @@ impl<S: Send + Sync + 'static> Live<S> {
                     }
                     false => vec![msg.reply(true, json!({"link_redirect": true}))],
                 }
+            }
+            // Components have gone from the page: first the client asks, as the page may be about
+            // to show them again, then it says which have.
+            "cids_will_destroy" | "cids_destroyed" => {
+                let Some(p) = procs.get_mut(&msg.topic) else {
+                    return vec![msg.reply(false, json!({"reason": "unmatched topic"}))];
+                };
+                let numbers: Vec<u64> = msg.payload["cids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                if msg.event == "cids_will_destroy" {
+                    p.placed.will_go(&numbers);
+                    return vec![msg.reply(true, json!({}))];
+                }
+                let gone = p.placed.gone(&numbers, &p.rendered, &mut p.ctx);
+                vec![msg.reply(true, json!({"cids": gone}))]
             }
             _ => vec![msg.reply(true, json!({}))],
         }
@@ -1468,7 +1551,9 @@ impl<S: Send + Sync + 'static> Live<S> {
         // The client goes only to the last place, from where it was, so what it does with its
         // history is as the first asked.
         let mut kind = None;
+        let mut drawn = None;
         for _ in 0..MAX_PATCHES {
+            drawn = draw(p.view.as_mut(), p.layout.as_ref(), &mut p.ctx, &mut p.placed).await;
             let Some(nav) = p.ctx.nav.take() else { break };
             let kind = *kind.get_or_insert(nav.kind());
             match nav {
@@ -1486,8 +1571,13 @@ impl<S: Send + Sync + 'static> Live<S> {
                 }
             }
         }
+        let drawn = match drawn {
+            Some(r) => r,
+            // Going elsewhere: as it is now.
+            None => draw_once(p.view.as_mut(), p.layout.as_ref(), &mut p.ctx, &mut p.placed).await,
+        };
         p.ctx.nav = None;
-        (p.diff(), going)
+        (p.diff(drawn), going)
     }
 
     async fn join(&self, procs: &mut HashMap<String, Process<S>>, conn: &Conn, tx: &mpsc::UnboundedSender<Letter>, generation: &mut u64, msg: &ChanMsg) -> Vec<String> {
@@ -1516,7 +1606,7 @@ impl<S: Send + Sync + 'static> Live<S> {
         procs.remove(&msg.topic);
         *generation += 1;
         let (alive, alive_rx) = watch::channel(());
-        let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, tx: tx.clone(), alive: alive_rx };
+        let mailbox = Mailbox { topic: msg.topic.clone(), generation: *generation, at: None, tx: tx.clone(), alive: alive_rx };
         let flash = self.verify_flash(pl["flash"].as_str());
         let mut ctx = LiveContext::new(self.state.clone(), conn.session.clone(), location(path, query), flash, conn.lang.clone(), Some(mailbox));
         ctx.action = ls.routes[ri].action;
@@ -1524,6 +1614,11 @@ impl<S: Send + Sync + 'static> Live<S> {
         ctx.connections = self.pages.counter().clone();
         ctx.client = conn.client;
         ctx.host = conn.host.clone();
+        ctx.user_agent = conn.user_agent.clone();
+        // The client's own are marked with a `_`.
+        ctx.connect_params.extend_json(&pl["params"]);
+        ctx.connect_params.0.retain(|k, _| !k.starts_with('_'));
+        ctx.reporter = Some(self.reporter.clone());
         ctx.limits = Some(self.limits.clone());
         ctx.who = crate::pure::rate::Who::of((self.who)(&conn.session), conn.client.map(|a| a.ip()));
         let join_refused = |r: Refusal| match r {
@@ -1545,13 +1640,20 @@ impl<S: Send + Sync + 'static> Live<S> {
             Err(r) => return join_refused(r),
         };
         view.handle_params(&mut ctx, &params).await;
+        let mut placed = Placed::default();
+        let drawn = draw(view.as_mut(), ls.layout.as_ref(), &mut ctx, &mut placed).await;
         if let Some(nav) = ctx.nav.take() {
             let how = if matches!(nav, Nav::Redirect(_)) { "redirect" } else { "live_redirect" };
             let kind = nav.kind();
             return refuse(json!({how: nav_json(&nav.into_url(), kind, self.flash_token(&ctx.flash))}));
         }
-        let rendered = render(view.as_ref(), ls.layout.as_ref(), &ctx);
+        let mut rendered = drawn.expect("drawn, as it isn't going elsewhere");
         let mut json = rendered.to_json();
+        rendered::share_statics(&mut json);
+        rendered.forget_streams().iter().for_each(Sent::tell);
+        if let Some(c) = placed.diff() {
+            json["c"] = c;
+        }
         if let Some(t) = &ctx.title {
             json["t"] = json!(t);
         }
@@ -1577,6 +1679,7 @@ impl<S: Send + Sync + 'static> Live<S> {
                 view,
                 layout: ls.layout.clone(),
                 ctx,
+                placed,
                 rendered,
                 sent_title,
                 _alive: alive,
@@ -1590,7 +1693,19 @@ impl<S: Send + Sync + 'static> Live<S> {
         let Some(p) = procs.get_mut(&letter.topic).filter(|p| p.generation == letter.generation) else {
             return Vec::new();
         };
-        p.view.handle_info(&mut p.ctx, letter.message).await;
+        let (at, message) = (letter.at, letter.message);
+        let message = match message.downcast::<TaskLetter>() {
+            Ok(done) if !p.ctx.tasks.finished(at, &done) => return Vec::new(),
+            Ok(done) => done.message,
+            Err(other) => other,
+        };
+        match at {
+            Some(n) if !p.placed.has(n) => return Vec::new(),
+            Some(n) if message.is::<Loaded>() => p.placed.changed(n),
+            Some(n) => p.placed.tell(&mut p.ctx, n, Happened::Info(message)).await,
+            None if message.is::<Loaded>() => {}
+            None => p.view.handle_info(&mut p.ctx, message).await,
+        }
         let (diff, going) = self.settle(p).await;
         let (jr, topic) = (p.join_ref.as_deref(), letter.topic.as_str());
         let mut out = Vec::new();

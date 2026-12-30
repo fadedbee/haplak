@@ -38,7 +38,7 @@ use crate::pure::snapshot::{hash_messages, Chunk, Receiving, SNAPSHOT_PIECE};
 use crate::snapshots::{SnapshotSource, Snapshots, Want};
 use crate::pure::dedupe::{flags, Dup};
 use crate::pure::digest::{Digest, Digests, Verdict};
-use crate::pure::frame::Stream;
+use crate::pure::frame::{Stream, FIRST_FRAME_MAX};
 use crate::pure::link::{Inbound, Link, LinkParams, Out};
 use crate::pure::msg::{Msg, Wire};
 use crate::pure::node::{preview, NodeCore, Note, Output, Submitted};
@@ -105,6 +105,9 @@ const MAX_CLIENT_CONNS: usize = 1024;
 /// A peer-port connection that has not delivered a valid frame this long
 /// after it opened is closed: real peers connect only to send one.
 const PEER_FIRST_FRAME: Duration = Duration::from_secs(5);
+/// A stopping node says goodbye this many times, this far apart, as a datagram may be lost.
+const GOODBYES: usize = 3;
+const GOODBYE_GAP: Duration = Duration::from_millis(10);
 
 /// Inbound peer connections open at once: each peer normally keeps one, so
 /// this leaves room for reconnections.  Strangers are turned away before they
@@ -170,6 +173,8 @@ struct Shared {
     start: Instant,
     /// When a message last arrived from each peer (`NEVER`: not yet).
     heard: Vec<AtomicU64>,
+    /// Whether each peer has said that it was stopping ([`PeerStatus::stopped`]).
+    stopped: Vec<AtomicBool>,
     /// The smoothed round trip to each peer, in µs (`NEVER`: not measured).
     rtt_us: Vec<AtomicU64>,
     /// The lowest round trip to each peer in the last minute, in µs (`NEVER`: none).
@@ -252,6 +257,8 @@ enum Event {
     ReadIndex(Sender<Result<Slot, String>>),
     SetTxt { records: Vec<TxtRecord>, reply: Sender<Result<u64, String>> },
     Shutdown,
+    /// Stop, without a goodbye ([`NodeHandle::crash`]).
+    Crash,
 }
 
 /// A running node.  Dropping the handle does not stop the node; call [`NodeHandle::shutdown`].
@@ -565,7 +572,17 @@ impl NodeHandle {
     /// whose database others still hold (`haplak::Running::stop`). Once it returns, the node
     /// votes for nothing more. Its DNS server, if any, stops when the handle is dropped.
     pub fn stop(&self) -> io::Result<()> {
-        self.send(Event::Shutdown);
+        self.end(Event::Shutdown)
+    }
+
+    /// Stops the node as a crash would, as far as the others can tell: it says no goodbye, so
+    /// they find out from its silence.  For tests.
+    pub fn crash(&self) -> io::Result<()> {
+        self.end(Event::Crash)
+    }
+
+    fn end(&self, how: Event) -> io::Result<()> {
+        self.send(how);
         let asked = Instant::now();
         while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
             if asked.elapsed() > Duration::from_secs(10) {
@@ -741,8 +758,11 @@ pub struct PeerStatus {
     /// How long ago a message last arrived from it (always 0 for the node
     /// itself); `None`: not since this node started.
     pub last_heard_ms: Option<u64>,
-    /// Heard from within `alive_ms` (the node itself always is).
+    /// Heard from within `alive_ms`, and not `stopped` (the node itself always is functioning).
     pub functioning: bool,
+    /// It said that it was stopping (as a node does when it's stopped, but not when it's
+    /// killed), and hasn't been heard from since it started again.
+    pub stopped: bool,
     /// The smoothed round trip to it, in µs, measured from the timestamps
     /// every frame carries (see [`crate::pure::rtt`]); `None`: not yet
     /// measured, or the node itself.
@@ -830,19 +850,22 @@ impl NodeStatus {
     pub fn snapshot(&self) -> Status {
         let s = &self.status;
         let heard = self.last_heard();
+        let stopped = self.stopped();
         let alive = Duration::from_millis(s.alive_ms);
         let read = |v: &[AtomicU64], i: usize| v.get(i).map(|a| a.load(Ordering::SeqCst)).filter(|&x| x != NEVER);
         let nodes = s
             .peers
             .iter()
             .zip(&heard)
+            .zip(&stopped)
             .enumerate()
-            .map(|(i, (p, h))| PeerStatus {
+            .map(|(i, ((p, h), &stopped))| PeerStatus {
                 id: p.id,
                 name: p.name.clone(),
                 addr: p.addr,
                 last_heard_ms: h.map(|d| d.as_millis() as u64),
-                functioning: h.is_some_and(|d| d <= alive),
+                functioning: !stopped && h.is_some_and(|d| d <= alive),
+                stopped,
                 rtt_us: read(&s.rtt_us, i),
                 rtt_min_us: read(&s.rtt_min_us, i),
             })
@@ -875,9 +898,14 @@ impl NodeStatus {
     }
 
     /// For every node, by id, whether it was heard from within `window`
-    /// (this node always counts as functioning).
+    /// and hasn't said that it was stopping (this node always counts as functioning).
     pub fn functioning(&self, window: Duration) -> Vec<bool> {
-        self.last_heard().into_iter().map(|h| h.is_some_and(|ago| ago <= window)).collect()
+        self.last_heard().into_iter().zip(self.stopped()).map(|(h, stopped)| !stopped && h.is_some_and(|ago| ago <= window)).collect()
+    }
+
+    /// For every node, by id, whether it has said that it was stopping ([`PeerStatus::stopped`]).
+    fn stopped(&self) -> Vec<bool> {
+        self.status.stopped.iter().map(|s| s.load(Ordering::SeqCst)).collect()
     }
 
     /// Large frames dropped so far because a peer's TCP queue was full
@@ -996,6 +1024,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
     let status = Arc::new(Shared {
         start,
         heard: never(),
+        stopped: cfg.peers.iter().map(|_| AtomicBool::new(false)).collect(),
         rtt_us: never(),
         rtt_min_us: never(),
         serves: AtomicBool::new(true),
@@ -1096,6 +1125,7 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
             live_source,
             sweeper,
             items_tracked: false,
+            silent: false,
         };
         node.publish();
         if !node.cfg.quiet {
@@ -1108,7 +1138,12 @@ pub fn spawn(cfg: NodeConfig) -> io::Result<NodeHandle> {
                 if node.cfg.encrypt { ", encrypting peer frames" } else { "" }
             );
         }
-        node.run(rx)
+        // However it ends, this node votes for nothing more, so the others needn't wait to notice.
+        let ended = node.run(rx);
+        if !node.silent {
+            node.say_goodbye();
+        }
+        ended
     });
     Ok(NodeHandle {
         tx,
@@ -1442,6 +1477,8 @@ struct Loop {
     /// Whether the application tracks its live blobs: then bases and
     /// checkpoints list none.
     items_tracked: bool,
+    /// It ends without a goodbye.
+    silent: bool,
 }
 
 /// The time, in ms since the Unix epoch: effective times are cluster time,
@@ -1532,6 +1569,10 @@ impl Loop {
                     Event::Shutdown => {
                         self.execute(std::mem::take(&mut outs))?;
                         return self.storage.flush();
+                    }
+                    Event::Crash => {
+                        self.silent = true;
+                        return Ok(());
                     }
                     Event::Submit { text, key, reply } => {
                         let (submitted, o) = self.core.submit(self.now(), text, key);
@@ -1794,7 +1835,11 @@ impl Loop {
                 if let Some(last) = self.fetch_policy.accept(f, &c, &manifest, index, &data, now) {
                     let m = f.manifest.clone().expect("accepted");
                     let done = self.blobs.fetched(&c, &m, index, &data, last);
-                    if last || done.is_err() {
+                    if last && done.is_ok() {
+                        self.fetching.remove(&c);
+                        self.fetch_missing();
+                    } else if last || done.is_err() {
+                        // Not at once, or a disk that fails would be tried without a pause.
                         self.fetching.remove(&c);
                     } else if f.next.is_multiple_of(PIECES_PER_ANSWER) {
                         let next = f.next;
@@ -1803,9 +1848,10 @@ impl Loop {
                 }
             }
             Bulk::NoItem { c } => {
+                let now = self.now();
                 if let Some(f) = self.fetching.get_mut(&c) {
-                    // Ask the next peer at the next bulk tick.
-                    f.until = 0;
+                    // Ask the next peer at the next bulk tick, but not each time that another item arrives.
+                    f.until = now + BULK_TICK.as_millis() as u64 / 2;
                 }
             }
         }
@@ -1834,27 +1880,43 @@ impl Loop {
                 self.uploads.get_mut(&id).expect("present").sending.retry_at = now + REFINISH_MS;
             }
         }
-        let missing = self.blobs.missing();
-        self.fetching.retain(|c, _| missing.contains(c));
-        for c in missing {
-            if !self.fetching.contains_key(&c) && self.fetching.len() >= FETCHES {
-                continue;
-            }
-            let f = self.fetching.entry(c).or_insert(Fetching { peer: self.fetch_policy.me, until: 0, next: 0, manifest: None });
-            if f.until > now {
-                continue;
-            }
-            let Some(peer) = self.fetch_policy.next_peer(Some(f.peer)) else { break };
-            f.peer = peer;
-            f.until = now + self.fetch_policy.patience_ms;
-            let from = f.next;
-            self.send_bulk(peer, Bulk::Wanted { c, from });
-        }
+        self.fetch_missing();
         if Instant::now() >= self.next_expire {
             self.next_expire = Instant::now() + EXPIRE_EVERY;
             let _ = self.blobs.expire();
         }
         self.snapshot_tick();
+    }
+
+    /// Asks for missing items, a few at once: at each bulk tick, and whenever one has arrived.
+    /// Only peers that are up are asked, and one that goes is given up at once.
+    fn fetch_missing(&mut self) {
+        let now = self.now();
+        let blobs = &self.blobs;
+        self.fetching.retain(|c, _| blobs.is_missing(c));
+        for c in blobs.some_missing(FETCHES.saturating_sub(self.fetching.len()), |c| self.fetching.contains_key(c)) {
+            self.fetching.insert(c, Fetching { peer: self.fetch_policy.me, until: 0, next: 0, manifest: None });
+        }
+        let alive_ms = self.status.alive_ms;
+        let up: Vec<bool> = (0..)
+            .zip(self.core.last_heard())
+            .map(|(id, heard)| !self.link.has_gone(id) && heard.is_some_and(|t| now.saturating_sub(t) <= alive_ms))
+            .collect();
+        let is_up = |id: NodeId| up.get(id as usize).is_some_and(|&u| u);
+        let mut wanted = Vec::new();
+        for (c, f) in &mut self.fetching {
+            if f.until > now && is_up(f.peer) {
+                continue;
+            }
+            // With nobody to ask, the next tick looks again.
+            let Some(peer) = self.fetch_policy.next_peer_up(Some(f.peer), is_up) else { continue };
+            f.peer = peer;
+            f.until = now + self.fetch_policy.patience_ms;
+            wanted.push((peer, Bulk::Wanted { c: *c, from: f.next }));
+        }
+        for (peer, b) in wanted {
+            self.send_bulk(peer, b);
+        }
     }
 
     /// This node wants a snapshot at or after `from` (asked for at the
@@ -2182,7 +2244,8 @@ impl Loop {
     }
 
     /// Handles every complete frame in a connection's input.  True if the
-    /// connection must be closed: a frame declared too large, or more input
+    /// connection must be closed: a frame declared too large (for a peer's
+    /// first, larger than [`FIRST_FRAME_MAX`]), or more input
     /// held back (behind a client request still waiting) than a frame may be.
     fn take_frames(&mut self, id: usize, outs: &mut Vec<Output>) -> bool {
         loop {
@@ -2191,7 +2254,8 @@ impl Loop {
                 return c.inbuf.len() > MAX_FRAME + 4;
             }
             let len = u32::from_be_bytes([c.inbuf[0], c.inbuf[1], c.inbuf[2], c.inbuf[3]]) as usize;
-            if len > MAX_FRAME {
+            // Until a peer has shown who it is, it may send only something small.
+            if len > if c.client || c.valid { MAX_FRAME } else { FIRST_FRAME_MAX } {
                 return true;
             }
             if c.inbuf.len() < 4 + len {
@@ -2492,6 +2556,21 @@ impl Loop {
         true
     }
 
+    /// Tells every peer that this node has stopped: only once its loop has ended, so that it's
+    /// true.  A peer that hears none of it finds out from the silence.
+    fn say_goodbye(&mut self) {
+        for n in 0..GOODBYES {
+            let frames = self.link.goodbyes(self.now_us(), self.core.log().len());
+            if frames.is_empty() {
+                return;
+            }
+            if n > 0 {
+                std::thread::sleep(GOODBYE_GAP);
+            }
+            self.transmit(frames);
+        }
+    }
+
     /// Frames a message for `to` and sends it (see [`Self::transmit`]).
     fn send_peer(&mut self, to: NodeId, msg: &Msg) {
         let frames = self.link.send(self.now_us(), to, msg);
@@ -2536,6 +2615,9 @@ impl Loop {
         self.status.leader.store(self.core.leader(), Ordering::SeqCst);
         for (slot, heard) in self.status.heard.iter().zip(self.core.last_heard()) {
             slot.store(heard.unwrap_or(NEVER), Ordering::SeqCst);
+        }
+        for (id, stopped) in (0..).zip(&self.status.stopped) {
+            stopped.store(self.link.has_gone(id), Ordering::SeqCst);
         }
         let now_us = self.now_us();
         for (slots, rtts) in [(&self.status.rtt_us, self.link.rtt_us()), (&self.status.rtt_min_us, self.link.rtt_min_us(now_us))] {

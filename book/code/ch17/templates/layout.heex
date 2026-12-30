@@ -15,6 +15,9 @@
     <a href={paths::orders()}>{t("app-nav-orders")}</a>
     <a href={haplak::auth::paths::account()}>{t("app-account")}</a>
     <a :if={@admin} href={paths::stock()}>{t("app-nav-stock")}</a>
+    <a :if={@admin} href={paths::recent_orders()}>
+      {t("app-nav-recent-orders")}
+    </a>
     <a :if={@admin} href={haplak::export::web::PATH} download="">
       {t("app-nav-export")}
     </a>
@@ -44,4 +47,4 @@
 </.form>
 <.flash_group flash={@flash}/>
 <main>{@inner}</main>
-<footer class="muted haplak-served-by">{t("app-served-by", node = @node)}</footer>
+<footer class="muted haplak-served-by" :animate>{t("app-served-by", node = @node)}</footer>

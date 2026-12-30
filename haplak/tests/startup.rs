@@ -74,7 +74,8 @@ async fn a_node_started_alone_waits_for_a_quorum() {
 }
 
 /// A node tells its DNS whether it serves, as `/up` judges: so it lists itself first while it
-/// does, and last once it has lost its quorum; and a few seconds later tells its pages to leave.
+/// does, and last once it has lost its quorum. As that's because the other node was stopped, which
+/// it said, it all happens at once, and its pages are told to leave. Once the other is back, they stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_tells_its_dns_whether_it_serves() {
     let dir = std::env::temp_dir().join(format!("haplak-serving-{}", std::process::id()));
@@ -90,22 +91,45 @@ async fn a_node_tells_its_dns_whether_it_serves() {
     let (n0, n1) = (n0.await.unwrap().expect("node 0 starts"), n1.await.unwrap().expect("node 1 starts"));
     let serves = |n: &haplak::Running| n.context.db.node().status().serves();
     assert!(serves(&n0) && serves(&n1));
-    // Node 1 goes: node 0 alone has no quorum, so it no longer serves, within a few seconds.
+    // Node 1 goes: node 0 alone has no quorum, so it no longer serves, and tells its live pages to
+    // leave, once another node can take them. Silence alone would take 5 s to tell it that.
     n1.stop().await.unwrap();
+    let stopped = Instant::now();
+    let pages = n0.context.sessions.pages().clone();
+    while serves(&n0) || pages.leaving().is_none() {
+        assert!(stopped.elapsed() < Duration::from_secs(1), "node 0 serves: {}, its pages leave: {:?}", serves(&n0), pages.leaving());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pages.leaving(), Some(haplak::view::Leave::CannotServe));
+    // It's started again, once the last of it has let go of its database.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let n1 = loop {
+        match start(1).await.unwrap() {
+            Ok(n) => break n,
+            Err(e) => assert!(e.to_string().contains("already open") && Instant::now() < deadline, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !serves(&n0) || pages.leaving().is_some() {
+        assert!(Instant::now() < deadline, "node 0 serves: {}, its pages leave: {:?}", serves(&n0), pages.leaving());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // It crashes: that might be only lag, so node 0 stops serving after 2.5 s of silence, and waits
+    // for 3 s more before it troubles its pages.
+    n1.context.db.node().crash().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while serves(&n0) {
         assert!(Instant::now() < deadline, "node 0 still says it serves, alone");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // A few seconds later it tells its live pages to leave, once another node can take them.
     let stopped_serving = Instant::now();
-    let pages = n0.context.sessions.pages().clone();
     while pages.leaving().is_none() {
         assert!(Instant::now() < deadline, "node 0's pages not told to leave");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(pages.leaving(), Some(haplak::view::Leave::CannotServe));
     assert!(stopped_serving.elapsed() >= Duration::from_secs(2), "not at the first sign of trouble");
+    n1.stop().await.unwrap();
     n0.stop().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

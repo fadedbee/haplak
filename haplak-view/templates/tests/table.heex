@@ -1,0 +1,1 @@
+<table {@rest}><caption :for={c <- @caption}>{c}</caption><tr :for={row <- @rows}><td :for={col <- &@col} title={col.attr("label")}>{col.render(row)}</td></tr><tr :if={!@foot.is_empty()}><td :for={f <- &@foot}>{f.render(&())}</td></tr></table>

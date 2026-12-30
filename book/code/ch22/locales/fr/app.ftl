@@ -12,6 +12,7 @@ app-account = Votre compte
 app-logout = Se déconnecter
 app-nav-orders = Vos commandes
 app-nav-stock = Stock
+app-nav-recent-orders = Commandes
 app-nav-export = Exporter
 app-nav-users = Utilisateurs
 app-nav-status = État
@@ -183,6 +184,11 @@ app-order-heading = Merci pour votre commande
 app-order-number = Commande n° { $id }, passée le { $at }
 app-order-total = Total : { $total }, payé par carte ({ $payment })
 app-no-such-order = Cette commande n’existe pas.
+app-recent-orders-title = Commandes récentes
+app-recent-orders-heading = Commandes récentes
+app-recent-orders-help =
+    Les plus récentes d’abord. Les nouvelles apparaissent dès qu’elles sont
+    passées.
 
 ## The confirmation email
 
@@ -204,6 +210,7 @@ app-report-line = { $name } : { $count ->
 ## Finding things
 
 app-products-more = En voir plus
+app-quick-view = Aperçu rapide
 app-search-title = Rechercher
 app-search-heading = Rechercher dans la boutique
 app-search-label = Mots à chercher

@@ -21,7 +21,7 @@ It installs in seconds, because it doesn't depend on the framework: the framewor
 compiled the first time you build your application.
 
 ::: {.note title="Draft"}
-This book is about Haplak 0.7.0. If that version isn't on crates.io yet, build the creator
+This book is about Haplak 0.8.0. If that version isn't on crates.io yet, build the creator
 from the workspace instead (`cargo build -p haplak-cli`), and give `haplak new` the
 framework's checkout: `--path ../haplak`. Everything else in this chapter is the same.
 :::

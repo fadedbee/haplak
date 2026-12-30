@@ -655,7 +655,7 @@ async fn pages_told_to_leave_are_sent_why_and_new_ones_refused() {
     pages.leave(Leave::CannotServe);
     assert_eq!(a.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
     assert_eq!(b.told_to_leave(Duration::from_secs(5)).await.unwrap(), "cannot-serve");
-    assert!(began.elapsed() < Duration::from_millis(2500), "within the spread");
+    assert!(began.elapsed() < Duration::from_millis(500), "at once, not over the spread: {:?}", began.elapsed());
     // Both still work, and a new page is taken, and told the same.
     a.click("inc", &[("by", "1")]).await.unwrap();
     assert!(a.html().contains("Count: <b>1</b>"), "{}", a.html());

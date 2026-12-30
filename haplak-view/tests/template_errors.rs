@@ -146,3 +146,79 @@ fn a_mistake_in_a_text_templates_expression_is_shown_at_its_line_too() {
     assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
     assert!(full.contains("// templates/note.txt:1:6 {@nmae}"), "{full}");
 }
+
+/// Checks a crate whose component `Card` (`title`, an optional `note`, and an inner block) is
+/// used as `page` says.
+fn card(name: &str, page: &str) -> (Vec<String>, String) {
+    check(
+        name,
+        &[
+            ("templates/card.heex", "<h2>{&@title}</h2>{&@note}{&@inner}\n"),
+            ("templates/page.heex", page),
+            (
+                "src/lib.rs",
+                "use haplak_view::{Rendered, Template};\n\n\
+                 #[derive(Template)]\n#[template(\"card.heex\")]\n\
+                 pub struct Card<'a> {\n    title: &'a str,\n    note: Option<&'a str>,\n    inner: Rendered,\n}\n\n\
+                 #[derive(Template)]\n#[template(\"page.heex\")]\npub struct Page {}\n",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_component_without_a_field_it_needs_is_told_which() {
+    let (errors, full) = card("missing_field", "<p>x</p>\n<.card note=\"n\">in</.card>\n");
+    assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
+    assert!(errors[0].contains("<.card> needs title={...}"), "{}", errors[0]);
+    assert!(full.contains("// templates/page.heex:2:1 <.card>"), "{full}");
+}
+
+#[test]
+fn a_component_without_its_inner_block_is_told_so() {
+    let (errors, _) = card("missing_inner", "<.card title=\"t\"/>\n");
+    assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
+    assert!(errors[0].contains("<.card> needs an inner block: <.card>...</.card>"), "{}", errors[0]);
+}
+
+#[test]
+fn an_attribute_a_component_does_not_have_is_shown_at_its_line() {
+    let (errors, full) = card("misspelt_attribute", "<.card\n  title=\"t\" noet={\"n\"}>in</.card>\n");
+    assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
+    assert!(errors[0].contains("`noet`"), "{}", errors[0]);
+    assert!(full.contains("// templates/page.heex:2:18 noet={\"n\"}"), "{full}");
+    // One that HTML has, or with a dash, needs somewhere to go.
+    let (errors, full) = card("no_rest", "<.card title=\"t\" class=\"c\">in</.card>\n");
+    assert_eq!(errors.len(), 1, "{}", errors.join("\n"));
+    assert!(errors[0].contains("this component has no field for this attribute"), "{}", errors[0]);
+    assert!(full.contains("rest: haplak::Attrs"), "{full}");
+}
+
+/// Each template has one mistake, so that one crate shows them all.
+#[test]
+fn what_animate_needs_is_said_where_it_is_missing() {
+    let cases = [
+        ("no_key", "<li :for={n <- &@rows} :animate>{n}</li>", "1:1: :animate on a list needs a :key"),
+        ("nested", "<p :for={n <- &@rows} :key={n}>\n  <b :for={m <- &@rows} :key={m} :animate>{m}</b></p>", "2:3: :animate needs an id here"),
+        ("nested_if", "<p :for={n <- &@rows} :key={n}><b :if={*n > 1} :animate>{n}</b></p>", "1:32: :animate needs an id here"),
+        ("in_slot", "<.list rows={&@rows}><:row :let={n}><b :if={*n > 1} :animate>{n}</b></:row></.list>", "1:37: :animate needs an id here"),
+        ("on_slot", "<.list rows={&@rows}><:row :let={n} :animate>{n}</:row></.list>", "a slot takes :let and :if, not :animate"),
+        ("component", "<.list rows={&@rows} :animate/>", "<.list> is a component"),
+        ("void", "<input :animate>", "<input> has none"),
+        ("removes", "<b :if={true} :animate phx-remove=\"x\">b</b>", ":animate writes phx-remove itself"),
+        ("value", "<b :animate={true}>b</b>", "`:animate` has no value"),
+    ];
+    let mut files: Vec<(String, String)> = cases.iter().map(|(name, t, _)| (format!("templates/{name}.heex"), format!("{t}\n"))).collect();
+    files.push(("templates/list.heex".into(), "<p :for={r <- @rows}><i :for={row <- &@row}>{row.render(r)}</i></p>\n".into()));
+    let mut lib = "use haplak_view::{Slot, Template};\n\n#[derive(Template)]\n#[template(\"list.heex\")]\npub struct List<'a> {\n    rows: &'a [u32],\n    row: Vec<Slot<'a, u32>>,\n}\n".to_string();
+    for (i, (name, _, _)) in cases.iter().enumerate() {
+        lib.push_str(&format!("\n#[derive(Template)]\n#[template(\"{name}.heex\")]\npub struct T{i} {{\n    pub rows: Vec<u32>,\n}}\n"));
+    }
+    files.push(("src/lib.rs".into(), lib));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let (errors, _) = check("animate", &files);
+    for (name, _, wanted) in cases {
+        let found: Vec<_> = errors.iter().filter(|e| e.contains(&format!("templates/{name}.heex:"))).collect();
+        assert!(found.len() == 1 && found[0].contains(wanted), "{name}: {found:#?}\nof {errors:#?}");
+    }
+}

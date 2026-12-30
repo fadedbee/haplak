@@ -4,9 +4,11 @@
 //! protocol and the checks are in [`crate::pure::upload`]; the socket's side
 //! is in [`crate::server`].
 
+use crate::pure::external::External;
 use crate::pure::html::escape;
 use crate::pure::template::{RenderContext, Template};
 use haplak_message::Message;
+use haplak_view_macros::Component;
 use crate::pure::rendered::{Dynamic, Rendered};
 use crate::pure::upload::{Entry, EntryMeta, EntryState, Upload, UploadConfig};
 use std::any::Any;
@@ -106,10 +108,21 @@ impl UploadWriter for TempWriter {
     }
 }
 
-pub(crate) struct Slot {
+type Start = dyn Fn(&EntryMeta) -> Result<External, Message> + Send + Sync;
+
+/// Where an upload's files go.
+#[derive(Clone)]
+pub(crate) enum Goes {
+    Here(Arc<dyn MakeWriter>),
+    /// From the browser to somewhere else, as each file's `External` says.
+    Elsewhere(Arc<Start>),
+}
+
+pub(crate) struct Shared {
     pub upload: Upload,
-    pub maker: Arc<dyn MakeWriter>,
-    /// What each finished entry's writer gave, until consumed.
+    pub goes: Goes,
+    /// What each finished entry's writer gave, until consumed (or how it goes elsewhere, from
+    /// when it starts to).
     pub results: HashMap<String, Box<dyn Any + Send>>,
     changed: watch::Sender<u64>,
 }
@@ -117,14 +130,14 @@ pub(crate) struct Slot {
 /// An upload's state, shared by the view (to render it) and the socket
 /// (which feeds it): see [`crate::LiveContext::allow_upload`].
 #[derive(Clone)]
-pub struct UploadRef(pub(crate) Arc<Mutex<Slot>>);
+pub struct UploadRef(pub(crate) Arc<Mutex<Shared>>);
 
 impl UploadRef {
-    pub(crate) fn new(upload: Upload, maker: Arc<dyn MakeWriter>) -> Self {
-        UploadRef(Arc::new(Mutex::new(Slot { upload, maker, results: HashMap::new(), changed: watch::channel(0).0 })))
+    pub(crate) fn new(upload: Upload, goes: Goes) -> Self {
+        UploadRef(Arc::new(Mutex::new(Shared { upload, goes, results: HashMap::new(), changed: watch::channel(0).0 })))
     }
 
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Slot> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Shared> {
         self.0.lock().expect("upload lock")
     }
 
@@ -169,6 +182,7 @@ impl UploadRef {
 
 /// `<.live_file_input upload={&@photo}/>`: the file input of an upload,
 /// as the LiveView client's `LiveFileUpload` hook expects it.
+#[derive(Component)]
 pub struct LiveFileInput<'a> {
     pub upload: &'a UploadRef,
 }
@@ -209,6 +223,7 @@ impl Template for LiveFileInput<'_> {
 
 /// `<.live_img_preview entry={e}/>`: a preview the client draws from the
 /// chosen file itself, without sending it.
+#[derive(Component)]
 pub struct LiveImgPreview<'a> {
     pub entry: &'a Entry,
 }

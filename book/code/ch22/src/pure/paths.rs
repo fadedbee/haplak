@@ -28,6 +28,7 @@ haplak::routes! {
     // ANCHOR_END: basket
     // ANCHOR: admin
     stock = "/admin/stock",
+    recent_orders = "/admin/orders",
     edit_picture = "/admin/products/{id}/picture",
     new_product = "/admin/products/new",
     edit_product = "/admin/products/{id}/edit",

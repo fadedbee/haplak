@@ -2,6 +2,7 @@
 <ul class="products">
   <li :for={p <- &@products} :key={p.id}>
     <.product_card product={p}/>
+    <.live_component kind={QuickView} id={p.id} assigns={p.clone()}/>
   </li>
 </ul>
 <p :if={@admin}>

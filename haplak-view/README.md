@@ -146,6 +146,10 @@ render:
 - only changed slots are sent;
 - a part whose statics changed is sent whole (with `"s"`);
 - list entries that moved are sent as their old index;
+- a stateful component (section 4d) has its own part of the diff (`"c"`), so a change in one
+  sends only that;
+- fixed HTML that a message repeats (two lists drawn by one template, say) is sent once, and
+  named wherever it's used (`"p"`);
 - a changed title is sent as `"t"`.
 
 `haplak_view::pure::client` is a port of the client's merge code, and the tests
@@ -235,6 +239,10 @@ rendering on the server.
   segment or a Rust identifier, or one used twice). Links use the function
   even where a route has no parameters, so adding one later finds every
   link. A query string is appended: `format!("{}?token={t}", paths::reset())`.
+- **Lists in a form.** `<.inputs_for :let={line} form={@form} name="lines">` shows each item of
+  a list as a form of its own, whose fields are named `lines[0][qty]`. `form.add_item("lines")`
+  and `form.remove_item("lines", index)` are for its buttons (an item's `line.index()` is what
+  "remove" sends), and `form.each_item("lines", Line::from_form)` reads them all.
 - **Setting a cookie.** A WebSocket cannot set cookies, so a login form does
   what Phoenix's does: once the view has checked the password, it sets
   `phx-trigger-action`, and the browser posts the same form to a plain HTTP
@@ -282,6 +290,36 @@ self.doc = ctx.allow_upload("doc", UploadConfig { accept: vec![".pdf".into(), "i
   `_csrf_token`, and `haplak_view::csrf_valid` checks it in the route.
   `ctx.csrf_token()` gives the token itself, for a script's own request.
 
+- **Sent elsewhere.** `ctx.allow_external_upload(name, config, start)` has the browser send each
+  file straight to an object store, say, and not through the node. `start` is given what the
+  browser says of the file, and answers how it's to go, or refuses it with a `Message`:
+
+  ```rust
+  self.photo = ctx.allow_external_upload("photo", UploadConfig::default(), move |file| {
+      Ok(External::new("Store").with("url", store.signed_put(&file.name)))
+  });
+  ```
+
+  The app's JavaScript does the sending, in `window.HaplakUploaders`, as LiveView's
+  `uploaders` do:
+
+  ```js
+  window.HaplakUploaders = window.HaplakUploaders || {};
+  window.HaplakUploaders.Store = (entries, onViewError) => entries.forEach((entry) => {
+    const xhr = new XMLHttpRequest();
+    onViewError(() => xhr.abort());
+    xhr.onload = () => xhr.status < 300 ? entry.progress(100) : entry.error();
+    xhr.onerror = () => entry.error();
+    xhr.upload.onprogress = (e) => { if (e.loaded < e.total) entry.progress(Math.round(100 * e.loaded / e.total)); };
+    xhr.open("PUT", entry.meta.url);
+    xhr.send(entry.file);
+  });
+  ```
+
+  Consuming the entry gives the `External` that `start` made. It's the browser that says the file
+  has gone, so check that it's there. The Content Security Policy must allow the store's address
+  in `connect-src`.
+
 ### 4b. Languages and time zones
 
 Every page is rendered in its viewer's language and time zone (`src/pure/i18n.rs`,
@@ -324,6 +362,106 @@ with Project Fluent for messages and ICU4X for numbers, amounts and dates):
 - **Right to left.** Fluent isolates each placeable's direction in right-to-left
   locales (Unicode isolation marks around `{ $name }`), and `Lang::dir` says `rtl`.
   Write CSS with logical properties (`text-align: start`, `margin-inline-start`).
+
+### 4c. Loading beside the page
+
+What takes a while (a report, a lookup elsewhere) needn't hold the page up:
+
+```rust
+// in mount
+Ok(DomainPage { records: ctx.load(async move { dns.records().await.map_err(|_| msg!("app-no-dns")) }) })
+```
+
+```heex
+<.async_result :let={records} value={@records}>
+  <:loading>{t("app-checking")}</:loading>
+  <:failed :let={why}>{why}</:failed>
+  <li :for={r <- records}>{&r.name}</li>
+</.async_result>
+```
+
+- `ctx.load(future)` gives an `AsyncResult<T>`. The page shows at once, with it still loading, and
+  again when it's ready or has failed. Without a `<:failed>`, the message is shown as an error.
+- `ctx.start_async(name, future)` tells `handle_info` instead, with an `AsyncDone<T>`. Another
+  started with the same name takes its place (a search, as the visitor types on), and
+  `ctx.cancel_async(name)` stops it.
+- Both stop when the page goes. A panic goes to the `reporter`, and the page shows a message.
+- Nothing is loaded for the first render over HTTP, as the page mounts again a moment later. So what
+  a search engine should find mustn't be loaded this way.
+
+### 4d. Stateful components
+
+Part of a page can have a state and events of its own (LiveView's LiveComponent):
+
+```rust
+#[derive(Template)]
+#[template("quick_view.heex")]
+pub struct QuickView { product: Product, open: bool }
+
+#[haplak_view::async_trait]
+impl LiveComponent<App> for QuickView {
+    type Assigns = Product;     // what the page tells it
+
+    async fn mount(_: &mut LiveContext<App>, product: Product) -> Self {
+        QuickView { product, open: false }
+    }
+    async fn update(&mut self, _: &mut LiveContext<App>, product: Product) {
+        self.product = product; // the page now tells it something else
+    }
+    async fn handle_event(&mut self, _: &mut LiveContext<App>, _: &str, _: &Params) {
+        self.open = !self.open;
+    }
+    fn render(&self, ctx: &LiveContext<App>) -> Rendered {
+        ctx.render(self)
+    }
+}
+```
+
+```heex
+<li :for={p <- &@products} :key={p.id}>
+  <.live_component kind={QuickView} id={p.id} assigns={p.clone()}/>
+</li>
+```
+
+and in `templates/quick_view.heex`:
+
+```heex
+<div><button phx-click="toggle" phx-target={@myself}>Look</button><p :if={@open}>{&@product.about}</p></div>
+```
+
+- **It's known by its type and its `id`,** and keeps its state while the page shows that id,
+  wherever it moves. One the page no longer shows is dropped. Two of a type with one id are a
+  mistake, which panics.
+- **Its template is one element,** always there: it panics otherwise.
+- **`phx-target={@myself}`** sends an element's events to it, and not to the page.
+- **It's given the page's context,** so it can do what the page can. Its `ctx.mailbox()`, `load`,
+  `start_async` and uploads are its own. `ctx.send_page(message)` tells the page something, in the
+  page's `handle_info`.
+- **It's rendered only when something of its own has happened,** or its assigns have changed. What it
+  shows of the page's must be in its assigns.
+
+### 4e. Streams
+
+A `Stream<T>` is a list that the browser keeps, and the server forgets once it's sent, so a page can
+show thousands of entries, or one list that grows all day:
+
+```rust
+let mut orders = Stream::new("orders", |o: &Order| o.id).keep_first(500);
+orders.extend(newest);              // in mount
+self.orders.push_front(order);      // as each arrives
+```
+
+```heex
+<ul id="recent" phx-update="stream">
+  <li :for={(id, order) <- @orders} id={id}>{&order.name}</li>
+</ul>
+```
+
+`push`, `push_front`, `insert(at, ..)` and `extend` add entries, or change those with the same key
+where they are. `remove(key)` takes one away, and `clear()` all of them. `keep_first(n)` and
+`keep_last(n)` say how many the browser keeps. The server can't list, count or sort them. If the
+container leaves the page and comes back, it's empty, so hide it instead. An entry may hold a
+stateful component.
 
 ### 5. Layouts and sessions
 
@@ -387,6 +525,10 @@ with Project Fluent for messages and ICU4X for numbers, amounts and dates):
   again.
 - **The host.** `ctx.host()` is the `Host` the page was requested at, for
   absolute links (in an email, say).
+- **The browser.** `ctx.user_agent()` is its `User-Agent`. `ctx.connect_params()` holds what the
+  app's own script gives in `window.HaplakParams`, an object, or a function that makes one, asked
+  each time the page connects: `window.HaplakParams = () => ({ width: window.innerWidth })`. Like
+  anything from a browser, neither is to be trusted.
 - **The client's address.** Serve the router with
   `into_make_service_with_connect_info::<ClientAddr>()`, and views see the
   client's address as `ctx.client_addr()` (the WebSocket's, once connected),
@@ -424,7 +566,115 @@ window.HaplakHooks.Editor = {
 `pushEvent(event, payload)` arrives in `handle_event`, with the payload's fields as params.
 `ctx.push_event(event, payload)` sends an event the other way, with the next render (or alone,
 if nothing changed), to every hook's `handleEvent`. Load the app's script with `defer`, before
-or after the head's own tags: haplak-view's start script and the app's add to the same object.
+or after the head's own tags: haplak-view's start script and the app's add to the same object,
+and the page connects once both have run.
+
+A hook that wants an answer waits for one, and `ctx.reply(json)`, in `handle_event`, gives it:
+
+```js
+const { total } = await this.pushEvent("price", { code: "TEA-1" });
+```
+
+### 6a.1. Commands that need no hook
+
+Menus, dialogs and the like need no JavaScript of the app's, nor a round trip (LiveView's `JS`):
+
+```heex
+<button phx-click={js::toggle("#menu").toggle_attribute("aria-expanded", "true", "false", js::this())}
+        aria-expanded="false">Menu</button>
+<ul id="menu" hidden phx-click-away={js::hide("#menu")}>...</ul>
+```
+
+- `haplak_view::js` has `show`, `hide`, `toggle`, `add_class`, `remove_class`, `toggle_class`,
+  `set_attribute`, `remove_attribute`, `toggle_attribute`, `ignore_attributes`, `transition`,
+  `focus`, `focus_first`, `push_focus`, `pop_focus`, `push`, `navigate`, `patch`, `dispatch` and
+  `exec`. Each starts a `Js`, whose methods of the same names add more.
+- Each says which elements it's for: a CSS selector, `js::this()`, `js::inner(".row")` or
+  `js::closest("li")`.
+- An option follows its command: `js::push("save").value("id", 7).target(@myself)`,
+  `js::show("#box").with_transition("fade", "clear", "solid").time(300)`.
+- What a command changes stays changed as the page is redrawn. The page's struct doesn't know of it.
+- `<.focus_wrap id="box">` keeps the Tab key within a dialog, and `<.portal id=".." target="body">`
+  draws its insides elsewhere in the page, out of reach of what's around it. Events in it still
+  arrive as if it were in place.
+
+### 6a.2. Showing what has changed
+
+A page that updates by itself doesn't show *what* changed. Put `:animate` on what should: a new row
+opens, and is green for a moment; one that goes turns red and folds away; a changed value is green for
+a moment. There's no JavaScript to write, and nothing animates unless its element asks.
+
+```heex
+<li :for={vote <- &@latest} :key={vote.id} :animate>{&vote.choice}</li>
+<td><span :animate>{votes}</span></td>
+<p :if={@problem.is_some()} role="alert" :animate>{@problem.clone()}</p>
+<footer class="haplak-served-by" :animate>{t("app-served-by", node = @node)}</footer>
+```
+
+| `:animate` on | Coming | Going | Its text changes |
+|---|---|---|---|
+| an element with `:for` (a row) | opens, green | red, folds away | nothing: put `:animate` on the value inside, so that only what changed is lit |
+| an element with `:if` | opens, green | red, folds away | green |
+| any other element (a value) | nothing | nothing | green |
+
+The colour fills the element, so to light a number and not the whole of its table cell, or a line of text and
+not the page's width, put `:animate` on a `<span>` around it. (A block, such as a footer, can have `width: fit-content` instead.)
+
+**An app adjusts it in its own stylesheet,** for all its pages (`:root`), one list or one row:
+
+```css
+.votes  { --haplak-added: rgb(90 120 170 / 30%); --haplak-added-time: 2s; }
+.prices { --haplak-removed-effect: haplak-fade-out; }
+
+@keyframes from-the-side { from { transform: translateX(-2rem); opacity: 0; } }
+.orders { --haplak-added-effect: from-the-side; }
+```
+
+| Property | Default | What it is |
+|---|---|---|
+| `--haplak-added` | `rgb(96 140 104 / 30%)` | the colour of what's new |
+| `--haplak-changed` | as `--haplak-added` | the colour of a changed value |
+| `--haplak-removed` | `rgb(176 96 96 / 30%)` | the colour of what's going |
+| `--haplak-added-time`, `--haplak-changed-time` | `1s` | how long the colour takes to fade |
+| `--haplak-open-time` | `250ms` | how long a row takes to open |
+| `--haplak-removed-time` | as `--haplak-open-time` | how long a row takes to go |
+| `--haplak-added-effect` | `haplak-open` | how it comes: `haplak-open`, `haplak-fade`, `none`, or `@keyframes` of the app's |
+| `--haplak-removed-effect` | `haplak-close` | how it goes: `haplak-close`, `haplak-fade-out`, `none`, or the app's |
+| `--haplak-animate-most` | `20` | a list to which one update brings, or from which it takes, more rows than this animates none of them |
+
+**Each row needs an `id`,** and haplak-view writes it, from the `:key`. The browser pairs the rows it has
+with those of the new page by their ids, and those without one by position: with a row added at the top
+of a list without ids, it changes every row's text, adds one at the *bottom*, and that's the one that
+would turn green. (The `:key` itself stays on the server.) So:
+
+- The `id` is the template's struct, the number of the animated element in it, and the key:
+  `home-page-1-42`. An `id` of the app's own is used instead, as a stream's rows do.
+- `:animate` on a `:for` without a `:key`, or on a `:for` or an `:if` within another `:for` without an
+  `id`, is a build error, which says what to write.
+- **Key a row by what names it,** its primary key. Never by its place in the list: the first row is then
+  always 0, and whatever comes to the top only "changes" it.
+- Two elements with the same `id` (one component used twice in a page, say) aren't animated, and the
+  browser's console says so. `LiveClient::html`, in tests, panics with the `id`.
+- A value needs none, unless an `:if` with the same tag comes before it. Then give it an `id`, or put
+  `:animate` on the `:if`.
+
+What isn't animated:
+
+- the page's first render, though what changed while a page was reconnecting is. So a "Served by" line
+  is lit as its page moves to another node;
+- rows that come and go because the visitor followed a `<.patch>` link (the next page of results);
+- anything in a hidden tab.
+
+A row closes exactly as another opens, so a list that loses one as it gains one keeps its height, and what's
+below stays still. That needs the two times to be the same. In a table, have the borders collapse
+(`border-collapse: collapse`), and in a list with a `gap`, use a flex column: the space between a table's
+cells, or a grid's rows, comes and goes at once.
+
+A row that is going never holds up the page: it's taken away at once if anything more arrives, or the
+visitor clicks. For a visitor who asks for less motion (`prefers-reduced-motion`), what's new or
+changed is coloured, and nothing opens or folds. `:animate` can't go on a component's tag, a slot, an
+element with a `phx-remove` of its own, or (without a `:for` or an `:if`) one that has no text, such as
+`<input>`: each is a build error.
 
 ### 6b. Telling pages to leave
 
@@ -442,13 +692,15 @@ cookie, `haplak::App` for one, needs nothing else from the app) is the node's `O
 - `pages.leave(Leave::CannotServe)` sends the same, with the reason `cannot-serve`, but closes
   nothing, as there may be no node to go to (a cluster without a majority). The page stays, and
   still works, but shows the notice that changes can't be saved, and asks the other nodes (as in
-  section 2) until one says `come`, then moves there. New pages are taken, and told the same.
+  section 2) until one says `come`, then moves there. The pages are all told at once, so that each
+  can show the notice, with a `wait`, in ms: its own moment in the same two seconds, from which it asks. New pages are taken, and told the same.
 - `pages.stay()` ends either: pages that were told to leave, and are still here, are sent
   `[null, null, "haplak", "stay", {}]`, and the notice goes.
 - `pages.closed(timeout)` waits until none is open; `pages.open()` counts them.
 
 haplak tells them to leave as a node stops, once its listener has closed, and after it has
-failed to serve (as `/up` judges) for three seconds.
+failed to serve (as `/up` judges) for three seconds, or at once if the majority has gone because
+other nodes were stopped, which they say as they go.
 
 ### 6c. Moving to another node
 
@@ -619,13 +871,37 @@ starts an expression. One struct may derive both, for an email's two parts.
 | `<p class={expr}>` | an attribute; `false` or `None` leaves it out, `true` gives a bare one |
 | `<li :for={x <- @items} :key={x.id}>` | a list; a field is borrowed, so it is not moved |
 | `<p :if={cond}>` | a branch (with `:for`, it filters the entries) |
-| `<.card title={expr}>inner</.card>` | a component: `Card { title: expr, inner: Rendered }`, rendered with its own `Template` impl |
+| `<li :for={x <- @items} :key={x.id} :animate>`, `<span :animate>` | [shows what has changed](#6a2-showing-what-has-changed), for a moment |
+| `<.card title={expr}>inner</.card>` | a component: a `Card` with that `title`, and its insides as `inner: Rendered`, rendered with its own template |
+| `<.table rows={@rows}><:col :let={row} label="Name">{&row.name}</:col></.table>` | a component given named blocks, or slots: see below |
+| `<.card title={expr} class="wide" data-id="7">`, `<div {@rest}>` | attributes that aren't fields go to a field `rest: Attrs`, if it has one, for its template to put where it likes |
+| `<.live_component kind={QuickView} id={p.id} assigns={p.clone()}/>` | a [stateful component](#4d-stateful-components) |
+| `<ul id="orders" phx-update="stream"><li :for={(id, o) <- @orders} id={id}>` | a [stream](#4e-streams) |
+| `<.async_result :let={x} value={@report}>` | something [loaded beside the page](#4c-loading-beside-the-page) (built in) |
+| `phx-click={js::toggle("#menu")}` | [commands](#6a1-commands-that-need-no-hook) that the browser runs by itself |
 | `<.form action={paths::login()} class="login">..</.form>` | a form that posts to a route of the app's, with the page's CSRF token (built in); another site's address gets no token, and without an `action`, or with another `method`, it's a plain `<form>`; other attributes go on the `<form>` |
 | `<form :let={f = @forms.get("deposit")}>` | binds `f` for the element and its children |
 | `<.navigate to="/x">`, `<.patch to="?p=2" replace>` | live navigation links (built in); `replace`, or `replace={bool}`, adds no entry to the browser's history; an app's own write `to={&paths::x()}` (see named routes) |
 | `<.input form={f} name="amount" label="Amount, £" required/>` | a label, the input with the form's value, and the field's error (built in); other attributes go on the `<input>` |
+| `<.inputs_for :let={line} form={@form} name="lines">` | each item of a list in the form, as a form of its own (built in) |
+| `<.focus_wrap id="box">`, `<.portal id="top" target="body">` | keeps the focus within a dialog; draws its insides elsewhere in the page (built in) |
 | `<.form_problem form={f}/>`, `<.flash_group flash={@flash}/>` | the form's problem, and the flash (built in) |
 | `<.live_file_input upload={&@doc}/>`, `<.live_img_preview entry={e}/>` | an [upload](#4a-uploads)'s file input, and a preview drawn by the browser from a chosen image (built in) |
+
+**A component's fields** are checked as the crate compiles: one that's missing, misspelt or of the
+wrong type is a build error. These may be left out: an `Option`, one with `#[prop(default)]` or
+`#[prop(default = "note")]`, slots, and `rest`. An attribute of plain text is given as its text (`&amp;`
+is `&`). A component that implements `Template` by hand has `#[derive(Component)]`, too.
+
+**Slots** are a field `col: Vec<Slot<'a, T>>`, where `T` is what the component gives each (`()` for
+nothing). Its template shows them where it likes:
+
+```heex
+<table {@rest}>
+  <tr><th :for={col <- &@col}>{col.attr("label")}</th></tr>
+  <tr :for={row <- @rows}><td :for={col <- &@col}>{col.render(row)}</td></tr>
+</table>
+```
 
 - **Raw text.** `<script>`, `<style>` and comments are copied without
   interpolation.
@@ -640,9 +916,14 @@ protocol over real sockets, as the JavaScript client does. It:
 - loads a page over HTTP and joins it;
 - clicks, changes and submits;
 - follows live navigation, and waits for pushed diffs;
-- sends what hooks send (`hook`), and keeps the events pushed to them (`take_events`);
+- sends what hooks send (`hook`), and keeps the events pushed to them (`take_events`) and the
+  answers they get (`take_reply`);
+- sends an event to the component that its element is for, by its `phx-target`. Where there are
+  several, `click_in(id, ..)` and `hook_in(id, ..)` say which;
 - uploads files (`upload`, or step by step: `choose`, `preflight`,
-  `join_upload`, `send_chunk`, `progress`), as the client does;
+  `join_upload`, `send_chunk`, `progress`), as the client does, or says it has sent them elsewhere
+  (`upload_elsewhere`);
+- connects with parameters of the app's own (`connect_with`);
 - waits to be told to leave, or that its session has ended (`told_to_leave`), and for its
   socket to close;
 - opens its socket at another name, with a ticket, as a page moving to another node does
@@ -700,19 +981,20 @@ haplak calls as it starts).
 
 ## What is not done
 
-- **Stateful components** (LiveComponents, `"c"` in diffs).
-- **Streams, and replies to hook events** (`pushEvent`'s callback). Slots and
-  shared templates (`"p"`) are missing too.
-- **Optional component fields.** Every field of a component must be given.
+- **Live views within a page** (`live_render`, nested or sticky). Stateful components do for most
+  uses.
+- **Long polling,** for networks that block WebSockets.
+- **Colocated hooks,** as the Content Security Policy allows no inline scripts, **and temporary
+  assigns,** as a stream does what they did.
 - **Closing one browser's pages.** A plain log-out only clears that browser's cookie, so its
   other tabs stay as they are until they next mount. (Logging out everywhere closes them all:
   7a.)
 - **Hooks on events** (`attach_hook`): `on_mount` runs only as a page mounts.
-- **The DOM side of the real browser client is untested here.** The real
-  Phoenix transport (`phoenix.min.js`) has been driven against the example
-  from Node: join, events, pushes and heartbeats. The tests check the protocol
-  and the diff merging (against a port of the client's merge code), but no
-  browser has run the LiveView client's DOM patching in these tests.
+- **`cargo test` runs no browser.** The tests check the protocol, and the merging of diffs
+  against a port of the client's code. What needs a real browser (components, streams, commands,
+  focus, portals and uploads elsewhere) is checked in Firefox and Chromium by
+  `node tools/browser-lab/parts.mjs`, in haplak's repository, which drives the example `parts`. `:animate`
+  is checked in both by `node tools/browser-lab/animate.mjs`, beside it.
 
 ## Files
 
@@ -721,7 +1003,13 @@ haplak calls as it starts).
 | `src/pure/rendered.rs` | `Rendered`, `Dynamic`, `Comprehension`, the wire format and `diff` |
 | `src/pure/client.rs` | the client's merge code, ported, for tests |
 | `src/pure/html.rs` | escaping, `ToDynamic` and `AttrValue` |
-| `src/pure/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `FormElement`, `Input`, `FormProblem`, `FlashGroup`), and the `RenderContext` they're given |
+| `src/pure/template.rs` | the `Template` trait, and the built-in components (`Navigate`, `Patch`, `FormElement`, `Input`, `FormProblem`, `FlashGroup`, `FocusWrap`, `Portal`), and the `RenderContext` they're given |
+| `src/pure/props.rs`, `slot.rs` | components' fields as their tags give them: `Attrs`, optional fields; `Slot` |
+| `src/component.rs` | `LiveComponent`, and a page's components: placing, drawing, dropping |
+| `src/pure/stream.rs`, `src/stream.rs` | `Stream`, and what of it is still to be sent |
+| `src/loading.rs` | `AsyncResult`, `AsyncDone`, `ctx.load`, `ctx.start_async` |
+| `src/pure/js.rs` | `Js`, and its commands |
+| `src/pure/external.rs` | `External`: how a file goes elsewhere |
 | `src/pure/protocol.rs` | Phoenix Channel messages |
 | `src/pure/upload.rs` | uploads: limits, entries, preflight, progress, binary frames |
 | `src/pure/i18n.rs` | `I18n`, `Lang` and `Catalogue`: messages (Fluent), numbers, amounts and dates (ICU4X), choosing a locale |
@@ -738,10 +1026,13 @@ haplak calls as it starts).
 | `src/pure/figures.rs` | the pages' figures for `/metrics`: round trips, and sockets that came back, by why and by name |
 | `src/pure/sockets.rs` | `SocketLimits` |
 | `src/pure/ready.rs` | what a node answers a page that asks whether to come |
-| `src/app.js`, `tests/js/` | the start script (probes, asking, moving), and its tests under Node.js |
+| `src/app.js`, `tests/js/` | the start script (probes, asking, moving, animating), and its tests under Node.js |
+| `src/view.css` | haplak-view's own styles: its notices, and `:animate` |
+| `src/pure/animate.rs` | the ids of animated rows: a key's part, and finding two the same |
 | `src/live_view.rs` | `LiveView`, `LiveContext`, `Mailbox`, `Refusal` |
 | `src/server.rs` | `Live` and `LiveSession`: HTTP render, layouts, socket, navigation, scripts |
 | `src/testing.rs` | `LiveClient` and `http` (the `testing` feature) |
 | `examples/counter.rs` | a runnable example: events, a form and server push |
 | `examples/products.rs` | another: a dialog with a URL of its own, and pages Back doesn't return to |
+| `examples/parts.rs` | a third: a menu, a dialog, components, a stream, loading, a form with a list in it, an upload sent elsewhere |
 | `templates/` | the example's and the tests' templates |

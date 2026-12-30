@@ -57,14 +57,17 @@
 extern crate self as haplak_view;
 
 pub mod asset;
+pub mod component;
 pub mod pure;
 pub mod error;
 pub mod live_view;
+pub mod loading;
 pub mod pages;
 pub mod panic;
 pub mod rate;
 pub mod server;
 pub mod session_cookie;
+pub mod stream;
 pub mod upload;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -77,12 +80,18 @@ pub use crate::pure::i18n::{Catalogue, I18n, Lang, WholeNumber, CATALOGUE};
 pub use jiff::Timestamp;
 pub use jiff::tz::TimeZone;
 pub use haplak_message::{Arg, Currency, Message, Money};
-pub use crate::pure::html::{AttrValue, Safe, ToDynamic, escape, text_of, unescape};
+pub use crate::component::{LiveComponent, live_component};
+pub use crate::loading::{AsyncDone, AsyncResult};
+pub use crate::pure::external::External;
+pub use crate::pure::js::{self, Js, Myself};
+pub use crate::pure::slot::Slot;
+pub use crate::stream::Stream;
+pub use crate::pure::html::{Attrs, AttrValue, Safe, ToDynamic, escape, text_of, unescape};
 pub use crate::pure::params::{Params, encode, encode_segment};
 pub use crate::pure::rate::{Network, Rate, Who};
 pub use crate::rate::{Limits, RateLimit};
 pub use crate::pure::rendered::{Comprehension, Dynamic, Rendered};
-pub use crate::pure::template::{FlashGroup, FormElement, FormProblem, Input, Navigate, Patch, RenderContext, Template, TextTemplate};
+pub use crate::pure::template::{FlashGroup, FormElement, FormProblem, FocusWrap, Input, Navigate, Patch, Portal, RenderContext, Template, TextTemplate};
 pub use crate::pure::leave::Leave;
 pub use crate::pure::rehome::Rehome;
 pub use crate::pure::sockets::SocketLimits;
@@ -92,7 +101,9 @@ pub use crate::server::{csrf_valid, ClientAddr, ClientListener, LIMITED_CLASS, L
 pub use crate::session_cookie::{ISSUED_KEY, SessionCookie};
 pub use crate::pure::upload::{Entry, EntryMeta, EntryState, UploadConfig};
 pub use crate::upload::{LiveFileInput, LiveImgPreview, MakeWriter, TempFiles, TempUpload, UploadChanged, UploadRef, UploadWriter};
-pub use haplak_view_macros::{FormData, Template, TextTemplate, asset, assets, catalogue, msg, routes};
+#[doc(hidden)]
+pub use crate::pure::props::{Given, GlobalAttrs, TakesAttrs};
+pub use haplak_view_macros::{Component, FormData, Template, TextTemplate, asset, assets, catalogue, msg, routes};
 
 /// For `async fn` in [`LiveView`] implementations: `#[haplak_view::async_trait]`.
 pub use async_trait::async_trait;

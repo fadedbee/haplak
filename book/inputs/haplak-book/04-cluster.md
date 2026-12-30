@@ -195,21 +195,25 @@ one name, which the cluster's own DNS answers with the nodes that are up (Chapte
 ## When the Majority Is Gone
 
 Now stop nodes 1 and 2. Node 0 still serves its pages: it has everything it had, and reads
-come from its own copy. But give it three seconds to notice that the others have gone, press
-"One more", and the page says at once:
+come from its own copy. But a node that's stopped tells the others as it goes, so node 0 knows
+that it's alone, and a notice at the top of the page says so: "Changes can't be saved just now."
+Press "One more" all the same, and the page says at once:
 
 > That couldn't be changed just now: the shop can't reach enough of its servers. Try again
 > in a moment.
 
 and the stock on the page hasn't changed. One node of three can't decide anything, and node 0
-knows it's alone, so it doesn't try: nothing was saved.
+knows it, so it doesn't try: nothing was saved.
 
-A few seconds later a notice at the top of the page says so before you press anything: "Changes
-can't be saved just now." A node that can't make changes tells its live pages to look for
-another. Here there isn't one, so the page stays, and goes on looking. Start either node again:
-the notice goes, and changes work once more.
+A node that can't make changes tells its live pages to look for another. Here there isn't one,
+so the page stays, and goes on looking. Start either node again: the notice goes, and changes
+work once more.
 
-There's one exception. If the majority goes at the very moment of a change, before node 0 has
+Nodes that crash tell nobody. Type `kill 1` and `kill 2` instead, and node 0 finds out only from
+their silence: it refuses changes after two or three seconds, and shows the notice about three
+seconds after that, in case they were only slow.
+
+So there's one exception. If the majority crashes, and you make a change before node 0 has
 noticed, the change has been sent, and nobody can say whether it was saved until the servers
 are back. The page waits five seconds for an answer (`write_timeout_ms` in the database's
 configuration), then says the same as before, which is more than it knows. For stock taking

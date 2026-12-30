@@ -74,6 +74,16 @@ impl Health {
     }
 }
 
+/// Whether the cluster has no majority because nodes were stopped, which is certain, where
+/// silence may be only a moment's lag. `others` is every node but this one: whether it said that
+/// it was stopping, and how long ago (in ms) it was last heard from. Those silent for longer than
+/// `lag_ms` don't count as there either.
+pub fn stopped_below_majority(others: &[(bool, Option<u64>)], lag_ms: u64) -> bool {
+    let there = others.iter().filter(|(stopped, heard)| !stopped && heard.is_some_and(|ms| ms <= lag_ms)).count();
+    let nodes = others.len() + 1;
+    others.iter().any(|(stopped, _)| *stopped) && (there + 1) * 2 <= nodes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +98,20 @@ mod tests {
         assert_eq!(Health::judge(0, 1, 1, 0, 0).state, State::Serving, "a single node is its own quorum");
         assert!(Health::judge(0, 3, 3, 1, 1).is_up());
         assert!(!Health::judge(0, 3, 3, 1, 1).stopped().is_up(), "however little it has missed");
+    }
+
+    #[test]
+    fn a_majority_lost_to_stopped_nodes_is_certain() {
+        const LAG: u64 = 5_500;
+        let (up, lagging, silent, stopped, never) = ((false, Some(10)), (false, Some(LAG)), (false, Some(LAG + 1)), (true, Some(10)), (false, None));
+        let short = |others: &[(bool, Option<u64>)]| stopped_below_majority(others, LAG);
+        assert!(short(&[stopped, stopped]));
+        assert!(!short(&[up, stopped]), "two of three");
+        assert!(short(&[silent, stopped]) && short(&[never, stopped]), "the other went some time ago");
+        assert!(!short(&[lagging, stopped]), "the other may yet be there");
+        assert!(!short(&[silent, silent]) && !short(&[never, never]), "nobody said so");
+        assert!(short(&[up, stopped, stopped]), "two of four aren't a majority");
+        assert!(!short(&[]), "a single node is its own majority");
     }
 
     #[test]

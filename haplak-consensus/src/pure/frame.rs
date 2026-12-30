@@ -23,7 +23,7 @@
 //! sender and receiver, the sender's incarnation, the stream (`udp` or
 //! `tcp`) and the frame's counter on it, the round-trip timestamps (`ts`,
 //! `echo`, `held`: see [`super::rtt`]), the sender's clock (`clock`, in ms:
-//! see [`super::clock`]), its floor promises in force (`promises`, as
+//! see [`super::clock`]), `last`, only in a node's last frame (see [`GOODBYE`]), its floor promises in force (`promises`, as
 //! `[[floor,from],..]`, left out when there are none: see [`super::floor`]),
 //! its last few state digests (`digests`, as `[[slots,"16 hex digits"],..]`,
 //! left out when it has none: see [`super::digest`]), and the message (see
@@ -47,7 +47,8 @@
 //!
 //! A data frame ([`DataHeader`], 44 bytes, then the ciphertext and a 16-byte
 //! AES-GCM tag): the type (4), the format version, flags (bit 0: the
-//! payload is zstd-compressed), the stream (0 UDP, 1 TCP), the 12-byte
+//! payload is zstd-compressed; bit 1: this is the sender's last frame, see
+//! [`GOODBYE`]), the stream (0 UDP, 1 TCP), the 12-byte
 //! session id, the counter (8), the round-trip timestamps `ts`, `echo`
 //! and `held` (4 each: see [`super::rtt`]), and the sender's `clock` (8, in
 //! ms: see [`super::clock`]).  The header is the AES-GCM additional
@@ -81,9 +82,8 @@ pub const MAX_FRAME: usize = 32 << 20;
 /// Before a frame larger than this, a node that has just connected to a peer
 /// sends a small one ([`super::link::Link::opener`]), so that the peer can
 /// know who is connecting before it reads a large one.
-///
-/// Nodes don't yet refuse a larger first frame: those of haplak-consensus
-/// 0.4 don't send the small one.
+/// A larger first frame is refused, so a node of haplak-consensus 0.4, which
+/// doesn't send the small one, can't send this one anything large.
 pub const FIRST_FRAME_MAX: usize = 64 << 10;
 
 /// The protected header of a signed frame.
@@ -122,6 +122,8 @@ pub struct Header {
     pub ctr: u64,
     /// The round-trip timestamps.
     pub stamp: Stamp,
+    /// The sender is stopping, and sends nothing more in this incarnation ([`GOODBYE`]).
+    pub last: bool,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +140,8 @@ struct EnvelopeIn {
     echo: u32,
     held: u32,
     clock: u64,
+    #[serde(default)]
+    last: bool,
     #[serde(default)]
     promises: Vec<Promise>,
     #[serde(default)]
@@ -192,6 +196,13 @@ pub const TAG_LEN: usize = 16;
 pub const SESSION_ID: usize = 12;
 /// The data frame flag for a zstd-compressed payload.
 pub const COMPRESSED: u8 = 1;
+/// The data frame flag for a goodbye: the sender is stopping, and this is its
+/// last frame.  A signed frame has `"last":true` instead.
+///
+/// It marks a frame, rather than being a message, so that it needs no new
+/// [`VERSION`]: nodes of haplak-consensus 0.5 drop a frame with a flag or a
+/// field that they don't know, and find out from the silence.
+pub const GOODBYE: u8 = 2;
 /// Payloads this long or longer are compressed, when that makes them smaller.
 pub const COMPRESS_FROM: usize = 128;
 /// zstd's compression level.
@@ -266,7 +277,7 @@ impl DataHeader {
     /// The header of a data frame of this version, and the rest of the
     /// frame (ciphertext and tag); `None` if `bytes` is not one.
     pub fn parse(bytes: &[u8]) -> Option<(DataHeader, &[u8])> {
-        if bytes.len() < DATA_HEADER + TAG_LEN || bytes[0] != DATA || bytes[1] != VERSION as u8 || bytes[2] & !COMPRESSED != 0 {
+        if bytes.len() < DATA_HEADER + TAG_LEN || bytes[0] != DATA || bytes[1] != VERSION as u8 || bytes[2] & !(COMPRESSED | GOODBYE) != 0 {
             return None;
         }
         let stream = match bytes[3] {
@@ -390,21 +401,21 @@ impl Framer {
 
     /// The JSON envelope around an encoded message (the field order is part
     /// of the documented format).
-    fn payload(&self, to: NodeId, inc: u32, stream: Stream, ctr: u64, stamp: Stamp, msg_json: &str) -> Vec<u8> {
+    fn payload(&self, h: Header, msg_json: &str) -> Vec<u8> {
+        let Header { from, to, inc, stream, ctr, stamp, last } = h;
         let stream = match stream {
             Stream::Datagram => "udp",
             Stream::Tcp => "tcp",
             Stream::Bulk => "bulk",
         };
         format!(
-            r#"{{"qpx":{VERSION},"cluster":{},"from":{},"to":{},"inc":{inc},"stream":"{stream}","ctr":{ctr},"ts":{},"echo":{},"held":{},"clock":{},{}"msg":{msg_json}}}"#,
+            r#"{{"qpx":{VERSION},"cluster":{},"from":{from},"to":{to},"inc":{inc},"stream":"{stream}","ctr":{ctr},"ts":{},"echo":{},"held":{},"clock":{},{}{}"msg":{msg_json}}}"#,
             self.cluster_json,
-            self.me,
-            to,
             stamp.ts,
             stamp.echo,
             stamp.held,
             stamp.clock,
+            if last { r#""last":true,"# } else { "" },
             extras_json(&self.extras)
         )
         .into_bytes()
@@ -412,7 +423,12 @@ impl Framer {
 
     /// The frame carrying `msg` to `to`.
     pub fn seal(&self, to: NodeId, inc: u32, stream: Stream, ctr: u64, stamp: Stamp, msg: &Msg) -> Vec<u8> {
-        self.sign(self.payload(to, inc, stream, ctr, stamp, &super::codec::encode(msg)))
+        self.sign(self.payload(Header { from: self.me, to, inc, stream, ctr, stamp, last: false }, &super::codec::encode(msg)))
+    }
+
+    /// As [`Framer::seal`], a datagram marked as the last this node sends ([`GOODBYE`]).
+    pub fn seal_last(&self, to: NodeId, inc: u32, ctr: u64, stamp: Stamp, msg: &Msg) -> Vec<u8> {
+        self.sign(self.payload(Header { from: self.me, to, inc, stream: Stream::Datagram, ctr, stamp, last: true }, &super::codec::encode(msg)))
     }
 
     /// The frame carrying `msg` to `to`, on the stream its size calls for
@@ -420,11 +436,12 @@ impl Framer {
     /// (indexed by [`Stream`]).  The message is encoded and signed once.
     pub fn seal_for(&self, to: NodeId, inc: u32, ctrs: [u64; 3], stamp: Stamp, msg: &Msg, udp_limit: usize) -> (Stream, Vec<u8>) {
         let json = super::codec::encode(msg);
-        let udp = self.payload(to, inc, Stream::Datagram, ctrs[0], stamp, &json);
+        let on = |stream: Stream| Header { from: self.me, to, inc, stream, ctr: ctrs[stream as usize], stamp, last: false };
+        let udp = self.payload(on(Stream::Datagram), &json);
         let stream = stream_for(self.header.len() + 3 + SIGNATURE_LEN + udp.len(), udp_limit);
         let payload = match stream {
             Stream::Datagram => udp,
-            other => self.payload(to, inc, other, ctrs[other as usize], stamp, &json),
+            other => self.payload(on(other), &json),
         };
         (stream, self.sign(payload))
     }
@@ -464,7 +481,7 @@ impl Framer {
             digests.push((slots, u64::from_str_radix(&hex, 16).ok()?));
         }
         let extras = Extras { promises: env.promises, digests };
-        Some((Header { from: env.from, to: env.to, inc: env.inc, stream: env.stream, ctr: env.ctr, stamp }, extras, env.msg))
+        Some((Header { from: env.from, to: env.to, inc: env.inc, stream: env.stream, ctr: env.ctr, stamp, last: env.last }, extras, env.msg))
     }
 }
 
@@ -639,11 +656,13 @@ mod tests {
         assert_eq!(DataHeader::parse(&frame), None, "no room for a tag");
         frame.extend_from_slice(&[0; TAG_LEN]);
         assert_eq!(DataHeader::parse(&frame), Some((h, &[0u8; TAG_LEN][..])));
-        for (i, v) in [(0, INIT), (1, 3), (2, 2), (3, 3)] {
+        for (i, v) in [(0, INIT), (1, 3), (2, 4), (3, 3)] {
             let mut bad = frame.clone();
             bad[i] = v;
             assert_eq!(DataHeader::parse(&bad), None, "byte {i} = {v}");
         }
+        frame[2] = COMPRESSED | GOODBYE;
+        assert_eq!(DataHeader::parse(&frame).map(|(h, _)| h.flags), Some(3));
         assert!(is_binary(&frame) && is_binary(&bytes));
         assert!(!is_binary(&Framer::new(b"k", "c", 0).seal(1, 1, Stream::Datagram, 0, S, &status())));
     }

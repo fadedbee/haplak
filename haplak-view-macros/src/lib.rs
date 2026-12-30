@@ -24,9 +24,10 @@ mod asset;
 mod catalog;
 mod form_data;
 mod parse;
+mod props;
 mod routes;
 
-use parse::{Attr, Element, Node, Pos, assigns, parse, split_for};
+use parse::{ANIMATE, Attr, Element, Node, Pos, assigns, parse, split_for};
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
@@ -241,17 +242,36 @@ pub fn derive_form_data(input: TokenStream) -> TokenStream {
     }
 }
 
-#[proc_macro_derive(Template, attributes(template))]
+/// `#[derive(Template)]` with `#[template("card.heex")]`: see the crate's documentation. A
+/// template's struct is also a component, `<.card title="Hello">...</.card>`, whose fields are
+/// its attributes. A tag may leave out a field that is an `Option` (`None`), a `Vec<Slot<..>>`
+/// (none of those slots), or has `#[prop(default)]` or `#[prop(default = 3)]`; and a field that is
+/// an `Attrs` takes the attributes that no field is named after (`class`, `phx-click`).
+#[proc_macro_derive(Template, attributes(template, prop))]
 pub fn derive_template(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    match derive(&input) {
-        Ok(ts) => ts.into(),
+    let props = match props::derive(&input) {
+        Ok(ts) => ts,
+        Err(e) => e.to_compile_error(),
+    };
+    let template: Tokens = match derive(&input) {
+        Ok(ts) => ts,
         Err(e) => with_stand_in(e, &input, "Template", |rv| quote! {
             fn render(&self, _: &#rv::RenderContext) -> #rv::Rendered {
                 ::core::unreachable!("the template didn't compile")
             }
-        }),
-    }
+        })
+        .into(),
+    };
+    quote! { #props #template }.into()
+}
+
+/// `#[derive(Component)]`: lets a struct with an `impl Template` of its own be a component's tag,
+/// as those with `#[derive(Template)]` (which includes this) are.
+#[proc_macro_derive(Component, attributes(prop))]
+pub fn derive_component(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    props::derive(&input).unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
 /// `#[derive(TextTemplate)]` with `#[text_template("mail/reset.txt")]`: a
@@ -356,7 +376,7 @@ fn derive_text(input: &DeriveInput) -> syn::Result<Tokens> {
     let parts = text_parts(&src).map_err(|e| syn::Error::new(lit.span(), format!("{shown}:{e}")))?;
     let catalog = catalog::for_crate().map_err(|e| syn::Error::new(lit.span(), e))?;
     let strict = catalog.is_some() && !lit.value().starts_with("tests/") && !lit.value().starts_with("examples/");
-    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new() };
+    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new(), owner: String::new(), named: 0, loops: 0 };
     let mut pushes = Vec::new();
     for p in &parts {
         match p {
@@ -430,7 +450,7 @@ fn derive(input: &DeriveInput) -> syn::Result<Tokens> {
     let nodes = parse(src.trim_end()).map_err(|e| syn::Error::new(lit.span(), format!("{shown}:{e}")))?;
     let catalog = catalog::for_crate().map_err(|e| syn::Error::new(lit.span(), e))?;
     let strict = catalog.is_some() && !lit.value().starts_with("tests/") && !lit.value().starts_with("examples/");
-    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new() };
+    let mut g = Gen { file: shown, span: lit.span(), next: 0, catalog, strict, lines: Vec::new(), owner: dashed(&input.ident.to_string()), named: 0, loops: 0 };
     let body = g.block(&nodes)?;
     let name = &input.ident;
     let (ig, tg, wc) = input.generics.split_for_impl();
@@ -543,6 +563,12 @@ struct Gen {
     /// Each expression (or `:let`) from the template, where it was, and its code: written
     /// a line each by [`generated`], so that rustc's errors in them show the template's place.
     lines: Vec<Line>,
+    /// The template's struct, for the ids that `:animate` writes: `home-page` for `HomePage`.
+    owner: String,
+    /// How many elements have been given such an id.
+    named: usize,
+    /// How many blocks that may be drawn several times (lists, slots) this is within.
+    loops: usize,
 }
 
 /// One of a template's expressions, as [`Gen::placed`] left a placeholder for it.
@@ -579,6 +605,10 @@ fn has_words(text: &str) -> bool {
     out.chars().any(char::is_alphabetic)
 }
 
+/// What an element that `:animate` is on does as it goes (`js::dispatch`, but that it holds up
+/// the client until `app.js` says that the element can go).
+const REMOVE: &str = r#"[["dispatch",{"event":"haplak:remove","blocking":true}]]"#;
+
 /// Attributes people read.
 const READ_ATTRS: &[&str] = &["placeholder", "title", "alt", "aria-label", "label"];
 
@@ -596,9 +626,14 @@ impl Gen {
 
     /// A placeholder for `code`, from `{src}` at `pos`.
     fn place(&mut self, code: Tokens, pos: &Pos, src: &str) -> Tokens {
+        self.place_as(code, pos, &format!("{{{src}}}"))
+    }
+
+    /// A placeholder for `code`, from `src` (which isn't an expression alone) at `pos`.
+    fn place_as(&mut self, code: Tokens, pos: &Pos, src: &str) -> Tokens {
         let id = placeholder(self.lines.len());
         let src = src.split_whitespace().collect::<Vec<_>>().join(" ");
-        self.lines.push(Line { code: code.to_string(), place: format!("{}:{pos} {{{src}}}", self.file) });
+        self.lines.push(Line { code: code.to_string(), place: format!("{}:{pos} {src}", self.file) });
         id.parse().expect("a placeholder is an identifier")
     }
 
@@ -626,7 +661,7 @@ impl Gen {
     }
 
     /// A `Rendered` for these nodes.
-    fn block(&mut self, nodes: &[Node]) -> syn::Result<Tokens> {
+    fn block<'n>(&mut self, nodes: impl IntoIterator<Item = &'n Node>) -> syn::Result<Tokens> {
         let rv = crate::krate();
         let mut b = Block::default();
         for n in nodes {
@@ -652,6 +687,9 @@ impl Gen {
                 b.slot(quote! { #rv::ToDynamic::to_dynamic(&(#e), lang) });
             }
             Node::Element(el) => {
+                if el.is_slot() {
+                    return Err(self.error(&el.pos, format!("<{}> is a slot: it goes directly within the tag of a component that has it", el.name)));
+                }
                 if el.special(":for").is_some() {
                     let ts = self.for_element(el)?;
                     b.slot(ts);
@@ -663,7 +701,7 @@ impl Gen {
                     });
                 } else if el.special(":key").is_some() {
                     return Err(self.error(&el.pos, ":key goes with :for"));
-                } else if el.special(":let").is_some() {
+                } else if el.special(":let").is_some() && !takes_pattern(el) {
                     let inner = self.element_block(el)?;
                     b.slot(quote! { #rv::Dynamic::Nested(#inner) });
                 } else {
@@ -692,7 +730,7 @@ impl Gen {
     /// `:let={f = @forms.get("deposit")}` → `let f = self.forms.get("deposit");`,
     /// which the element's attributes and children can use.
     fn let_stmt(&mut self, el: &Element) -> syn::Result<Tokens> {
-        let Some((src, pos)) = el.special(":let") else { return Ok(quote! {}) };
+        let Some((src, pos)) = el.special(":let").filter(|_| !takes_pattern(el)) else { return Ok(quote! {}) };
         let stmt = format!("let {};", assigns(src));
         let local: syn::Stmt = syn::parse_str(&stmt).map_err(|e| self.error(pos, format!("{e}: :let needs `name = expression`, not {{{src}}}")))?;
         match &local {
@@ -728,7 +766,10 @@ impl Gen {
                 let k = self.placed(k, p)?;
                 (
                     quote! { let mut __haplak_view_keys = ::std::vec::Vec::new(); },
-                    quote! { __haplak_view_keys.push(::std::string::ToString::to_string(&(#k))); },
+                    quote! {
+                        let __haplak_view_key = ::std::string::ToString::to_string(&(#k));
+                        __haplak_view_keys.push(__haplak_view_key.clone());
+                    },
                     quote! { ::std::option::Option::Some(__haplak_view_keys) },
                 )
             }
@@ -736,7 +777,9 @@ impl Gen {
         };
         let bind = self.let_stmt(el)?;
         let mut b = Block::default();
+        self.loops += 1;
         self.element(&mut b, el)?;
+        self.loops -= 1;
         let (statics, dyns) = b.finish();
         let id = self.statics_ident();
         Ok(quote! {{
@@ -753,18 +796,58 @@ impl Gen {
         }})
     }
 
+    /// `<li :for={(id, order) <- @orders} id={id}>` in an element with `phx-update="stream"`: a
+    /// stream's new entries.
+    fn stream_element(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let (src, pos) = el.special(":for").expect("checked");
+        if let Some((_, pos)) = [":if", ":key"].iter().find_map(|s| el.special(s)) {
+            return Err(self.error(pos, "a stream's entries are all shown, each by its id: they take no :if or :key"));
+        }
+        if !has_attr(el, "id") {
+            return Err(self.error(&el.pos, format!("a stream's entry needs the id that comes with it: <{} :for={{(id, entry) <- ...}} id={{id}}>", el.name)));
+        }
+        let (pat_src, stream_src) = split_for(src).ok_or_else(|| self.error(pos, format!(":for needs `(id, entry) <- stream`, not {{{src}}}")))?;
+        let pat = syn::parse::Parser::parse_str(Pat::parse_single, &assigns(pat_src)).map_err(|e| self.error(pos, format!("{e} in the pattern {pat_src:?}")))?;
+        let stream = self.placed(stream_src, pos)?;
+        let bind = self.let_stmt(el)?;
+        let mut b = Block::default();
+        self.loops += 1;
+        self.element(&mut b, el)?;
+        self.loops -= 1;
+        let (statics, dyns) = b.finish();
+        let id = self.statics_ident();
+        Ok(quote! {{
+            static #id: &[&str] = &[#(#statics),*];
+            let __haplak_view_stream: &#rv::Stream<_> = &#stream;
+            let mut __haplak_view_entries = ::std::vec::Vec::new();
+            for #pat in __haplak_view_stream.entries() {
+                #bind
+                __haplak_view_entries.push(::std::vec![#(#dyns),*]);
+            }
+            #rv::Dynamic::List(#rv::Comprehension::stream(#id, __haplak_view_entries, __haplak_view_stream.part()))
+        }})
+    }
+
     /// The element's HTML (or component call) into `b`, ignoring `:if`,
     /// `:for` and `:key`, which the caller has dealt with.
     fn element(&mut self, b: &mut Block, el: &Element) -> syn::Result<()> {
         let rv = crate::krate();
         if el.is_component() {
+            if el.animated() {
+                return Err(self.error(&el.pos, format!("{ANIMATE} goes on an element, and <{}> is a component: put it in the component's own template, or on an element around it", el.name)));
+            }
             let call = self.component(el)?;
             b.slot(call);
             return Ok(());
         }
         b.text(&format!("<{}", el.name));
+        if el.animated() {
+            self.animation(b, el)?;
+        }
         for a in &el.attrs {
             match a {
+                Attr::Static { name, .. } if name == ANIMATE => {}
                 Attr::Static { name, value: Some(v) } => {
                     if READ_ATTRS.contains(&name.as_str()) {
                         self.check_text(v, &el.pos)?;
@@ -781,6 +864,7 @@ impl Gen {
                     let e = self.placed(expr, pos)?;
                     b.slot(quote! { #rv::AttrValue::attr(&(#e), #name) });
                 }
+                Attr::Spread { .. } => self.extra(b, a)?,
             }
         }
         b.text(">");
@@ -788,34 +872,87 @@ impl Gen {
             return Ok(());
         }
         let raw = matches!(el.name.as_str(), "script" | "style");
+        let streams = el.attrs.iter().any(|a| matches!(a, Attr::Static { name, value: Some(v) } if name == "phx-update" && v[1..v.len() - 1] == *"stream"));
+        if streams && !has_attr(el, "id") {
+            return Err(self.error(&el.pos, "an element with phx-update=\"stream\" needs an id"));
+        }
         for c in &el.children {
             if let (Node::Text(t), false) = (c, raw) {
                 self.check_text(t, &el.pos)?;
             }
-            self.node(b, c)?;
+            match c {
+                Node::Element(entry) if streams && entry.special(":for").is_some() => {
+                    let ts = self.stream_element(entry)?;
+                    b.slot(ts);
+                }
+                _ => self.node(b, c)?,
+            }
         }
         b.text(&format!("</{}>", el.name));
         Ok(())
     }
 
-    /// `<.name a={x} b="y">inner</.name>` → `Name { a: x, b: "y", inner }`.
+    /// The attributes that `:animate` puts on an element: `data-haplak-animate`, which says what it
+    /// does (haplak-view's `app.js` does it), and for one that comes and goes, `phx-remove`, and
+    /// an id, unless it has its own. By that the browser knows which is which: without them it
+    /// goes by their order, so the last row of a list would seem to be the new one.
+    fn animation(&mut self, b: &mut Block, el: &Element) -> syn::Result<()> {
+        let rv = crate::krate();
+        let (row, comes) = (el.special(":for").is_some(), el.special(":if").is_some());
+        if !row && !comes {
+            if el.void {
+                return Err(self.error(&el.pos, format!("{ANIMATE} shows that an element's text has changed, and <{}> has none", el.name)));
+            }
+            b.text(" data-haplak-animate=\"value\"");
+            return Ok(());
+        }
+        if has_attr(el, "phx-remove") {
+            return Err(self.error(&el.pos, format!("{ANIMATE} writes phx-remove itself: use one or the other")));
+        }
+        if !has_attr(el, "id") {
+            // A list within a list has the same keys again for each entry of the outer one.
+            if self.loops > usize::from(row) {
+                return Err(self.error(
+                    &el.pos,
+                    format!("{ANIMATE} needs an id here, as this <{}> is within something that may be drawn several times: id={{format!(\"tag-{{}}-{{}}\", post.id, tag.id)}}, say", el.name),
+                ));
+            }
+            if row && el.special(":key").is_none() {
+                return Err(self.error(&el.pos, format!("{ANIMATE} on a list needs a :key, which says which entry is which: :key={{row.id}}, say")));
+            }
+            self.named += 1;
+            b.text(&format!(" id=\"{}-{}", self.owner, self.named));
+            if row {
+                b.text("-");
+                b.slot(quote! { #rv::Dynamic::Text(#rv::pure::animate::id_part(&__haplak_view_key)) });
+            }
+            b.text("\"");
+        }
+        b.text(&format!(" data-haplak-animate=\"{}\" phx-remove='{REMOVE}'", if row { "row" } else { "both" }));
+        Ok(())
+    }
+
+    /// `<.name a={x} b="y">inner</.name>` → `Name::__props().a(x).b("y").inner(..).__build()`,
+    /// rendered.
     fn component(&mut self, el: &Element) -> syn::Result<Tokens> {
         let rv = crate::krate();
         let name = &el.name[1..];
-        if name == "input" {
-            return self.input(el);
-        }
-        if name == "form" {
-            return self.form(el);
-        }
-        if name == "navigate" || name == "patch" {
-            return self.link(el, name);
+        match name {
+            "input" => return self.input(el),
+            "form" => return self.form(el),
+            "navigate" | "patch" => return self.link(el, name),
+            "live_component" => return self.live_component(el),
+            "async_result" => return self.async_result(el),
+            "inputs_for" => return self.inputs_for(el),
+            _ => {}
         }
         let ty: syn::Path = match name {
             "form_problem" => syn::parse_quote!(#rv::FormProblem),
             "flash_group" => syn::parse_quote!(#rv::FlashGroup),
             "live_file_input" => syn::parse_quote!(#rv::LiveFileInput),
             "live_img_preview" => syn::parse_quote!(#rv::LiveImgPreview),
+            "focus_wrap" => syn::parse_quote!(#rv::FocusWrap),
+            "portal" => syn::parse_quote!(#rv::Portal),
             _ => {
                 let mut segs: Vec<String> = name.split("::").map(String::from).collect();
                 let last = segs.pop().unwrap_or_default();
@@ -823,32 +960,218 @@ impl Gen {
                 syn::parse_str(&segs.join("::")).map_err(|e| self.error(&el.pos, format!("{e} in the component name {name:?}")))?
             }
         };
-        let mut fields = Vec::new();
+        let mut calls = Vec::new();
+        let mut given = std::collections::HashSet::new();
+        for a in &el.attrs {
+            let (name, value, pos, src) = match a {
+                Attr::Dynamic { name, .. } if name.starts_with(':') => continue,
+                Attr::Spread { expr, pos } => {
+                    let e = self.expr(expr, pos)?;
+                    calls.push(self.place(quote! { .__attrs(&(#e)) }, pos, expr));
+                    continue;
+                }
+                Attr::Dynamic { name, expr, pos } => {
+                    let e = self.expr(expr, pos)?;
+                    (name, quote! { (#e) }, pos, format!("{name}={{{expr}}}"))
+                }
+                Attr::Static { name, value: Some(v) } => {
+                    let s = plain(&v[1..v.len() - 1]);
+                    (name, quote! { #s }, &el.pos, format!("{name}={v}"))
+                }
+                Attr::Static { name, value: None } => (name, quote! { true }, &el.pos, name.clone()),
+            };
+            if !given.insert(name.clone()) {
+                return Err(self.error(pos, format!("<{}> has {name} twice", el.name)));
+            }
+            let call = match field(name) {
+                Some(f) => quote! { .#f(#value) },
+                None => quote! { .__attr(#name, #value) },
+            };
+            calls.push(self.place_as(call, pos, &src));
+        }
+        // The slots come after every attribute, so that what they're passed is known by then.
+        let (slots, inner): (Vec<&Node>, Vec<&Node>) = el.children.iter().partition(|n| matches!(n, Node::Element(e) if e.is_slot()));
+        for n in &slots {
+            if let Node::Element(slot) = n {
+                calls.push(self.slot(slot)?);
+            }
+        }
+        let blank = inner.iter().all(|n| matches!(n, Node::Text(t) if t.trim().is_empty()));
+        if !el.self_closed && (slots.is_empty() || !blank) {
+            let inner = self.block(inner)?;
+            calls.push(quote! { .inner(#inner) });
+        }
+        calls.push(self.place_as(quote! { .__build() }, &el.pos, &format!("<{}>", el.name)));
+        Ok(quote! {{
+            use #rv::GlobalAttrs as _;
+            #rv::Dynamic::Nested(#rv::Template::render(&#ty::__props() #(#calls)*, cx))
+        }})
+    }
+
+    /// `<:col :let={row} :if={cond} label="Name">block</:col>` → `.col(cond, attrs, |row| block)`.
+    fn slot(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let name = &el.name[1..];
+        let method = field(name).ok_or_else(|| self.error(&el.pos, format!("{name:?} is not a slot's name")))?;
+        let (mut cond, mut attrs) = (quote! { true }, Vec::new());
+        if el.animated() {
+            return Err(self.error(&el.pos, format!("a slot takes :let and :if, not {ANIMATE}: put it on an element within")));
+        }
+        for a in &el.attrs {
+            match a {
+                Attr::Dynamic { name, .. } if name == ":let" => {}
+                Attr::Dynamic { name, expr, pos } if name == ":if" => cond = self.placed(expr, pos)?,
+                Attr::Dynamic { name, pos, .. } if name.starts_with(':') => return Err(self.error(pos, format!("a slot takes :let and :if, not {name}"))),
+                Attr::Dynamic { name, expr, pos } => {
+                    let e = self.placed(expr, pos)?;
+                    attrs.push(quote! { (#name, #rv::text_of(&(#e), lang)) });
+                }
+                Attr::Static { name, value: Some(v) } => {
+                    if READ_ATTRS.contains(&name.as_str()) {
+                        self.check_text(v, &el.pos)?;
+                    }
+                    let s = plain(&v[1..v.len() - 1]);
+                    attrs.push(quote! { (#name, ::std::string::String::from(#s)) });
+                }
+                Attr::Static { name, value: None } => attrs.push(quote! { (#name, ::std::string::String::from("true")) }),
+                Attr::Spread { pos, .. } => return Err(self.error(pos, "a slot's attributes are given by name")),
+            }
+        }
+        let pat = self.pattern(el)?;
+        self.loops += 1;
+        let block = self.block(&el.children)?;
+        self.loops -= 1;
+        let method = self.place_as(quote! { .#method }, &el.pos, &format!("<{}>", el.name));
+        Ok(quote! { #method(#cond, ::std::vec![#(#attrs),*], |#pat| #block) })
+    }
+
+    /// `:let={row}` where something is passed to the block: a pattern for it, else `_`.
+    fn pattern(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let Some((src, pos)) = el.special(":let") else { return Ok(quote! { _ }) };
+        let pat = syn::parse::Parser::parse_str(Pat::parse_single, src).map_err(|e| self.error(pos, format!("{e} in the pattern {src:?}: <{}>'s :let is a name for what its block is given", el.name)))?;
+        Ok(quote! { #pat })
+    }
+
+    /// One attribute of a built-in component, as code: `{expr}`, or its text.
+    fn given(&mut self, a: &Attr) -> syn::Result<Tokens> {
+        match a {
+            Attr::Dynamic { expr, pos, .. } | Attr::Spread { expr, pos } => self.placed(expr, pos),
+            Attr::Static { value: Some(v), .. } => {
+                let s = plain(&v[1..v.len() - 1]);
+                Ok(quote! { #s })
+            }
+            Attr::Static { value: None, .. } => Ok(quote! { true }),
+        }
+    }
+
+    /// `<.live_component kind={QuickView} id="quick" assigns={@chosen}/>`.
+    fn live_component(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let (mut kind, mut id, mut assigns) = (None, None, quote! { () });
         for a in &el.attrs {
             match a {
                 Attr::Dynamic { name, .. } if name.starts_with(':') => {}
-                Attr::Dynamic { name, expr, pos } => {
-                    let f = field(name).ok_or_else(|| self.error(pos, format!("{name:?} is not a field name")))?;
-                    let e = self.placed(expr, pos)?;
-                    fields.push(quote! { #f: #e });
+                Attr::Dynamic { name, expr, pos } if name == "kind" => {
+                    let ty: syn::Type = syn::parse_str(expr).map_err(|e| self.error(pos, format!("{e}: kind is the component's type, kind={{QuickView}}")))?;
+                    kind = Some(self.place(quote! { #ty }, pos, expr));
                 }
-                Attr::Static { name, value } => {
-                    let f = field(name).ok_or_else(|| self.error(&el.pos, format!("{name:?} is not a field name")))?;
-                    match value {
-                        Some(v) => {
-                            let s = &v[1..v.len() - 1];
-                            fields.push(quote! { #f: #s });
-                        }
-                        None => fields.push(quote! { #f: true }),
-                    }
+                Attr::Dynamic { name, .. } | Attr::Static { name, value: Some(_) } if name == "id" => id = Some(self.given(a)?),
+                Attr::Dynamic { name, expr, pos } if name == "assigns" => {
+                    let e = self.expr(expr, pos)?;
+                    assigns = self.place(quote! { ::core::clone::Clone::clone(&(#e)) }, pos, expr);
                 }
+                _ => return Err(self.error(&el.pos, "<.live_component> takes kind={Type}, id and assigns={...}: put what else it needs in its assigns")),
             }
         }
-        if !el.self_closed {
-            let inner = self.block(&el.children)?;
-            fields.push(quote! { inner: #inner });
+        if !el.self_closed && !el.children.iter().all(|n| matches!(n, Node::Text(t) if t.trim().is_empty())) {
+            return Err(self.error(&el.pos, "<.live_component> takes no inner block: write <.live_component .../>"));
         }
-        Ok(quote! { #rv::Dynamic::Nested(#rv::Template::render(&#ty { #(#fields),* }, cx)) })
+        let kind = kind.ok_or_else(|| self.error(&el.pos, "<.live_component> needs kind={Type}, the component's type"))?;
+        let id = id.ok_or_else(|| self.error(&el.pos, "<.live_component> needs an id, its own among those of its kind on the page"))?;
+        Ok(quote! { #rv::live_component::<_, #kind>(#id, #assigns) })
+    }
+
+    /// `<.async_result :let={dns} value={@dns}>`, with its slots `<:loading>` and
+    /// `<:failed :let={why}>`.
+    fn async_result(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let value = el.attrs.iter().find(|a| matches!(a, Attr::Dynamic { name, .. } if name == "value")).ok_or_else(|| self.error(&el.pos, "<.async_result> needs value={...}, an AsyncResult"))?;
+        if el.attrs.iter().any(|a| !matches!(a, Attr::Dynamic { name, .. } if name == "value" || name.starts_with(':'))) {
+            return Err(self.error(&el.pos, "<.async_result> takes :let and value={...}"));
+        }
+        let value = self.given(value)?;
+        let pat = self.pattern(el)?;
+        let (slots, inner): (Vec<&Node>, Vec<&Node>) = el.children.iter().partition(|n| matches!(n, Node::Element(e) if e.is_slot()));
+        let inner = self.block(inner)?;
+        let mut loading = quote! { #rv::Dynamic::Text(::std::string::String::new()) };
+        let mut failed = (quote! { __haplak_view_why }, quote! { #rv::Dynamic::Nested(#rv::pure::template::failed(__haplak_view_why, cx)) });
+        for n in slots {
+            let Node::Element(slot) = n else { continue };
+            let block = self.block(&slot.children)?;
+            let block = quote! { #rv::Dynamic::Nested(#block) };
+            match slot.name.as_str() {
+                ":loading" => loading = block,
+                ":failed" => failed = (self.pattern(slot)?, block),
+                other => return Err(self.error(&slot.pos, format!("<.async_result> has the slots <:loading> and <:failed>, not <{other}>"))),
+            }
+        }
+        let (why, failed) = failed;
+        Ok(quote! {{
+            let __haplak_view_result = &#value;
+            if let ::std::option::Option::Some(#pat) = __haplak_view_result.ok() {
+                #rv::Dynamic::Nested(#inner)
+            } else if let ::std::option::Option::Some(#why) = __haplak_view_result.error() {
+                #failed
+            } else {
+                #loading
+            }
+        }})
+    }
+
+    /// `<.inputs_for :let={line} form={@form} name="lines">`: its block for each of a form's
+    /// items, each a form whose inputs are the item's.
+    fn inputs_for(&mut self, el: &Element) -> syn::Result<Tokens> {
+        let rv = crate::krate();
+        let (mut form, mut name) = (None, None);
+        for a in &el.attrs {
+            match a {
+                Attr::Dynamic { name, .. } if name.starts_with(':') => {}
+                Attr::Dynamic { name: n, .. } if n == "form" => form = Some(self.given(a)?),
+                Attr::Dynamic { name: n, .. } | Attr::Static { name: n, value: Some(_) } if n == "name" => name = Some(self.given(a)?),
+                _ => return Err(self.error(&el.pos, "<.inputs_for> takes :let, form={...} and name=\"...\"")),
+            }
+        }
+        let form = form.ok_or_else(|| self.error(&el.pos, "<.inputs_for> needs form={...}"))?;
+        let name = name.ok_or_else(|| self.error(&el.pos, "<.inputs_for> needs name=\"...\""))?;
+        let pat = self.pattern(el)?;
+        let mut b = Block::default();
+        // So that an item is still one when nothing else of it is sent (an unticked box, say).
+        b.text("<input type=\"hidden\" name=\"");
+        b.slot(quote! { #rv::Dynamic::Text(#rv::escape(&__haplak_view_item.input_name("_index"))) });
+        b.text("\" value=\"");
+        b.slot(quote! { #rv::Dynamic::Text(__haplak_view_index.clone()) });
+        b.text("\">");
+        self.loops += 1;
+        for c in &el.children {
+            if let Node::Text(t) = c {
+                self.check_text(t, &el.pos)?;
+            }
+            self.node(&mut b, c)?;
+        }
+        self.loops -= 1;
+        let (statics, dyns) = b.finish();
+        let id = self.statics_ident();
+        Ok(quote! {{
+            static #id: &[&str] = &[#(#statics),*];
+            let (mut __haplak_view_entries, mut __haplak_view_keys) = (::std::vec::Vec::new(), ::std::vec::Vec::new());
+            for __haplak_view_item in #form.items(#name) {
+                let __haplak_view_index = ::std::string::ToString::to_string(&__haplak_view_item.index());
+                let #pat = &__haplak_view_item;
+                __haplak_view_entries.push(::std::vec![#(#dyns),*]);
+                __haplak_view_keys.push(__haplak_view_index);
+            }
+            #rv::Dynamic::List(#rv::Comprehension::new(#id, __haplak_view_entries, ::std::option::Option::Some(__haplak_view_keys)))
+        }})
     }
 }
 
@@ -874,7 +1197,7 @@ impl Gen {
                         _ => label = quote! { ::std::option::Option::Some(::std::convert::AsRef::<str>::as_ref(&(#e))) },
                     }
                 }
-                Attr::Dynamic { .. } => self.extra(&mut b, a)?,
+                Attr::Dynamic { .. } | Attr::Spread { .. } => self.extra(&mut b, a)?,
                 Attr::Static { name: n, value } => match (n.as_str(), value) {
                     ("form", _) => return Err(self.error(&el.pos, "<.input form={...}> takes the form as an expression")),
                     ("name", Some(v)) => {
@@ -1028,9 +1351,40 @@ impl Gen {
             }
             Attr::Static { name: n, value: Some(v) } => b.text(&format!(" {n}={v}")),
             Attr::Static { name: n, value: None } => b.text(&format!(" {n}")),
+            Attr::Spread { expr, pos } => {
+                let e = self.expr(expr, pos)?;
+                let e = self.place(quote! { #rv::Attrs::to_dynamic(&(#e)) }, pos, expr);
+                b.slot(quote! { #e });
+            }
         }
         Ok(())
     }
+}
+
+/// The built-in components whose `:let` names what their block is given.
+fn takes_pattern(el: &Element) -> bool {
+    matches!(el.name.as_str(), ".async_result" | ".inputs_for")
+}
+
+fn has_attr(el: &Element, wanted: &str) -> bool {
+    el.attrs.iter().any(|a| matches!(a, Attr::Static { name, .. } | Attr::Dynamic { name, .. } if name == wanted))
+}
+
+/// An attribute's text, as a component is given it: without HTML's character references.
+fn plain(text: &str) -> String {
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// `HomePage` as `home-page`, for an id.
+fn dashed(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_uppercase() && !out.is_empty() {
+            out.push('-');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
 }
 
 fn camel(s: &str) -> String {
@@ -1038,5 +1392,5 @@ fn camel(s: &str) -> String {
 }
 
 fn field(name: &str) -> Option<syn::Ident> {
-    syn::parse_str::<syn::Ident>(&name.replace('-', "_")).ok()
+    syn::parse_str::<syn::Ident>(name).ok()
 }

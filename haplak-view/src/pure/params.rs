@@ -58,7 +58,9 @@ impl Params {
 
     /// Whether the user has touched field `name` (always so for a submit).
     pub fn used(&self, name: &str) -> bool {
-        !self.0.contains_key(&format!("_unused_{name}"))
+        // An item's field (`lines[0][qty]`) is marked in its last part.
+        let at = name.rfind('[').filter(|_| name.ends_with(']')).map_or(0, |i| i + 1);
+        !self.0.contains_key(&format!("{}_unused_{}", &name[..at], &name[at..]))
     }
 
     /// The field that changed, for a `phx-change` event.
@@ -68,7 +70,7 @@ impl Params {
 
     /// The parameters with `_unused_` and `_target` entries removed.
     pub fn fields(&self) -> Params {
-        Params(self.0.iter().filter(|(k, _)| !k.starts_with("_unused_") && *k != "_target").map(|(k, v)| (k.clone(), v.clone())).collect())
+        Params(self.0.iter().filter(|(k, _)| !k.starts_with("_unused_") && !k.contains("[_unused_") && *k != "_target").map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 }
 

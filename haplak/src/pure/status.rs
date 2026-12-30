@@ -235,6 +235,7 @@ mod tests {
             addr: ([192, 0, 2, 10 + i as u8], 20410).into(),
             last_heard_ms: Some(1_500),
             functioning: (i as usize) < up,
+            stopped: false,
             rtt_us: Some(23_900),
             rtt_min_us: Some(21_000),
         };

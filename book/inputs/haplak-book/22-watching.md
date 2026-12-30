@@ -43,7 +43,7 @@ for admins), and lets only admins in, as haplak-auth's users page does. It shows
   to it, the latest and the lowest seen.
 
 The page looks again every second, so it's a live view of the cluster: stop a node and,
-within a few seconds, every other node's page shows it "not heard from". Each node's page is
+within a second or so (a few seconds, if it crashed), every other node's page shows it "not heard from". Each node's page is
 that node's view. Open `https://node2.kettle-and-crumb.example/admin/status` to see the
 cluster as node 2 does (each node's certificate carries its own name, Chapter 20, and you
 log in there separately, since a cookie belongs to one name). For a moment after a failure,

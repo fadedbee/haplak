@@ -5,7 +5,9 @@
 //! browser would show.  It follows live navigation; a full redirect is
 //! reported, not followed.
 
+use crate::pure::leave::Leave;
 use crate::pure::client::ClientTree;
+use crate::pure::html::escape;
 use base64::Engine;
 use crate::pure::params::encode;
 use crate::pure::protocol::{ChanMsg, SERIALIZER_VSN};
@@ -18,6 +20,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+/// The browser that [`http`] and [`LiveClient`] say they are.
+pub const USER_AGENT: &str = "haplak-view LiveClient";
 
 /// How long to wait for any one reply.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
@@ -53,7 +58,7 @@ impl HttpReply {
 /// `application/x-www-form-urlencoded`.
 pub async fn http(addr: SocketAddr, method: &str, path: &str, cookie: Option<&str>, form: &[(&str, &str)]) -> Result<HttpReply, String> {
     let body = urlencode(form);
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nUser-Agent: {USER_AGENT}\r\n");
     if let Some(c) = cookie {
         head += &format!("Cookie: {c}\r\n");
     }
@@ -158,10 +163,16 @@ pub struct LiveClient {
     next_file: u64,
     /// Events pushed for the page's hooks, not yet taken.
     events: Vec<(String, Value)>,
+    /// The last answer to a hook's event, not yet taken.
+    reply: Option<Value>,
+    /// What the app's JavaScript gives on each join.
+    params: Value,
     /// The page's scripts and stylesheets, named on each join.
     tracked: Vec<String>,
     /// The protocol the node chose for the socket, if it chose one.
     protocol: Option<String>,
+    /// Told that the node can't serve, while this waited for something else.
+    limited: bool,
 }
 
 /// Where [`LiveClient::connect_moved`] sends its socket.
@@ -176,6 +187,14 @@ impl LiveClient {
     /// connects and joins it, as a browser would.
     pub async fn connect(addr: SocketAddr, path: &str, cookie: Option<&str>) -> Result<LiveClient, String> {
         Self::open(addr, path, cookie, None, "").await
+    }
+
+    /// As [`connect`](Self::connect), with what the app's JavaScript would give in
+    /// `window.HaplakParams` ([`LiveContext::connect_params`](crate::LiveContext::connect_params)).
+    pub async fn connect_with(addr: SocketAddr, path: &str, cookie: Option<&str>, params: &[(&str, &str)]) -> Result<LiveClient, String> {
+        let mut given = serde_json::Map::new();
+        given.extend(params.iter().map(|(k, v)| (k.to_string(), json!(v))));
+        Self::open_with(addr, path, cookie, None, "", Value::Object(given)).await
     }
 
     /// As [`connect`](Self::connect), for a page at the name `page` (its socket's `Origin`)
@@ -203,6 +222,10 @@ impl LiveClient {
     }
 
     async fn open(addr: SocketAddr, path: &str, cookie: Option<&str>, moved: Option<Moved<'_>>, query: &str) -> Result<LiveClient, String> {
+        Self::open_with(addr, path, cookie, moved, query, json!({})).await
+    }
+
+    async fn open_with(addr: SocketAddr, path: &str, cookie: Option<&str>, moved: Option<Moved<'_>>, query: &str, params: Value) -> Result<LiveClient, String> {
         let page = http(addr, "GET", path, cookie, &[]).await?;
         if page.status != 200 {
             return Err(format!("GET {path}: {} {}", page.status, page.location().unwrap_or("")));
@@ -218,6 +241,7 @@ impl LiveClient {
         let session = attr_after(&page.body, "data-phx-main", "data-phx-session").ok_or("no data-phx-session")?.to_string();
         let mut req = format!("ws://{addr}/live/websocket?_csrf_token={}&vsn={SERIALIZER_VSN}{query}", encode(&csrf)).into_client_request().map_err(|e| e.to_string())?;
         let h = req.headers_mut();
+        h.insert("User-Agent", tokio_tungstenite::tungstenite::http::HeaderValue::from_static(USER_AGENT));
         let parse = |v: String| v.parse().map_err(|_| format!("bad header value {v:?}"));
         match &moved {
             None => {
@@ -253,8 +277,11 @@ impl LiveClient {
             to_follow: None,
             next_file: 0,
             events: Vec::new(),
+            reply: None,
+            params,
             tracked: tracked_files(&page.body, addr),
             protocol,
+            limited: false,
         };
         match c.join(json!({"url": format!("http://{addr}{path}")}), None).await? {
             Outcome::Stayed => Ok(c),
@@ -282,9 +309,14 @@ impl LiveClient {
         &self.tracked
     }
 
-    /// The view's HTML, as the browser has it.
+    /// The view's HTML, as the browser has it. Panics if two elements with `:animate` have the same
+    /// id, as the browser couldn't tell them apart (a component drawn twice in the page, say).
     pub fn html(&self) -> String {
-        self.tree.to_html()
+        let html = self.tree.to_html();
+        if let Some(id) = crate::pure::animate::repeated_id(&html) {
+            panic!("two elements have the id {id:?}, so :animate can't tell them apart: give each an id of its own");
+        }
+        html
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -333,8 +365,17 @@ impl LiveClient {
         }
     }
 
+    /// Notes whether the node says that it can't serve, or that it can again, for
+    /// [`told_to_leave`](Self::told_to_leave). It may say so before the view has joined.
+    fn note_limited(&mut self, m: &ChanMsg) {
+        if m.topic == crate::pure::leave::TOPIC {
+            self.limited = m.event == crate::pure::leave::EVENT && m.payload["reason"] == Leave::CannotServe.as_str();
+        }
+    }
+
     /// Takes a pushed message for this view.
     fn on_push(&mut self, m: ChanMsg) {
+        self.note_limited(&m);
         if m.topic != self.topic {
             return;
         }
@@ -361,6 +402,9 @@ impl LiveClient {
 
     /// Takes the hooks' events (`e`) out of a render or diff.
     fn keep_events(&mut self, diff: &mut Value) {
+        if let Some(reply) = diff.as_object_mut().and_then(|d| d.remove("r")) {
+            self.reply = Some(reply);
+        }
         let Some(Value::Array(events)) = diff.as_object_mut().and_then(|d| d.remove("e")) else { return };
         for e in events {
             if let Some(name) = e[0].as_str() {
@@ -374,10 +418,62 @@ impl LiveClient {
         std::mem::take(&mut self.events)
     }
 
-    /// What a hook's `pushEvent(event, payload)` sends.
+    /// What a hook's `pushEvent(event, payload)` sends, from an element of the page's own.
     pub async fn hook(&mut self, event: &str, payload: Value) -> Result<Outcome, String> {
         let resp = self.call("event", json!({"type": "hook", "event": event, "value": payload})).await?;
         self.settle(resp).await
+    }
+
+    /// As [`hook`](Self::hook), from the element with this id, whose stateful component hears it
+    /// (or the page, if it's in none).
+    pub async fn hook_in(&mut self, id: &str, event: &str, payload: Value) -> Result<Outcome, String> {
+        let cid = self.tree.component_with(&format!("id=\"{id}\""));
+        let resp = self.call("event", json!({"type": "hook", "event": event, "value": payload, "cid": cid})).await?;
+        self.settle(resp).await
+    }
+
+    /// The last answer to a hook's event ([`LiveContext::reply`](crate::LiveContext::reply)), if
+    /// not yet taken.
+    pub fn take_reply(&mut self) -> Option<Value> {
+        self.reply.take()
+    }
+
+    /// The component that an event of this kind (`phx-click`) goes to: that of the `phx-target`
+    /// of the first element with it, after the element with the id `within` if that's given.
+    fn target(&self, kind: &str, event: &str, within: Option<&str>) -> Option<u64> {
+        let html = self.html();
+        let from = within.map_or(Some(0), |id| html.find(&format!("id=\"{id}\"")))?;
+        let html = &html[from..];
+        let tag = |i: usize| {
+            let start = html[..i].rfind('<').unwrap_or(0);
+            &html[start..i + html[i..].find('>').unwrap_or(html.len() - i)]
+        };
+        let number = |tag: &str, after: &str| {
+            let rest = &tag[tag.find(after)? + after.len()..];
+            rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+        };
+        match html.find(&format!("{kind}=\"{}\"", escape(event))) {
+            Some(i) => number(tag(i), "phx-target=\""),
+            // In a `Js` command.
+            None => number(tag(html.find(&format!("&quot;event&quot;:&quot;{}&quot;", escape(event)))?), "&quot;target&quot;:"),
+        }
+    }
+
+    /// Tells the server which components have gone from the page, as the client does: it asks
+    /// first, as they may be about to come back.
+    async fn components_gone(&mut self) -> Result<(), String> {
+        let unseen = self.tree.unseen();
+        if unseen.is_empty() {
+            return Ok(());
+        }
+        self.call("cids_will_destroy", json!({"cids": unseen})).await?;
+        let gone: Vec<u64> = self.tree.unseen().into_iter().filter(|n| unseen.contains(n)).collect();
+        if !gone.is_empty() {
+            let resp = self.call("cids_destroyed", json!({"cids": gone})).await?;
+            let forgotten: Vec<u64> = resp["cids"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            self.tree.forget(&forgotten);
+        }
+        Ok(())
     }
 
     /// Sends `event` and waits for its reply, merging pushes meanwhile.
@@ -406,7 +502,9 @@ impl LiveClient {
         let mut payload = how;
         payload["session"] = json!(self.session);
         payload["static"] = Value::Null;
-        payload["params"] = json!({"_mounts": self.mounts, "_track_static": self.tracked});
+        payload["params"] = self.params.clone();
+        payload["params"]["_mounts"] = json!(self.mounts);
+        payload["params"]["_track_static"] = json!(self.tracked);
         payload["flash"] = flash.map_or(Value::Null, |f| json!(f));
         let jr = self.take_ref();
         self.join_ref = jr.clone();
@@ -419,6 +517,7 @@ impl LiveClient {
         loop {
             let m = self.recv(TIMEOUT).await?;
             if !(m.event == "phx_reply" && m.msg_ref.as_deref() == Some(r.as_str())) {
+                self.note_limited(&m);
                 continue;
             }
             let resp = &m.payload["response"];
@@ -468,6 +567,9 @@ impl LiveClient {
         if let Some(d) = resp.get("diff") {
             self.merge(d.clone());
         }
+        if !resp["live_redirect"].is_object() {
+            self.components_gone().await?;
+        }
         if resp["live_redirect"].is_object() {
             return self.follow(&resp["live_redirect"]).await;
         }
@@ -484,10 +586,23 @@ impl LiveClient {
         Ok(self.pushed.take().unwrap_or(Outcome::Stayed))
     }
 
-    /// A `phx-click` with `phx-value-*` values.
+    /// A `phx-click` with `phx-value-*` values. If the first element with it has a component for
+    /// its `phx-target`, that hears it.
     pub async fn click(&mut self, event: &str, values: &[(&str, &str)]) -> Result<Outcome, String> {
+        let cid = self.target("phx-click", event, None);
+        self.click_at(cid, event, values).await
+    }
+
+    /// As [`click`](Self::click), on the first element with it from the one with this id on: for
+    /// one of several components of a kind.
+    pub async fn click_in(&mut self, id: &str, event: &str, values: &[(&str, &str)]) -> Result<Outcome, String> {
+        let cid = self.target("phx-click", event, Some(id));
+        self.click_at(cid, event, values).await
+    }
+
+    async fn click_at(&mut self, cid: Option<u64>, event: &str, values: &[(&str, &str)]) -> Result<Outcome, String> {
         let value: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-        let resp = self.call("event", json!({"type": "click", "event": event, "value": value})).await?;
+        let resp = self.call("event", json!({"type": "click", "event": event, "value": value, "cid": cid})).await?;
         self.settle(resp).await
     }
 
@@ -495,23 +610,30 @@ impl LiveClient {
     /// handled: its ref.
     pub async fn click_later(&mut self, event: &str, values: &[(&str, &str)]) -> Result<String, String> {
         let value: serde_json::Map<String, Value> = values.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-        let topic = self.topic.clone();
-        self.send(Some(self.join_ref.clone()), &topic, "event", json!({"type": "click", "event": event, "value": value})).await
+        let (topic, cid) = (self.topic.clone(), self.target("phx-click", event, None));
+        self.send(Some(self.join_ref.clone()), &topic, "event", json!({"type": "click", "event": event, "value": value, "cid": cid})).await
     }
 
     /// A `phx-change` on a form: `form` holds every field, `target` the one
     /// just changed; fields not yet touched are in `unused`.
     pub async fn change(&mut self, event: &str, form: &[(&str, &str)], target: &str, unused: &[&str]) -> Result<Outcome, String> {
-        let mut fields: Vec<(String, String)> = unused.iter().map(|u| (format!("_unused_{u}"), String::new())).collect();
+        // An item's field (`lines[0][qty]`) is marked in its last part.
+        let mark = |name: &str| {
+            let (item, field) = name.split_at(name.rfind('[').map_or(0, |i| i + 1));
+            format!("{item}_unused_{field}")
+        };
+        let mut fields: Vec<(String, String)> = unused.iter().map(|u| (mark(u), String::new())).collect();
         fields.extend(form.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         let value = fields.iter().map(|(k, v)| format!("{}={}", encode(k), encode(v))).collect::<Vec<_>>().join("&");
-        let resp = self.call("event", json!({"type": "form", "event": event, "value": value, "meta": {"_target": target}})).await?;
+        let cid = self.target("phx-change", event, None);
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": value, "meta": {"_target": target}, "cid": cid})).await?;
         self.settle(resp).await
     }
 
     /// A `phx-submit`.
     pub async fn submit(&mut self, event: &str, form: &[(&str, &str)]) -> Result<Outcome, String> {
-        let resp = self.call("event", json!({"type": "form", "event": event, "value": urlencode(form), "meta": {}})).await?;
+        let cid = self.target("phx-submit", event, None);
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": urlencode(form), "meta": {}, "cid": cid})).await?;
         self.settle(resp).await
     }
 
@@ -551,8 +673,9 @@ impl LiveClient {
             }
             let m = self.recv(left).await?;
             self.on_push(m);
-            if let Some(redirect) = self.to_follow.take() {
-                self.follow(&redirect).await?;
+            match self.to_follow.take() {
+                Some(redirect) => drop(self.follow(&redirect).await?),
+                None => self.components_gone().await?,
             }
         }
     }
@@ -561,13 +684,16 @@ impl LiveClient {
     /// taking pushes meanwhile: why. A stopping node (`"stopping"`) then closes the socket, which
     /// this waits for; one that can't serve (`"cannot-serve"`) leaves it open.
     pub async fn told_to_leave(&mut self, timeout: Duration) -> Result<String, String> {
+        if std::mem::take(&mut self.limited) {
+            return Ok(Leave::CannotServe.as_str().into());
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let m = self.recv(left).await?;
             if m.topic == crate::pure::leave::TOPIC && m.event == crate::pure::leave::EVENT {
                 let why = m.payload["reason"].as_str().unwrap_or("").to_string();
-                if why == crate::pure::leave::Leave::CannotServe.as_str() {
+                if why == Leave::CannotServe.as_str() {
                     return Ok(why);
                 }
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -588,6 +714,7 @@ impl LiveClient {
         loop {
             let m = self.recv(deadline.saturating_duration_since(tokio::time::Instant::now())).await?;
             if m.topic == crate::pure::leave::TOPIC && m.event == crate::pure::leave::STAY_EVENT {
+                self.limited = false;
                 return Ok(());
             }
             self.on_push(m);
@@ -613,9 +740,26 @@ impl LiveClient {
                 json!({"path": name, "ref": r, "name": f.name, "relative_path": "", "type": f.media_type, "size": f.content.len(), "last_modified": 0})
             })
             .collect();
-        let resp = self.call("event", json!({"type": "form", "event": event, "value": "", "meta": {"_target": name}, "uploads": {upload_ref: metas}})).await?;
+        let cid = self.target("phx-change", event, None);
+        let resp = self.call("event", json!({"type": "form", "event": event, "value": "", "meta": {"_target": name}, "uploads": {upload_ref: metas}, "cid": cid})).await?;
         self.settle(resp).await?;
         Ok(refs)
+    }
+
+    /// Chooses `files` for an upload that goes elsewhere
+    /// ([`LiveContext::allow_external_upload`](crate::LiveContext::allow_external_upload)), and
+    /// says they've got there, sending none: what the uploader was given for each (as JSON), or
+    /// the refusals.
+    pub async fn upload_elsewhere(&mut self, event: &str, name: &str, files: &[TestFile<'_>]) -> Result<Result<Vec<Value>, Vec<(String, String)>>, String> {
+        let refs = self.choose(event, name, files).await?;
+        let started = match self.preflight(name, &refs, files).await? {
+            Ok(t) => t,
+            Err(errors) => return Ok(Err(errors)),
+        };
+        for r in &refs {
+            self.progress(name, r, 100).await?;
+        }
+        Ok(Ok(started.iter().map(|(_, how, _)| serde_json::from_str(how).unwrap_or(Value::Null)).collect()))
     }
 
     /// The preflight for chosen files: their tokens by entry ref, or the
@@ -632,7 +776,8 @@ impl LiveClient {
             return Ok(Err(errors.iter().map(|e| (e[0].as_str().unwrap_or("").to_string(), e[1].as_str().unwrap_or("").to_string())).collect()));
         }
         let chunk = resp["config"]["chunk_size"].as_u64().unwrap_or(64_000) as usize;
-        Ok(Ok(refs.iter().map(|r| (r.clone(), resp["entries"][r].as_str().unwrap_or("").to_string(), chunk)).collect()))
+        let token = |r: &String| resp["entries"][r].as_str().map_or_else(|| resp["entries"][r].to_string(), String::from);
+        Ok(Ok(refs.iter().map(|r| (r.clone(), token(r), chunk)).collect()))
     }
 
     /// Joins entry `entry_ref`'s `lvu:` channel with `token`, returning

@@ -1,0 +1,14 @@
+<div id={format!("quick-{}", @product.id)}
+     class={if @open { "quick open" } else { "quick" }}>
+  <button phx-click="toggle" phx-target={@myself}
+          aria-expanded={if @open { "true" } else { "false" }}>
+    {t("app-quick-view")}
+  </button>
+  <p :if={@open}>{&@product.description}</p>
+  <.form :if={@open} action={paths::add_to_basket()}>
+    <input type="hidden" name="product" value={@product.id}>
+    <button disabled={@product.available == 0}>
+      {t("app-basket-add")}
+    </button>
+  </.form>
+</div>

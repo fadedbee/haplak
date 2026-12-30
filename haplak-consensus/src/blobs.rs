@@ -99,6 +99,9 @@ struct Inner {
     /// last counted them, adjusted as items come and go.
     blob_count: u64,
     blob_bytes: u64,
+    /// While a pass of the sweep is under way, the items that have come since it began and that it
+    /// hasn't counted, and their bytes: they may be in a shard that it has finished with.
+    uncounted: Option<HashMap<Commitment, u64>>,
     sweeps: u64,
     orphans_deleted: u64,
     /// The items the log names, kept while the application doesn't track
@@ -206,6 +209,7 @@ impl Blobs {
             inner: Arc::new(Mutex::new(Inner {
                 blob_count: 0,
                 blob_bytes: 0,
+                uncounted: None,
                 sweeps: 0,
                 orphans_deleted: 0,
                 named: Some(HashSet::new()),
@@ -280,6 +284,9 @@ impl Blobs {
         remove(&self.path("blobs", &format!("{hex}.data")))?;
         g.blob_count = g.blob_count.saturating_sub(1);
         g.blob_bytes = g.blob_bytes.saturating_sub(len);
+        if let Some(u) = &mut g.uncounted {
+            u.remove(c);
+        }
         Ok(true)
     }
 
@@ -287,6 +294,9 @@ impl Blobs {
     fn now_held(g: &mut Inner, c: &Commitment, len: u64) {
         g.blob_count += 1;
         g.blob_bytes += len;
+        if let Some(u) = &mut g.uncounted {
+            u.insert(*c, len);
+        }
         g.missing.remove(c);
     }
 
@@ -414,6 +424,17 @@ impl Blobs {
     /// The items named by decided slots that this node lacks.
     pub fn missing(&self) -> Vec<Commitment> {
         self.lock().missing.iter().copied().collect()
+    }
+
+    /// Whether item `c` is one of them.
+    pub(crate) fn is_missing(&self, c: &Commitment) -> bool {
+        self.lock().missing.contains(c)
+    }
+
+    /// Up to `n` of them, passing over any to `skip`.  It doesn't copy them all, as there may be
+    /// very many (on a new node, say).
+    pub(crate) fn some_missing(&self, n: usize, skip: impl Fn(&Commitment) -> bool) -> Vec<Commitment> {
+        self.lock().missing.iter().filter(|c| !skip(c)).take(n).copied().collect()
     }
 
     /// Opens item `c`'s data and manifest, blobs or incoming.
@@ -780,13 +801,16 @@ impl Blobs {
     /// fetched again); an item not live is deleted
     /// once it has been found so for `grace` and its file is that old; and
     /// live items not held are noted missing, to fetch.  At the end of a
-    /// pass, the counts of items held are set from what it found.
+    /// pass, the counts of items held are set from what it found, and what has come since.
     pub fn sweep_some(&self, st: &mut SweepState, budget: usize, grace: Duration, live: impl FnOnce(u8) -> Option<HashSet<Commitment>>) -> io::Result<Swept> {
         if st.shard > 255 {
             return Ok(Swept::PassDone);
         }
         let shard = st.shard as u8;
         if st.files.is_none() {
+            if shard == 0 {
+                self.lock().uncounted = Some(HashMap::new());
+            }
             st.files = Some(fs::read_dir(self.dir.join("blobs").join(format!("{shard:02x}")))?);
             st.live = live(shard);
             st.seen.clear();
@@ -810,17 +834,24 @@ impl Blobs {
     fn sweep_item(&self, st: &mut SweepState, p: &Path, c: Commitment, grace: Duration) -> io::Result<()> {
         st.seen.insert(c);
         let data = p.with_extension("data");
-        let manifest = fs::read(p).ok().and_then(|b| Manifest::from_bytes(&b));
-        let len = fs::metadata(&data).map(|m| m.len()).ok();
-        let ok = manifest.as_ref().is_some_and(|m| m.commitment() == c && Some(m.len) == len);
+        // Its length, if it's whole.
+        let whole = || {
+            let m = Manifest::from_bytes(&fs::read(p).ok()?)?;
+            let len = fs::metadata(&data).ok()?.len();
+            (m.commitment() == c && m.len == len).then_some(len)
+        };
+        let len = whole();
         let mut g = self.lock();
-        if !ok {
+        // One that isn't may have been looked at as it was put here, which is done with the lock held.
+        let Some(len) = len.or_else(whole) else {
             // Damaged: deleted, and fetched again.
             self.remove_held(&mut g, &c)?;
             g.missing.insert(c);
             return Ok(());
+        };
+        if let Some(u) = &mut g.uncounted {
+            u.remove(&c);
         }
-        let len = len.unwrap_or(0);
         if st.live.as_ref().is_none_or(|l| l.contains(&c)) {
             st.unreferenced.remove(&c);
             (st.count, st.bytes) = (st.count + 1, st.bytes + len);
@@ -854,7 +885,8 @@ impl Blobs {
             return Ok(Swept::Working);
         }
         let mut g = self.lock();
-        (g.blob_count, g.blob_bytes) = (st.count, st.bytes);
+        let since = g.uncounted.take().unwrap_or_default();
+        (g.blob_count, g.blob_bytes) = (st.count + since.len() as u64, st.bytes + since.values().sum::<u64>());
         let seen = std::mem::take(&mut st.unreferenced_seen);
         st.unreferenced.retain(|c, _| seen.contains(c));
         st.passes += 1;
@@ -1009,6 +1041,25 @@ mod tests {
         decide(&s, young.clone());
         pass(&s, &mut st, Duration::from_secs(3600), &|shard| Some(live.iter().filter(|c| c.0[0] == shard).copied().collect()));
         assert!(held(&young[0].c), "kept for the grace period");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn items_that_come_during_a_pass_are_counted_once() {
+        let (dir, s) = store("during");
+        // Of 60 items, some are bound to be in shards that the pass has finished with, and some in others.
+        decide(&s, items(&s, &(0..20).collect::<Vec<u8>>()));
+        let mut st = SweepState::default();
+        for shard in 0..=255u16 {
+            if shard == 128 {
+                decide(&s, items(&s, &(20..60).collect::<Vec<u8>>()));
+            }
+            while st.shard == shard && s.sweep_some(&mut st, 1, Duration::ZERO, |_| None).unwrap() == Swept::Working {}
+        }
+        let counts = s.counts();
+        assert_eq!((counts.sweeps, counts.blobs, counts.blob_bytes), (1, 60, 600));
+        pass(&s, &mut st, Duration::ZERO, &|_| None);
+        assert_eq!((s.counts().sweeps, s.counts().blobs), (2, 60));
         let _ = fs::remove_dir_all(&dir);
     }
 

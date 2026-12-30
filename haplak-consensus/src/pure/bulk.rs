@@ -378,16 +378,14 @@ pub struct FetchPolicy {
 impl FetchPolicy {
     /// The peer to ask after `last` (round robin, never this node).
     pub fn next_peer(&self, last: Option<NodeId>) -> Option<NodeId> {
-        if self.n < 2 {
-            return None;
-        }
-        let mut p = last.unwrap_or(self.me);
-        loop {
-            p = (p + 1) % self.n as NodeId;
-            if p != self.me {
-                return Some(p);
-            }
-        }
+        self.next_peer_up(last, |_| true)
+    }
+
+    /// The peer to ask after `last`, of those that are `up`: waiting for one that has stopped
+    /// would hold up the other missing items too.  `last` itself, if it's the only one.
+    pub fn next_peer_up(&self, last: Option<NodeId>, up: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+        let (n, last) = (self.n as NodeId, last.unwrap_or(self.me));
+        (1..=n).map(|i| (last + i) % n).find(|&p| p != self.me && up(p))
     }
 
     /// Accepts piece `index` of item `c`, given what is being fetched; the
@@ -450,6 +448,9 @@ mod tests {
         let c = m.commitment();
         let p = FetchPolicy { me: 0, n: 3, patience_ms: 5000 };
         assert_eq!((p.next_peer(None), p.next_peer(Some(1)), p.next_peer(Some(2))), (Some(1), Some(2), Some(1)));
+        assert_eq!((p.next_peer_up(None, |i| i != 1), p.next_peer_up(Some(2), |i| i != 1)), (Some(2), Some(2)), "node 1 has stopped");
+        assert_eq!(p.next_peer_up(Some(1), |_| false), None, "nobody to ask");
+        assert_eq!(FetchPolicy { me: 0, n: 1, patience_ms: 5000 }.next_peer(None), None, "alone");
         let mut f = Fetching { peer: 1, until: 0, next: 0, manifest: None };
         let other = Manifest::of([3; NONCE_LEN], &content);
         assert_eq!(p.accept(&mut f, &c, &other.bytes(), 0, &content[..PIECE], 1), None, "a manifest for another item");

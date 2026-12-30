@@ -10,6 +10,8 @@ mod picture;
 mod product;
 mod product_form;
 mod product_list;
+mod quick_view;
+mod recent_orders;
 mod search;
 mod stock;
 
@@ -50,6 +52,7 @@ pub fn account_routes(pages: LiveSession<App>) -> LiveSession<App> {
 pub fn admin_routes(pages: LiveSession<App>) -> LiveSession<App> {
     pages
         .live::<stock::StockPage>(paths::STOCK)
+        .live::<recent_orders::RecentOrders>(paths::RECENT_ORDERS)
         .live::<picture::PicturePage>(paths::EDIT_PICTURE)
         .live::<product_form::ProductForm>(paths::NEW_PRODUCT)
         .live::<product_form::ProductForm>(paths::EDIT_PRODUCT)

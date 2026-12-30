@@ -880,8 +880,10 @@ impl Database {
             if status.quorum() {
                 return Ok(());
             }
-            // A node that has just started may not have heard from the others yet.
-            if status.uptime_ms >= status.alive_ms || Instant::now() >= deadline {
+            // A node that has just started may not have heard from the others yet; but there's no
+            // use waiting if too many of them have said that they were stopping.
+            let hopeless = status.nodes.iter().filter(|n| !n.stopped).count() * 2 <= status.nodes.len();
+            if hopeless || status.uptime_ms >= status.alive_ms || Instant::now() >= deadline {
                 return Err(Error::NoMajority);
             }
             std::thread::sleep(Duration::from_millis(20));

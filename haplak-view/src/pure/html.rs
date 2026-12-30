@@ -219,6 +219,93 @@ macro_rules! display_attr {
 }
 display_attr!(char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64);
 
+/// Attributes that a component passes on: a template writes them with `<button {@rest}>`, and a
+/// component is given them by a field marked `#[prop(rest)]`, which takes every attribute in its
+/// tag that isn't one of its own fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Attrs(String);
+
+impl Attrs {
+    pub fn new() -> Self {
+        Attrs::default()
+    }
+
+    /// With one more attribute.
+    pub fn with(mut self, name: &str, value: &(impl AttrValue + ?Sized)) -> Self {
+        self.push(name, value);
+        self
+    }
+
+    pub fn push(&mut self, name: &str, value: &(impl AttrValue + ?Sized)) {
+        if let Dynamic::Text(t) = value.attr(name) {
+            self.0.push_str(&t);
+        }
+    }
+
+    pub fn extend(&mut self, others: &Attrs) {
+        self.0.push_str(&others.0);
+    }
+
+    /// With `others` too.
+    pub fn and(mut self, others: &Attrs) -> Self {
+        self.extend(others);
+        self
+    }
+
+    /// The attributes as HTML, each with a space before it.
+    pub fn to_dynamic(&self) -> Dynamic {
+        Dynamic::Text(self.0.clone())
+    }
+}
+
+/// Whether `html` is one element (with comments and space around it, perhaps), as LiveView's
+/// client needs a stateful component to be.
+pub fn is_one_element(html: &str) -> bool {
+    const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+    let (mut rest, mut depth, mut elements) = (html, 0usize, 0usize);
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("<!--") {
+            rest = r.find("-->").map_or("", |i| &r[i + 3..]);
+        } else if let Some(r) = rest.strip_prefix("</") {
+            depth = depth.saturating_sub(1);
+            rest = r.find('>').map_or("", |i| &r[i + 1..]);
+        } else if rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            elements += usize::from(depth == 0);
+            let name = rest[1..].split(|c: char| c.is_whitespace() || matches!(c, '>' | '/')).next().unwrap_or("").to_ascii_lowercase();
+            let Some(end) = tag_end(rest) else { return false };
+            let closed = rest[..end].ends_with("/>") || VOID.contains(&name.as_str());
+            rest = &rest[end..];
+            if matches!(name.as_str(), "script" | "style" | "textarea" | "title") && !closed {
+                let close = format!("</{name}");
+                let Some(i) = rest.to_ascii_lowercase().find(&close) else { return false };
+                rest = &rest[i..];
+            }
+            depth += usize::from(!closed);
+        } else {
+            let c = rest.chars().next().unwrap_or(' ');
+            if depth == 0 && !c.is_whitespace() {
+                return false;
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    elements == 1 && depth == 0
+}
+
+/// Where the tag that `html` starts with ends, after its `>`.
+fn tag_end(html: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in html.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(i + 1),
+            (Some(q), c) if c == q => quote = None,
+            _ => {}
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +338,21 @@ mod tests {
         assert_eq!(text(false.attr("disabled")), "");
         assert_eq!(text(None::<&str>.attr("class")), "");
         assert_eq!(text(7u32.attr("size")), " size=\"7\"");
+    }
+
+    #[test]
+    fn a_component_is_one_element() {
+        for one in ["<p>a</p>", " <!-- x --> <div class=\"a>b\"><p>a</p><br><img src=x></div>\n", "<input>", "<br/>", "<style>a > b {}</style>"] {
+            assert!(is_one_element(one), "{one}");
+        }
+        for not in ["", "a", "<p>a</p><p>b</p>", "<p>a</p> b", "<p>", "<input><input>"] {
+            assert!(!is_one_element(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn attributes_are_passed_on() {
+        let a = Attrs::new().with("id", "x\"y").with("disabled", &true).with("title", &None::<&str>);
+        assert_eq!(a.and(&Attrs::new().with("phx-click", "go")).to_dynamic(), Dynamic::Text(" id=\"x&quot;y\" disabled phx-click=\"go\"".into()));
     }
 }

@@ -87,6 +87,10 @@ function page(conf, host = "shop.example") {
     LiveView: { LiveSocket: function (_url, _socket, o) { opts = o; this.getSocket = () => socket; this.connect = () => { if (o.transport) new o.transport("wss://" + host + "/live/websocket?vsn=2.0.0"); }; } },
   };
   vm.runInNewContext(APP_JS, context);
+  assert.equal(sockets.length, 0, "it connects once the app's own scripts, after this one, have run");
+  listeners.DOMContentLoaded.forEach((f) => f());
+  listeners.load.forEach((f) => f());
+  assert.equal(sockets.length, 1, "once");
   // The page's first socket opens: it has joined, as every case below begins.
   const first = sockets.shift();
   assert.equal(first.url, `wss://${host}/live/websocket?vsn=2.0.0`, "the page's own name first");
@@ -94,6 +98,8 @@ function page(conf, host = "shop.example") {
   return {
     Transport: opts.transport,
     Mover: context.window.HaplakMover,
+    opts,
+    window: context.window,
     first,
     sockets,
     socket,
@@ -424,6 +430,24 @@ for (const [what, value, sent, reloads] of [["typed", "vim", false, 0], ["emptie
   p.wait(250);
   assert.deepEqual((await p.questions()).map((q) => q.host), ["127.0.0.1:8081", "127.0.0.1:8082"]);
 }
+// It says so at once, however long it was told to wait before asking, and asks only after that.
+{
+  const p = page(LAPTOP, "127.0.0.1:8081");
+  connect(p);
+  p.sockets[0].open();
+  p.tell("leave", { reason: "cannot-serve", wait: 1500 });
+  assert.equal(p.limited.hidden, false);
+  p.wait(1499);
+  assert.equal((await p.questions()).length, 0);
+  p.wait(251);
+  const qs = await p.questions();
+  assert.equal(qs.length, 1);
+  // The wait is only before the first round.
+  qs[0].say("limited");
+  await p.questions();
+  p.wait(1250);
+  assert.equal((await p.questions()).length, 1);
+}
 // Its node serves again: it says no more, stops asking, and a later loss is only a loss.
 {
   const p = page(SHOP);
@@ -485,6 +509,21 @@ for (const [what, value, sent, reloads] of [["typed", "vim", false, 0], ["emptie
   new p.Transport("wss://shop.example/live/websocket?vsn=2.0.0");
   assert.equal(p.sockets[0].url, "wss://node1.shop.example/live/websocket?vsn=2.0.0&haplak_moved=stopping&haplak_tries=1");
   assert.deepEqual(plain(p.sockets[0].protocols), ["phoenix", "base64url.bearer.phx." + Buffer.from("new.sig").toString("base64url")]);
+}
+
+// What the app's own scripts give: parameters, as they are each time the page connects, that can't
+// take the place of the page's own, and uploaders.
+{
+  const p = page(SHOP);
+  assert.deepEqual(plain(p.opts.params()), { _csrf_token: "csrf.sig", _tz: "Europe/London" });
+  p.window.HaplakParams = { width: 1280, _csrf_token: "mine" };
+  assert.deepEqual(plain(p.opts.params()), { width: 1280, _csrf_token: "csrf.sig", _tz: "Europe/London" });
+  let n = 0;
+  p.window.HaplakParams = () => ({ n: (n += 1) });
+  assert.deepEqual([p.opts.params().n, p.opts.params().n], [1, 2]);
+  const store = () => {};
+  p.window.HaplakUploaders.Store = store;
+  assert.equal(p.opts.uploaders.Store, store);
 }
 
 console.log("rehome: ok");

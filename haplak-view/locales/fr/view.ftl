@@ -48,3 +48,4 @@ view-size-bytes = { $n ->
 }
 view-size-kb = { $n } ko
 view-size-mb = { $n } Mo
+view-load-failed = Cette partie de la page n’a pas pu être chargée.

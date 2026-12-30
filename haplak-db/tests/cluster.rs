@@ -239,6 +239,13 @@ fn leave_only_the_first(dbs: &mut Vec<Database>) {
     std::thread::scope(|s| others.into_iter().for_each(|db| drop(s.spawn(move || db.shutdown().unwrap()))));
 }
 
+/// The same, but they vanish, as in a crash: node 0 finds out only from their silence.
+fn crash_all_but_the_first(dbs: &mut Vec<Database>) {
+    let others = dbs.split_off(1);
+    others.iter().for_each(|db| db.node().crash().unwrap());
+    others.into_iter().for_each(|db| db.shutdown().unwrap());
+}
+
 fn reopen(dir: &std::path::Path, i: u16, peers: Vec<haplak_consensus::Peer>) -> Database {
     Database::open(node(dir, i, peers), Models::new().define::<Account>().unwrap(), config(dir, i)).unwrap()
 }
@@ -281,7 +288,7 @@ fn without_a_majority_a_write_fails_at_once_and_saves_nothing() {
 fn a_write_cut_short_is_unknown_and_settled_once_a_majority_is_back() {
     let (dir, mut dbs, peers) = cluster_configured("cut-short", |dir, i| DbConfig { write_timeout_ms: 3_000, ..config(dir, i) });
     dbs[0].write(|tx| tx.insert(account(1, 0))).unwrap();
-    leave_only_the_first(&mut dbs);
+    crash_all_but_the_first(&mut dbs);
     assert!(quorum(&dbs[0]), "node 0 hasn't noticed yet");
     let key = match dbs[0].write(|tx| tx.put(account(2, 0))) {
         Err(Error::OutcomeUnknown { key }) => key,
@@ -303,7 +310,7 @@ fn a_write_cut_short_is_unknown_and_settled_once_a_majority_is_back() {
 fn a_write_left_on_a_node_that_was_cut_off_never_turns_up_late() {
     let (dir, mut dbs, peers) = cluster_configured("cut-off", |dir, i| DbConfig { write_timeout_ms: 2_000, ..config(dir, i) });
     dbs[0].write(|tx| tx.put(account(1, 0))).unwrap();
-    leave_only_the_first(&mut dbs);
+    crash_all_but_the_first(&mut dbs);
     // It reads nothing, so nothing but its age can stop it.
     let Err(Error::OutcomeUnknown { key }) = dbs[0].write(|tx| tx.put(account(1, 5))) else { panic!("it was sent, and nobody answered") };
 

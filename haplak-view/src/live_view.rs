@@ -13,7 +13,7 @@ use crate::pure::rendered::Rendered;
 use crate::pure::template::{RenderContext, Template};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{mpsc, watch};
 
@@ -78,6 +78,8 @@ impl Nav {
 pub struct Mailbox {
     pub(crate) topic: String,
     pub(crate) generation: u64,
+    /// The component it's for, by number, if not the view.
+    pub(crate) at: Option<u64>,
     pub(crate) tx: mpsc::UnboundedSender<Letter>,
     pub(crate) alive: watch::Receiver<()>,
 }
@@ -85,6 +87,7 @@ pub struct Mailbox {
 pub(crate) struct Letter {
     pub topic: String,
     pub generation: u64,
+    pub at: Option<u64>,
     pub message: Box<dyn Any + Send>,
 }
 
@@ -97,7 +100,7 @@ impl Mailbox {
         if self.alive.has_changed().is_err() {
             return Err(Gone);
         }
-        self.tx.send(Letter { topic: self.topic.clone(), generation: self.generation, message: Box::new(message) }).map_err(|_| Gone)
+        self.tx.send(Letter { topic: self.topic.clone(), generation: self.generation, at: self.at, message: Box::new(message) }).map_err(|_| Gone)
     }
 
     /// Resolves once the view has gone.
@@ -125,8 +128,21 @@ pub struct LiveContext<S> {
     /// The client's address, when the server was started with connect info.
     pub(crate) client: Option<std::net::SocketAddr>,
     pub(crate) host: Option<String>,
-    /// The uploads this view allows.
-    pub(crate) uploads: Vec<crate::upload::UploadRef>,
+    /// The uploads allowed, each by the view or by a component (its number).
+    pub(crate) uploads: Vec<(Option<u64>, crate::upload::UploadRef)>,
+    /// The component whose callback this is in, by number.
+    pub(crate) at: Option<u64>,
+    /// What components have to tell the page.
+    pub(crate) for_page: Mutex<Vec<Box<dyn Any + Send>>>,
+    /// What [`start_async`](LiveContext::start_async) has running.
+    pub(crate) tasks: crate::loading::Tasks,
+    /// Where a panic in what's loading is reported.
+    pub(crate) reporter: Option<Arc<dyn crate::error::ErrorReporter>>,
+    pub(crate) user_agent: Option<String>,
+    /// What the page's script gave on connecting.
+    pub(crate) connect_params: Params,
+    /// The answer to the hook whose event this is.
+    pub(crate) reply: Option<serde_json::Value>,
     /// A CSRF token, for plain HTTP forms on the page (an upload's form
     /// without JavaScript, say): see [`crate::csrf_valid`].
     pub(crate) csrf: String,
@@ -142,7 +158,7 @@ pub struct LiveContext<S> {
 
 impl<S> LiveContext<S> {
     pub(crate) fn new(state: Arc<S>, session: Session, url: String, flash: Flash, lang: Lang, mailbox: Option<Mailbox>) -> Self {
-        LiveContext { state, session, connected: mailbox.is_some(), url, action: "", flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new(), store: HashMap::new() }
+        LiveContext { state, session, connected: mailbox.is_some(), url, action: "", flash, lang, title: None, nav: None, mailbox, connections: Arc::default(), client: None, host: None, uploads: Vec::new(), at: None, for_page: Mutex::default(), tasks: Default::default(), reporter: None, user_agent: None, connect_params: Params::new(), reply: None, csrf: String::new(), limits: None, who: crate::pure::rate::Who::Unknown, events: Vec::new(), store: HashMap::new() }
     }
 
     /// For tests of views: a connected context with no socket behind it.
@@ -171,17 +187,29 @@ impl<S> LiveContext<S> {
         self.store.get(&TypeId::of::<T>())?.downcast_ref()
     }
 
-    /// The client's address (of the WebSocket, once connected), if the
-    /// server was started with connect info (see
-    /// [`ClientAddr`](crate::server::ClientAddr)).
     /// The `Host` the page was requested at (`bank.example.com`), for
     /// absolute links (in an email, say).
     pub fn host(&self) -> Option<&str> {
         self.host.as_deref()
     }
 
+    /// The client's address (of the WebSocket, once connected), if the
+    /// server was started with connect info (see
+    /// [`ClientAddr`](crate::server::ClientAddr)).
     pub fn client_addr(&self) -> Option<std::net::SocketAddr> {
         self.client
+    }
+
+    /// The browser's `User-Agent`, as it says.
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
+    }
+
+    /// What the app's JavaScript gives in `window.HaplakParams` (an object, or a function that
+    /// makes one), each time the page connects: how wide its window is, say. Empty before then.
+    /// Like anything from a browser, it's only what that says.
+    pub fn connect_params(&self) -> &Params {
+        &self.connect_params
     }
 
     /// Counts this request against the limit `name` (`"checkout"`), per
@@ -261,7 +289,7 @@ impl<S> LiveContext<S> {
     /// Renders a template for this page, in the viewer's language, with the page's CSRF token
     /// for its `<.form>`s: a live view's `render` is `ctx.render(self)`.
     pub fn render(&self, template: &impl Template) -> Rendered {
-        template.render(&RenderContext::new(&self.lang).with_csrf_token(&self.csrf))
+        template.render(&RenderContext::new(&self.lang).with_csrf_token(&self.csrf).within(self.at))
     }
 
     /// The viewer's locale and time zone.
@@ -292,6 +320,41 @@ impl<S> LiveContext<S> {
     /// for elements with `phx-hook` (see the README).
     pub fn push_event(&mut self, event: impl Into<String>, payload: serde_json::Value) {
         self.events.push((event.into(), payload));
+    }
+
+    /// Answers the hook whose `pushEvent` this event is: `reply` is what its promise (or its
+    /// callback) gets. Only in `handle_event`, as nothing else is waited for.
+    pub fn reply(&mut self, reply: serde_json::Value) {
+        self.reply = Some(reply);
+    }
+
+    /// The last [`reply`](Self::reply), if not yet sent (for tests of views).
+    pub fn take_reply(&mut self) -> Option<serde_json::Value> {
+        self.reply.take()
+    }
+
+    /// Tells the page something, from one of its components: it arrives in the view's
+    /// `handle_info`, before anything is sent to the browser.
+    pub fn send_page(&self, message: impl Any + Send) {
+        self.for_page.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(message));
+    }
+
+    /// What was sent by [`send_page`](Self::send_page), and not yet given to the view (for tests
+    /// of components).
+    pub fn take_page_messages(&self) -> Vec<Box<dyn Any + Send>> {
+        std::mem::take(&mut *self.for_page.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// A component has gone, and with it what it had running.
+    pub(crate) fn component_gone(&mut self, number: u64) {
+        self.tasks.component_gone(number);
+        self.uploads.retain(|(at, u)| {
+            let gone = *at == Some(number);
+            if gone {
+                u.lock().upload.entries.clear();
+            }
+            !gone
+        });
     }
 
     /// The events pushed and not yet sent (for tests of views).
@@ -342,9 +405,10 @@ impl<S> LiveContext<S> {
         &self.csrf
     }
 
-    /// For sending this view messages; `None` until connected.
+    /// For sending this view (or, in a component's callback, that component) messages; `None`
+    /// until connected.
     pub fn mailbox(&self) -> Option<Mailbox> {
-        self.mailbox.clone()
+        self.mailbox.clone().map(|m| Mailbox { at: self.at, ..m })
     }
 
     /// Allows an upload called `name` (in `mount`), with these limits, its
@@ -352,20 +416,36 @@ impl<S> LiveContext<S> {
     /// [`UploadRef`](crate::upload::UploadRef) in the view, to render it
     /// (`<.live_file_input upload={&@photo}/>`) and its entries.
     pub fn allow_upload(&mut self, name: &str, config: crate::pure::upload::UploadConfig, maker: impl crate::upload::MakeWriter) -> crate::upload::UploadRef {
-        self.uploads.retain(|u| u.name() != name);
+        self.add_upload(name, config, crate::upload::Goes::Here(Arc::new(maker)))
+    }
+
+    /// As [`allow_upload`](Self::allow_upload), but the browser sends each file elsewhere (to an
+    /// object store, say) without it passing through here. `start` says how, or refuses it: the
+    /// name of an uploader, which is the app's JavaScript on `window.HaplakUploaders`, and what
+    /// that needs, such as a signed URL. Consuming a finished entry gives the [`External`] that
+    /// `start` made for it. It's the browser that says it's finished: check that it's there.
+    ///
+    /// [`External`]: crate::External
+    pub fn allow_external_upload(&mut self, name: &str, config: crate::pure::upload::UploadConfig, start: impl Fn(&crate::pure::upload::EntryMeta) -> Result<crate::pure::external::External, Message> + Send + Sync + 'static) -> crate::upload::UploadRef {
+        self.add_upload(name, config, crate::upload::Goes::Elsewhere(Arc::new(start)))
+    }
+
+    fn add_upload(&mut self, name: &str, config: crate::pure::upload::UploadConfig, goes: crate::upload::Goes) -> crate::upload::UploadRef {
+        self.uploads.retain(|(at, u)| *at != self.at || u.name() != name);
         let id = crate::server::random_id();
-        let u = crate::upload::UploadRef::new(crate::pure::upload::Upload::new(name, id, config), Arc::new(maker));
-        self.uploads.push(u.clone());
+        let u = crate::upload::UploadRef::new(crate::pure::upload::Upload::new(name, id, config), goes);
+        self.uploads.push((self.at, u.clone()));
         u
     }
 
-    /// The upload called `name`, if allowed.
+    /// The upload called `name`, if allowed (a component has its own).
     pub fn upload(&self, name: &str) -> Option<crate::upload::UploadRef> {
-        self.uploads.iter().find(|u| u.name() == name).cloned()
+        self.uploads.iter().find(|(at, u)| *at == self.at && u.name() == name).map(|(_, u)| u.clone())
     }
 
-    pub(crate) fn upload_by_ref(&self, upload_ref: &str) -> Option<crate::upload::UploadRef> {
-        self.uploads.iter().find(|u| u.upload_ref() == upload_ref).cloned()
+    /// An upload, and the component whose it is, by number.
+    pub(crate) fn upload_by_ref(&self, upload_ref: &str) -> Option<(Option<u64>, crate::upload::UploadRef)> {
+        self.uploads.iter().find(|(_, u)| u.upload_ref() == upload_ref).cloned()
     }
 
     /// Removes an entry (its chunks, if still arriving, are discarded).

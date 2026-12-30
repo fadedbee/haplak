@@ -102,6 +102,9 @@ pub struct Link {
     encrypt: bool,
     /// Messages waiting for a session, with when they were sent.
     held: Vec<VecDeque<(u64, Msg)>>,
+    /// The incarnation in which each peer said goodbye ([`frame::GOODBYE`]),
+    /// until it is heard from in a later one.
+    gone: Vec<Option<u32>>,
     /// Peers already warned about (they send signed frames, or speak another version).
     warned: Vec<bool>,
     /// A connection has been refused, and said so ([`Link::may_connect`]).
@@ -136,6 +139,7 @@ impl Link {
             sessions: Sessions::new(p.me, n, p.inc, p.cluster, p.secret, p.entropy),
             encrypt: p.encrypt,
             held: vec![VecDeque::new(); n],
+            gone: vec![None; n],
             warned: vec![false; n],
             refused_stranger: false,
             notes: Vec::new(),
@@ -181,6 +185,52 @@ impl Link {
         }
         let bytes = self.seal_on(now_us, to, Stream::Bulk, msg)?;
         Some(Out { to, stream: Stream::Bulk, bytes })
+    }
+
+    /// The frames that tell every peer that this node is stopping: a
+    /// heartbeat, with the length of this node's log, marked as its last
+    /// frame ([`frame::GOODBYE`]).  Nothing else may be sent after them but
+    /// more of the same, as they may be lost.  A peer that an encrypting
+    /// node has no session with is not told: it has heard nothing lately.
+    pub fn goodbyes(&mut self, now_us: u64, len: u64) -> Vec<Out> {
+        let msg = Msg::Status { len, hello: false };
+        let mut out = Vec::new();
+        let me = self.me;
+        for to in (0..self.addrs.len() as NodeId).filter(|&to| to != me) {
+            let stamp = self.stamp(now_us, to);
+            let ctr = self.counters[to as usize][Stream::Datagram as usize];
+            let bytes = if self.encrypt {
+                let (flags, plain) = frame::pack(&self.extras, &msg);
+                self.sessions.seal(now_us / 1000, to, Stream::Datagram, ctr, flags | frame::GOODBYE, stamp, &plain)
+            } else {
+                Some(self.framer.seal_last(to, self.inc, ctr, stamp, &msg))
+            };
+            if let Some(bytes) = bytes {
+                self.counters[to as usize][Stream::Datagram as usize] += 1;
+                out.push(Out { to, stream: Stream::Datagram, bytes });
+            }
+        }
+        out
+    }
+
+    /// Whether a peer has said that it was stopping, and has not been heard
+    /// from since it started again.
+    pub fn has_gone(&self, peer: NodeId) -> bool {
+        self.gone.get(peer as usize).is_some_and(Option::is_some)
+    }
+
+    /// Notes whether an accepted frame was its sender's last, or shows that
+    /// it has started again.  One from before its goodbye, which has only
+    /// now arrived, shows nothing.
+    fn note_goodbye(&mut self, h: &Header) {
+        let gone = &mut self.gone[h.from as usize];
+        if h.last {
+            if gone.replace(h.inc) != Some(h.inc) {
+                self.notes.push(format!("n{} has stopped", h.from));
+            }
+        } else if gone.is_some_and(|inc| h.inc > inc) {
+            *gone = None;
+        }
     }
 
     /// A small frame to send first if `next`, a frame for a TCP connection,
@@ -375,6 +425,7 @@ impl Link {
         if self.encrypt {
             self.warn_once(h.from, format!("n{} sends signed frames, not encrypted ones: it does not have encrypt set", h.from));
         }
+        self.note_goodbye(&h);
         self.stamped(now_us, h.from, h.stream, h.stamp);
         self.heard_from(h.from, extras);
         Inbound::Message(h.from, msg)
@@ -384,16 +435,18 @@ impl Link {
         let now = now_us / 1000;
         if bytes[0] == frame::DATA {
             let (me, addrs, replay) = (self.me, &self.addrs, &self.replay);
-            let header = |from, inc, h: &DataHeader| Header { from, to: me, inc, stream: h.stream, ctr: h.ctr, stamp: h.stamp };
+            let header = |from, inc, h: &DataHeader| Header { from, to: me, inc, stream: h.stream, ctr: h.ctr, stamp: h.stamp, last: h.flags & frame::GOODBYE != 0 };
             let admit = |from, inc, h: &DataHeader| Self::from_ok(addrs, from, src, src_port) && replay.would_accept(&header(from, inc, h));
             let Some(o) = self.sessions.open(now, bytes, admit) else { return Inbound::Refused };
             let Some((extras, msg)) = frame::unpack(o.header.flags, &o.plain) else {
                 self.notes.push(format!("n{} sent an encrypted frame that is not a message (another version of haplak-consensus?)", o.from));
                 return Inbound::Refused;
             };
-            if !self.replay.accept(&header(o.from, o.inc, &o.header)) {
+            let h = header(o.from, o.inc, &o.header);
+            if !self.replay.accept(&h) {
                 return Inbound::Refused;
             }
+            self.note_goodbye(&h);
             self.stamped(now_us, o.from, o.header.stream, o.header.stamp);
             self.heard_from(o.from, extras);
             return Inbound::Message(o.from, msg);
@@ -666,6 +719,55 @@ mod tests {
         let mut b = link(1, 1, b"k", false);
         let frame = b.send(0, 0, &status(3)).remove(0).bytes;
         assert_eq!(a.accept(0, ip("::ffff:10.0.0.2"), Some(7000), &frame), Inbound::Message(1, status(3)));
+    }
+
+    /// A goodbye says that its sender has gone, until a frame from a later
+    /// incarnation: not one that was on its way, nor the goodbye sent again.
+    #[test]
+    fn a_goodbye_lasts_until_the_node_starts_again() {
+        for encrypt in [false, true] {
+            let mut nodes = vec![link(0, 1, b"k", encrypt), link(1, 1, b"k", encrypt), link(2, 1, b"k", encrypt)];
+            for to in 1..3 {
+                let hs = nodes[0].send(0, to, &status(0));
+                deliver(&mut nodes, 0, hs);
+            }
+            let late = nodes[0].send(0, 1, &status(1));
+            let bye = nodes[0].goodbyes(0, 7);
+            assert_eq!(bye.iter().map(|o| (o.to, o.stream)).collect::<Vec<_>>(), [(1, Stream::Datagram), (2, Stream::Datagram)]);
+            assert!(!nodes[1].has_gone(0));
+            assert_eq!(deliver(&mut nodes, 0, bye.clone()), [(1, 0, status(7)), (2, 0, status(7))], "encrypt {encrypt}: a heartbeat too");
+            assert!(nodes[1].has_gone(0) && nodes[2].has_gone(0) && !nodes[1].has_gone(2));
+            let again = nodes[0].goodbyes(0, 7);
+            deliver(&mut nodes, 0, again);
+            assert_eq!(nodes[1].take_notes(), ["n0 has stopped"], "said once");
+            // What it sent before is still a message, but brings nothing back.
+            assert_eq!(deliver(&mut nodes, 0, late), [(1, 0, status(1))]);
+            assert!(nodes[1].has_gone(0));
+            // It starts again.
+            nodes[0] = link(0, 2, b"k", encrypt);
+            let hello = nodes[0].send(0, 1, &status(8));
+            assert_eq!(deliver(&mut nodes, 0, hello), [(1, 0, status(8))]);
+            assert!(!nodes[1].has_gone(0) && nodes[2].has_gone(0), "encrypt {encrypt}: node 2 has yet to hear");
+            assert!(deliver(&mut nodes, 0, bye).is_empty());
+            assert!(!nodes[1].has_gone(0), "encrypt {encrypt}: the old goodbye is refused");
+        }
+    }
+
+    /// Nodes from before goodbyes drop them: they refuse a flag, and a field,
+    /// that they don't know. Every other frame is as it was.
+    #[test]
+    fn only_a_goodbye_is_marked() {
+        let mut a = link(0, 1, b"k", false);
+        let frame = |o: &Out| String::from_utf8(o.bytes.clone()).unwrap();
+        assert!(!frame(&a.send(0, 1, &status(1))[0]).contains("last"));
+        assert!(frame(&a.goodbyes(0, 1)[0]).contains(r#","last":true,"msg":{"Status""#));
+        let mut nodes = vec![link(0, 1, b"k", true), link(1, 1, b"k", true), link(2, 1, b"k", true)];
+        assert!(nodes[0].goodbyes(0, 1).is_empty(), "no session, so nobody has heard from it");
+        let hs = nodes[0].send(0, 1, &status(0));
+        deliver(&mut nodes, 0, hs);
+        assert_eq!(nodes[0].send(0, 1, &status(1))[0].bytes[2], 0);
+        let bye = nodes[0].goodbyes(0, 1);
+        assert_eq!((bye.len(), bye[0].to, bye[0].bytes[2]), (1, 1, frame::GOODBYE));
     }
 
     /// Only a large frame for a TCP connection has a small one to go before

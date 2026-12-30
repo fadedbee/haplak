@@ -233,3 +233,41 @@ fn fields_that_are_not_copy_can_be_message_arguments() {
     assert_eq!(page.render(&RenderContext::new(&i18n.lang("en-GB", haplak_view::TimeZone::UTC))).to_html(), "<p>-£4.20</p>");
     assert_eq!(page.sign, "-", "still the template's");
 }
+
+#[derive(Template)]
+#[template("tests/animated.heex")]
+struct HomePage {
+    items: Vec<Item>,
+    busy: bool,
+}
+
+#[test]
+fn animate_writes_ids_from_the_keys_and_says_what_each_element_does() {
+    let page = HomePage { items: vec![item(7, "Earl Grey", 3)], busy: true };
+    let remove = haplak_view::js::dispatch("haplak:remove", haplak_view::js::this()).to_string();
+    // The builder's command, but that the client waits for the row to go.
+    let remove = remove.replace("{\"event\":\"haplak:remove\"}", "{\"event\":\"haplak:remove\",\"blocking\":true}");
+    let goes = |kind: &str| format!("data-haplak-animate=\"{kind}\" phx-remove='{remove}'");
+    let (row, both) = (goes("row"), goes("both"));
+    assert_eq!(
+        page.render(&RenderContext::new(&Lang::default())).to_html(),
+        format!(
+            "<ul>\n<li id=\"home-page-1-Earl_20_Grey\" {row}>Earl Grey: <b data-haplak-animate=\"value\">3</b></li>\n</ul>\n\
+             <p id=\"home-page-2\" {both} class=\"busy\">busy</p>\n\
+             <ol><li {row} id=\"own-7\">7</li></ol>\n\
+             <div id=\"home-page-3-7\" {row}><i {both} id=\"i-7\">shown</i></div>"
+        )
+    );
+}
+
+#[test]
+fn an_animated_row_that_moves_is_sent_as_its_old_place() {
+    let page = |names: &[(u32, &str)]| HomePage { items: names.iter().map(|(id, n)| item(*id, n, 1)).collect(), busy: false }.render(&RenderContext::new(&Lang::default()));
+    let (old, new) = (page(&[(1, "a"), (2, "b")]), page(&[(3, "new"), (1, "a"), (2, "b")]));
+    let sent = diff(&old, &new).unwrap().to_string();
+    assert!(sent.contains("\"1\":0,\"2\":1"), "a and b are sent as where they were: {sent}");
+    assert_eq!(sent.matches("haplak:remove").count(), 1, "what's fixed is sent only for the new entry's own <i>: {sent}");
+    let mut client = ClientTree::new(old.to_json());
+    client.merge(diff(&old, &new).unwrap());
+    assert_eq!(client.to_html(), new.to_html());
+}

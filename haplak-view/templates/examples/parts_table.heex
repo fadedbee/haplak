@@ -1,0 +1,4 @@
+<table {@rest}>
+  <tr><th :for={col <- &@col}>{col.attr("label")}</th></tr>
+  <tr :for={row <- @rows}><td :for={col <- &@col}>{col.render(row)}</td></tr>
+</table>

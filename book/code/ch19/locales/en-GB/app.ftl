@@ -15,6 +15,7 @@ app-account = Your account
 app-logout = Log out
 app-nav-orders = Your orders
 app-nav-stock = Stock
+app-nav-recent-orders = Orders
 app-nav-export = Export
 app-nav-users = Users
 app-nav-add-people = Add people
@@ -190,6 +191,9 @@ app-order-heading = Thank you for your order
 app-order-number = Order #{ $id }, placed { $at }
 app-order-total = Total: { $total }, paid by card ({ $payment })
 app-no-such-order = There's no such order.
+app-recent-orders-title = Recent orders
+app-recent-orders-heading = Recent orders
+app-recent-orders-help = The newest first. More appear as they're placed.
 
 ## The confirmation email
 
@@ -211,6 +215,7 @@ app-report-line = { $name }: { $count ->
 ## Finding things
 
 app-products-more = Show more
+app-quick-view = Quick look
 app-search-title = Search
 app-search-heading = Search the shop
 app-search-label = Words to look for

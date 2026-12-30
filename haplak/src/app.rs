@@ -11,6 +11,7 @@
 //! ```
 
 use crate::config::Config;
+use crate::pure::health::stopped_below_majority;
 use crate::pure::security::Security;
 use crate::up;
 use crate::pure::code::{KnownModel, KnownModelIndex, every_node_knows, to_say};
@@ -29,11 +30,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// before closing them.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 
-/// How often a node judges whether it serves, for its DNS answer's order.
-const SERVING_EVERY: Duration = Duration::from_millis(500);
+/// How often a node judges whether it serves, for its DNS answer's order, and to tell its pages.
+const SERVING_EVERY: Duration = Duration::from_millis(100);
 
 /// How long a node may fail to serve (as `/up` judges) before it tells its live pages to leave
-/// it, so that a moment's lag doesn't send them away.
+/// it, so that a moment's lag doesn't send them away. It tells them at once if the majority has
+/// gone because other nodes were stopped, as they say so.
 pub const CANNOT_SERVE_FOR: Duration = Duration::from_secs(3);
 
 /// How long a stopping node waits for its live pages to leave, once told: they're told over two
@@ -585,8 +587,9 @@ impl App {
         });
         // The cluster's DNS, as this node answers it, lists this node first while it serves (as
         // `/up` judges), and last while it doesn't, so visitors are sent to one that does. Once
-        // it hasn't served for a few seconds, its live pages are told to leave as soon as another
-        // node can take them, and meanwhile say that changes can't be saved, until it serves again.
+        // it hasn't served for a few seconds (or at once, if other nodes were stopped, and took the
+        // majority with them), its live pages are told to leave as soon as another node can take
+        // them, and meanwhile say that changes can't be saved, until it serves again.
         let serving = {
             let (db, stopped, pages) = (db.clone(), stopping(), context.sessions.pages().clone());
             tokio::spawn(async move {
@@ -597,12 +600,17 @@ impl App {
                     tokio::select! {
                         _ = &mut stopped => break,
                         _ = every.tick() => {
-                            let serves = up::health(&db).is_up();
+                            let status = db.node().status().snapshot();
+                            let serves = up::judge(&status, &db).is_up();
                             db.node().set_serving(serves);
                             let now = tokio::time::Instant::now();
                             since = if serves { None } else { since.or(Some(now)) };
+                            let certain = || {
+                                let others: Vec<_> = status.nodes.iter().filter(|n| n.id != status.id).map(|n| (n.stopped, n.last_heard_ms)).collect();
+                                stopped_below_majority(&others, status.alive_ms + CANNOT_SERVE_FOR.as_millis() as u64)
+                            };
                             match since {
-                                Some(t) if now - t >= CANNOT_SERVE_FOR && pages.leaving().is_none() => pages.leave(Leave::CannotServe),
+                                Some(t) if (now - t >= CANNOT_SERVE_FOR || certain()) && pages.leaving().is_none() => pages.leave(Leave::CannotServe),
                                 None if pages.leaving() == Some(Leave::CannotServe) => pages.stay(),
                                 _ => {}
                             }

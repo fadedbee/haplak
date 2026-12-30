@@ -13,7 +13,7 @@ deep.
 | Routes | `config/routes.rb` | `urls.py` | `router.ex` | `haplak::routes!` and the router (Chapter 2) |
 | Pages | controllers and views | views and templates | LiveViews | `LiveView` structs (Chapter 2) |
 | Templates | ERB | Django templates | HEEx | `.heex`, checked when the crate builds (Chapter 2) |
-| Components | partials, View&shy;Component | `{% include %}`, inclusion tags | function components | `<.name>` components, as structs (Chapter 16) |
+| Components | partials, View&shy;Component | `{% include %}`, inclusion tags | function components, LiveComponents | `<.name>` components, as structs, and `LiveComponent`s (Chapter 16) |
 | Forms and validation | form helpers, model validations | `forms.Form` | changesets | `FormData` and the form's checks, live (Chapter 5) |
 | Models | Active Record | the ORM | Ecto schemas | `#[haplak::model]` structs (Chapter 3) |
 | Queries | `where`, scopes | querysets | `Ecto.Query` | `get`, `range` and `range_by` on keys and indexes (Chapters 3, 11) |
@@ -141,5 +141,17 @@ view or layout reads with `ctx.get`); a route's action is named in the router, w
 sessions end; `<.form>` adds its token against forgery when it has an `action`, as Phoenix's
 does, but takes no `for`; templates are compiled into the binary; and PubSub is replaced by
 database watches, which reach every page on every node because every node applies every
-change (Chapter 4). Stateful components (LiveComponents) and streams aren't there yet
-(Chapter 16).
+change (Chapter 4).
+
+LiveComponents and streams are there too (Chapter 16), a little changed. A component's `mount`
+is given its assigns, and `update` runs only when they've changed. It's put on a page with
+`<.live_component kind={QuickView} id=.. assigns={..}/>`, and tells its page something with
+`ctx.send_page`. A stream is a field, a `Stream<T>`, with `push`, `push_front`, `insert` and
+`remove`, and its limit is set when it's made. `assign_async` is `ctx.load`, which gives an
+`AsyncResult` to keep in a field and show with `<.async_result>`; `start_async` keeps its
+name, and its result arrives in `handle_info`. `JS.toggle("#menu")` is `js::toggle("#menu")`.
+Slots are written as in HEEx (`<:col :let={row}>`), and are a `Vec<Slot<T>>` field. A field
+with `#[prop(default)]` is what `attr` with a default is, and one of type `Attrs` takes the
+place of `:global`. A hook's `pushEvent` is answered with `ctx.reply`. What isn't there:
+LiveViews inside others (`live_render`), `attach_hook`, long polling, colocated hooks and
+temporary assigns.

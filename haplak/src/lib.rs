@@ -75,12 +75,12 @@ pub use tokio_rustls;
 /// `#[haplak::model(table_id = .., version = ..)]`: makes a struct a database model (see
 /// [`db::model`]).
 pub use haplak_db::{db_view, embedded, model};
-pub use haplak_view::{FormData, Template, TextTemplate, asset, assets, async_trait, catalogue, msg, routes};
+pub use haplak_view::{Component, FormData, Template, TextTemplate, asset, assets, async_trait, catalogue, msg, routes};
 
 /// What nearly every file of an app uses: `use haplak::prelude::*;`.
 pub mod prelude {
     pub use haplak_db::{AgreedTime, Blob, ClusterTime, Database, Freshness, Id, Model, Ref, Tx, refused};
-    pub use haplak_view::{LiveContext, LiveView, Params, Refusal, Rendered, Template, async_trait, msg};
+    pub use haplak_view::{AsyncDone, AsyncResult, Attrs, LiveComponent, LiveContext, LiveView, Params, Refusal, Rendered, Slot, Stream, Template, async_trait, js, msg};
 
     #[cfg(feature = "auth")]
     pub use haplak_auth::{HasAuth, User};

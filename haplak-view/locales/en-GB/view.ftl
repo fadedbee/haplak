@@ -51,3 +51,4 @@ view-size-bytes = { $n ->
 }
 view-size-kb = { $n } kB
 view-size-mb = { $n } MB
+view-load-failed = This part of the page could not be loaded.

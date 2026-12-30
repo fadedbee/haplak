@@ -129,7 +129,7 @@ mod tests {
 
     /// A frame on the UDP stream.
     fn h(from: u16, inc: u32, ctr: u64) -> Header {
-        Header { from, to: 0, inc, stream: Stream::Datagram, ctr, stamp: Default::default() }
+        Header { from, to: 0, inc, stream: Stream::Datagram, ctr, stamp: Default::default(), last: false }
     }
 
     /// A frame on the TCP stream.
@@ -188,7 +188,7 @@ mod tests {
         let mut r = Replay::new(2);
         let mut rng = crate::pure::rng::Rng::from_key(&[3]);
         for _ in 0..20_000 {
-            let f = Header { from: rng.below(3) as u16, to: 0, inc: 1 + rng.below(3) as u32, stream: Stream::Datagram, ctr: rng.below(3 * WINDOW), stamp: Default::default() };
+            let f = Header { from: rng.below(3) as u16, to: 0, inc: 1 + rng.below(3) as u32, stream: Stream::Datagram, ctr: rng.below(3 * WINDOW), stamp: Default::default(), last: false };
             let peek = r.would_accept(&f);
             assert_eq!(r.would_accept(&f), peek, "peeking twice");
             assert_eq!(r.accept(&f), peek, "{f:?}");

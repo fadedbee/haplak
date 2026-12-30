@@ -8,6 +8,104 @@ with the other crates released beside it, which have version numbers of their ow
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
 
+## 0.8.0 (2026-12-30)
+
+### Upgrading
+
+- **Data:** data from 0.7.0 opens as it is. Upgrade one node at a time.
+- **Breaking, `haplak-consensus`:** upgrade to 0.7.0 first if you have an older release and want to upgrade
+  one node at a time. A node now refuses a connection that opens with a frame over 64 KiB, as 0.6.0's nodes
+  may do with a large change or file.
+- **Breaking, `haplak-view`:** a component that implements `Template` by hand, in place of deriving it,
+  must also have `#[derive(haplak::Component)]`, for its tag to work.
+- **Breaking, `haplak-view`:** an attribute with a dash in a component's tag (`data-id="7"`) goes to the
+  component's `rest: Attrs` field, and no longer to a field named with underscores (`data_id`).
+- **Breaking, `haplak-view`:** plain text given to a component is now given as its text: `title="Q&amp;A"` is
+  `Q&A`, and was `Q&amp;A`, which the page then showed escaped twice.
+- **Breaking, `haplak-view`:** `pure::rendered::Dynamic` has new variants, and `Comprehension` a new field,
+  `stream`. Only code that takes a render apart is affected.
+- **Breaking, `haplak-view`:** `pure::leave::message_with` takes a third argument, how long the page should wait.
+- **Breaking, `haplak-consensus`:** `PeerStatus` has a new field, `stopped`, and a frame's `Header` has `last`.
+  Only code that makes one is affected.
+- **Breaking, `haplak-auth`:** it needs `haplak-view` 0.7.0. An app that names `haplak-view` or
+  `haplak-view-macros` in its own `Cargo.toml` must ask for the new versions too.
+- **Breaking, `haplak`, `haplak-db`, `haplak-export`, `haplak-mail`, `haplak-tls`:** they need `haplak-consensus` 0.6.0, as an
+  app that names it in its own `Cargo.toml` then must too.
+
+### Security
+
+- **`haplak-consensus`:** a connection to a node's peer port must open with a small frame, so that a node
+  reads something large only from a peer that has shown it holds the cluster's secret.
+
+### Added
+
+- **`haplak-view`:** stateful components (LiveView's LiveComponent): parts of a page with a state and events
+  of their own, of which a change sends only that part. Implement `LiveComponent`, and put one on a page
+  with `<.live_component kind={QuickView} id={p.id} assigns={p.clone()}/>`. `ctx.send_page(message)` tells
+  the page something, in its `handle_info`.
+- **`haplak-view`:** streams: a `Stream<T>` is a list that the browser keeps, and the server forgets once it's
+  sent, so a page's list can grow all day.
+- **`haplak-view`:** loading beside the page: `ctx.load(future)` has the page show at once, and
+  `<.async_result>` shows what was loaded, or why it couldn't be. `ctx.start_async` and `ctx.cancel_async`
+  are for a page that wants to hear of it itself.
+- **`haplak-view`:** commands that the browser runs by itself (LiveView's `JS`), for menus, dialogs, transitions
+  and focus: `phx-click={js::toggle("#menu")}`.
+- **`haplak-view`:** components can have slots (`<:col :let={row} label="Name">`), fields that may be left out
+  (an `Option`, or `#[prop(default)]`), and a `rest: Attrs` field for any other attributes, which
+  `{@rest}` puts on an element.
+- **`haplak-view`:** `:animate`, one word on an element, has a page show what has just changed: a new row opens
+  in green, one that goes folds away in red, and a changed value is green for a moment. The colours, effects
+  and speeds are CSS properties that an app may set. Nothing animates unless it's asked to.
+- **`haplak-view`:** a list in a form: `<.inputs_for>`, with `Form::add_item`, `remove_item` and `each_item`.
+- **`haplak-view`:** `<.focus_wrap>` keeps the focus within a dialog, and `<.portal>` draws its insides
+  elsewhere in the page.
+- **`haplak-view`:** uploads that go straight from the browser to an object store:
+  `ctx.allow_external_upload`, and `window.HaplakUploaders` in the app's JavaScript.
+- **`haplak-view`:** `ctx.reply(json)` answers a hook's `pushEvent`.
+- **`haplak-view`:** `ctx.user_agent()`, and `ctx.connect_params()`, which holds what the app's JavaScript gives in
+  `window.HaplakParams`.
+- **`haplak-view`:** the test client (`LiveClient`) sends events to components, and has `click_in`, `hook_in`,
+  `take_reply`, `connect_with` and `upload_elsewhere`.
+- **`haplak-consensus`:** `NodeHandle::crash`, for tests, stops a node without a word to the others.
+- **`haplak`:** the prelude has `AsyncDone`, `AsyncResult`, `Attrs`, `LiveComponent`, `Slot`, `Stream` and `js`.
+
+### Changed
+
+- **`haplak`:** a node that's stopped (Ctrl-C, `systemctl stop`, a deploy, `run.sh stop N`) tells the other nodes
+  as it goes. If they're left without a majority, their pages say "Changes can't be saved just now." at
+  once, not about 5 s later, and a change is refused at once, where it could wait 5 s for an answer. A crash
+  is noticed as before.
+- **`haplak-consensus`:** `NodeHandle::shutdown` and `stop` say that goodbye. The others stop counting the node as
+  functioning, so their DNS stops naming it, until it starts again. Nodes from 0.7.0 ignore it.
+- **`haplak-view`:** pages whose node can't serve are all told at once, and are given different times to start asking
+  the other nodes, where they were told over two seconds.
+- **`haplak-view`:** fixed HTML that a message repeats is sent once, so pages with several lists drawn alike
+  are smaller.
+- **`haplak-view`:** a page connects once its deferred scripts have run, so an app's hooks are always there in
+  time, whichever script comes first.
+
+### Fixed
+
+- **`haplak-consensus`:** a node that's back after a restart soon has the uploaded files that it missed. It fetched
+  eight small ones a second, and could wait 5 s for each four if another node had stopped, so for
+  a while pages there could fail to show an image.
+- **`haplak-consensus`:** files that arrived just after a node started could be left out of its count of files, on the
+  status page and in its metrics, for ten minutes.
+
+No visible change: `haplak-cli`.
+
+| Crate | Version | Was |
+|---|---|---|
+| haplak, haplak-cli | 0.8.0 | 0.7.0 |
+| haplak-auth | 0.8.0 | 0.7.0 |
+| haplak-consensus | 0.6.0 | 0.5.0 |
+| haplak-db | 0.8.0 | 0.7.0 |
+| haplak-export | 0.8.0 | 0.7.0 |
+| haplak-mail | 0.8.0 | 0.7.0 |
+| haplak-tls | 0.6.0 | 0.5.0 |
+| haplak-view | 0.7.0 | 0.6.0 |
+| haplak-view-macros | 0.4.0 | 0.3.0 |
+
 ## 0.7.0 (2026-12-29)
 
 ### Upgrading

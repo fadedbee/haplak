@@ -108,8 +108,11 @@ fn a_node_that_was_down_fetches_the_items() {
     nodes[2] = Some(haplak_consensus::spawn(cfgs[2].clone()).unwrap());
     let back = nodes[2].as_ref().unwrap();
     eventually(20, "node 2 fetches both", || present(back, &small).as_deref() == Some(&memo[..]) && present(back, &big).as_deref() == Some(&data[..]));
-    assert_eq!(back.status().snapshot().blobs.missing, 0);
-    assert_eq!(back.status().snapshot().blobs.blobs, 2);
+    // One that its uploader has sent again may be held as an upload first, until its fetch has ended.
+    eventually(SECS, "node 2 lacks nothing", || {
+        let b = back.status().snapshot().blobs;
+        (b.missing, b.blobs) == (0, 2)
+    });
     // Restarted with an item gone from disk, a node notices and fetches it again.
     let n0 = cfgs[0].clone();
     nodes[0].take().unwrap().shutdown().unwrap();
@@ -118,6 +121,39 @@ fn a_node_that_was_down_fetches_the_items() {
     let again = nodes[0].as_ref().unwrap();
     eventually(20, "fetched again", || present(again, &big).as_deref() == Some(&data[..]));
     for n in nodes.into_iter().flatten() {
+        n.shutdown().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A node that has been restarted lacks many files, and the first peer that it would ask is then
+/// restarted in its turn, as when a cluster is upgraded.
+#[test]
+fn many_items_are_fetched_soon_though_a_peer_stops() {
+    let dir = temp_dir("many");
+    let cfgs = configs(3, &dir, |_, _| {});
+    let mut nodes: Vec<Option<NodeHandle>> = cfgs.iter().cloned().map(|c| Some(haplak_consensus::spawn(c).unwrap())).collect();
+    nodes[0].take().unwrap().shutdown().unwrap();
+    let up = nodes[2].as_ref().unwrap();
+    let files: Vec<(Commitment, Vec<u8>)> = (0..40)
+        .map(|i| {
+            let data = content(20_000, i);
+            let c = upload(up, &data, PIECE);
+            up.submit_with("a file", vec![Item::new(c)]).recv_timeout(WAIT).unwrap().unwrap();
+            (c, data)
+        })
+        .collect();
+    // Started again, node 2 no longer offers what was uploaded through it: node 0 must ask.
+    nodes[2].take().unwrap().shutdown().unwrap();
+    nodes[2] = Some(haplak_consensus::spawn(cfgs[2].clone()).unwrap());
+    let two = nodes[2].as_ref().unwrap();
+    eventually(SECS, "node 2 is back", || two.status().snapshot().functioning() >= 2);
+    let back = haplak_consensus::spawn(cfgs[0].clone()).unwrap();
+    eventually(SECS, "node 0 knows of files that it lacks", || back.status().snapshot().blobs.missing > 0 || files.iter().all(|(c, _)| present(&back, c).is_some()));
+    nodes[1].take().unwrap().shutdown().unwrap();
+    // It took 55 s when a stopped peer was waited for, and four were asked for each half second.
+    eventually(SECS, "node 0 has them all", || files.iter().all(|(c, data)| present(&back, c).as_ref() == Some(data)));
+    for n in nodes.into_iter().flatten().chain([back]) {
         n.shutdown().unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);

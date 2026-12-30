@@ -67,6 +67,11 @@ browser and server, and every check runs on the server, where a visitor can't sk
 price is a round trip to the server for each event, which is why Chapter 20 cares where the
 nodes are.
 
+Two more of LiveView's words come up in Chapter 16. A *stateful component* is a part of a live
+page with a memory and events of its own, on the server, like the page around it. A *stream*
+is a list whose entries the server sends and then forgets, leaving the browser to keep them.
+(It has nothing to do with streaming video, or with a connection's stream of bytes.)
+
 ## HTTPS and Certificates
 
 *HTTPS* is HTTP inside *TLS*, which encrypts the connection and proves to the browser that

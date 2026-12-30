@@ -1,0 +1,5 @@
+<.table rows={&@fruit} class="wide" phx-click="sort" data-n={@n} hidden={@n == 0} title="a &amp; b">
+  <:col :let={f} label="Name &amp; all">{&f.0}</:col>
+  <:col :let={(_, n)} label={format!("{} of them", @n)}><b>{n}</b>/{@n}</:col>
+  <:col :if={@n > 5}>many</:col>
+</.table><.table rows={&@fruit[..0]} caption="None" {@more.clone()}><:foot>end</:foot></.table><.note/><.note size={2}>inner <i>text</i></.note>

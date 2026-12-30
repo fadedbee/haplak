@@ -1,0 +1,6 @@
+<ul>
+<li :for={i <- &@items} :key={&i.name} :animate>{&i.name}: <b :animate>{i.count}</b></li>
+</ul>
+<p :if={@busy} class="busy" :animate>busy</p>
+<ol><li :for={i <- &@items} id={format!("own-{}", i.id)} :animate>{i.id}</li></ol>
+<div :for={i <- &@items} :key={i.id} :animate><i :if={i.shown} id={format!("i-{}", i.id)} :animate>shown</i></div>

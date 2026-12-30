@@ -36,6 +36,7 @@ const PAGES: &[(&str, Gets, Gets, Gets)] = &[
     ("/checkout", LogIn, Page, Page),
     ("/account/forget", LogIn, Page, Page),
     ("/admin/stock", LogIn, Refused, Page),
+    ("/admin/orders", LogIn, Refused, Page),
     ("/admin/status", LogIn, Refused, Page),
     ("/admin/data", LogIn, Refused, Page),
     ("/admin/data/Order", LogIn, Refused, Page),

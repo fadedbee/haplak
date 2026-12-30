@@ -55,3 +55,4 @@ view-size-bytes = { $n ->
 }
 view-size-kb = { $n } ك.ب
 view-size-mb = { $n } م.ب
+view-load-failed = تعذّر تحميل هذا الجزء من الصفحة.

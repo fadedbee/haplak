@@ -5,6 +5,8 @@
   if (tz) { document.cookie = "haplak_tz=" + encodeURIComponent(tz) + "; Path=/; Max-Age=31536000; SameSite=Lax"; }
   // The app's hooks: its own scripts add to this, before or after this one runs.
   var hooks = window.HaplakHooks = window.HaplakHooks || {};
+  // Its uploaders, for files that go straight to somewhere else, likewise.
+  var uploaders = window.HaplakUploaders = window.HaplakUploaders || {};
   // Each join names the page's scripts and stylesheets; if the node's differ (it was rebuilt or
   // upgraded since the page was drawn), it says so, and the page offers a reload rather than
   // reloading, which would lose anything typed but not sent.
@@ -18,12 +20,13 @@
     if (e.target.closest && e.target.closest(".haplak-updated button")) { window.location.reload(); }
   });
   // The page's node can't serve (it has no majority, say). There may be no node that can, so the
-  // page stays, says that changes can't be saved, and asks the others until one can take it.
-  function limited(on) {
+  // page stays, says that changes can't be saved, and asks the others until one can take it: from
+  // `wait` ms on, which differs from page to page, so that they don't all ask at once.
+  function limited(on, wait) {
     var notice = document.querySelector(".haplak-limited"), before = moving.limited;
     if (notice) { notice.hidden = !on; }
     moving.limited = on;
-    if (on && !before && moving.here) { moving.here.look(); }
+    if (on && !before && moving.here) { moving.here.look(wait); }
   }
   // The reconnecting notice's text, for view.css to draw in place of a "Served by" line.
   var reconnecting = document.querySelector(".haplak-reconnecting");
@@ -52,10 +55,18 @@
   }
   var csrf = meta ? meta.getAttribute("content") : null;
   var moving = new Mover(conf, location.host);
+  var animator = new Animator();
   var liveSocket = new LiveView.LiveSocket("/live", Phoenix.Socket, {
-    params: { _csrf_token: csrf, _tz: tz },
+    // Asked for each time the page connects. The app's own (window.HaplakParams, an object or a
+    // function that makes one) can't take the place of these.
+    params: function () {
+      var own = window.HaplakParams;
+      return Object.assign({}, typeof own === "function" ? own() : own, { _csrf_token: csrf, _tz: tz });
+    },
     hooks: hooks,
+    uploaders: uploaders,
     transport: transportFor(moving),
+    dom: animator.dom,
   });
   // Probes. A node that has vanished (its host lost power, or its network) closes nothing, and
   // the heartbeat notices only after 30 to 60 s. So the page pings its node at once when it
@@ -69,11 +80,12 @@
   var heard = 0, probing = false, oldest = null, waiting = null;
   socket.onMessage(function (msg) {
     heard += 1; oldest = null;
+    if (msg && /^lv:/.test(msg.topic)) { animator.hurry(); }
     // haplak's own messages: told to leave (perhaps where to), and a new ticket.
     if (msg && msg.topic === "haplak" && msg.payload) {
       if (msg.event === "leave") {
         moving.leave(msg.payload.reason, msg.payload.go);
-        if (msg.payload.reason === "cannot-serve") { limited(true); }
+        if (msg.payload.reason === "cannot-serve") { limited(true, msg.payload.wait); }
       }
       if (msg.event === "stay") { moving.stay(); limited(false); }
       if (msg.event === "ticket" && msg.payload.ticket) { moving.ticket = msg.payload.ticket; }
@@ -377,7 +389,7 @@
       }
       // While its node is limited, asks the others as when lost, but over the open socket: moves
       // only to one that says to come, by closing this one, so that the client connects again.
-      self.look = function () {
+      self.look = function (wait) {
         var round = mover.round(Date.now(), Math.random());
         var hosts = round.hosts.filter(function (host) { return host !== at; });
         function now() {
@@ -401,7 +413,7 @@
           });
         }
         mover.waiting = now;
-        timer = setTimeout(now, round.wait);
+        timer = setTimeout(now, round.wait + (wait || 0));
       };
       self.send = function (data) { ws.send(data); };
       self.close = function (code, reason) {
@@ -421,8 +433,258 @@
     return Transport;
   }
 
+  // What `:animate` in a template does. The client calls the four functions in `dom` as it changes
+  // the page. They find what came, what went and what changed, and mark it `data-haplak-now`, for
+  // view.css to animate, for as long as the browser says that takes.
+  // tools/browser-lab/animate.mjs tests it, in real browsers.
+  function Animator() {
+    var NOW = "data-haplak-now", FOLD = "data-haplak-fold";
+    // What the script sets on an element as it's animated, for view.css and the app's keyframes.
+    var GIVEN = ["--haplak-height", "--haplak-gap", "--haplak-added-effect", "--haplak-removed-effect"];
+    // Moving these in the page would reload them, or lose what's being typed.
+    var DELICATE = "input, select, textarea, iframe, video, audio, object, embed, [contenteditable]";
+    var LONGEST_MS = 10000;
+    // The pages that have been drawn once, by their elements: nothing in them flashes until then.
+    var drawn = new WeakSet();
+    // The change being made: its page, whether to animate, and what it adds, takes and changes.
+    var changing = false, page = null, may = false, added = [], leaving = [], changed = [];
+    // The visitor followed a link to other rows of the same page, which aren't news.
+    var asked = false;
+    // What's animated now, but not what's going: each element's mark, when it began, and its timers.
+    var lit = new Map();
+    // What's going: the client keeps back every change to the page until all of these are done.
+    var going = [];
+    var warned = {};
+
+    // A fault in here must never keep the page from changing.
+    function safe(f) {
+      return function (a, b) {
+        try { f(a, b); } catch (e) { console.error("haplak: :animate failed", e); }
+      };
+    }
+    function kind(el) { return el.nodeType === 1 ? el.getAttribute("data-haplak-animate") : null; }
+    function calm() { return window.matchMedia("(prefers-reduced-motion: reduce)").matches; }
+
+    var begin = safe(function (container) {
+      lit.forEach(function (l, el) { unfold(el); });
+      page = container.closest("[data-phx-main]");
+      changing = true; added = []; leaving = []; changed = [];
+      may = !!page && drawn.has(page) && !asked && document.visibilityState === "visible" && !!page.getAnimations;
+      // The client makes the change at once, so if it hasn't said that it has ended, it failed.
+      Promise.resolve().then(function () { if (changing) { end(); } });
+    });
+    var updating = safe(function (from, to) {
+      // The new HTML knows nothing of the marks, so would take them away.
+      if (lit.has(from)) {
+        [NOW, FOLD].forEach(function (a) { if (from.hasAttribute(a)) { to.setAttribute(a, from.getAttribute(a)); } });
+        GIVEN.forEach(function (p) {
+          var v = from.style.getPropertyValue(p);
+          if (v) { to.style.setProperty(p, v); }
+        });
+      }
+      var k = may && kind(from);
+      if ((k === "value" || k === "both") && from.textContent !== to.textContent) { changed.push(from); }
+    });
+    var adding = safe(function (el) {
+      var k = may && kind(el);
+      if (k === "row" || k === "both") { added.push(el); }
+    });
+    var end = safe(function () {
+      changing = false;
+      if (page) { drawn.add(page); }
+      var come = added, go = leaving, other = changed;
+      added = []; leaving = []; changed = [];
+      try {
+        settle();
+        start(come, go);
+        // (A row that is still opening goes on doing so.)
+        mark(other.filter(function (el) { return el.isConnected && !(lit.has(el) && lit.get(el).what === "added"); })
+          .map(function (el) { return { el: el, what: "changed" }; }));
+      } catch (e) {
+        go.forEach(function (g) { g.done(); });
+        throw e;
+      }
+    });
+    this.dom = { onPatchStart: begin, onBeforeElUpdated: updating, onNodeAdded: adding, onPatchEnd: end };
+
+    // `phx-remove` sends this for a row that has gone, which stays until `done` is called. Outside
+    // a change to the page, it's the page that is being left, and its rows needn't be seen off.
+    document.addEventListener("haplak:remove", function (e) {
+      var done = e.detail && e.detail.done;
+      if (typeof done !== "function") { return; }
+      if (changing && may) { leaving.push({ el: e.target, what: "removed", done: done }); } else { done(); }
+    });
+    window.addEventListener("phx:page-loading-start", function (e) { asked = !!e.detail && e.detail.kind === "patch"; });
+    window.addEventListener("phx:page-loading-stop", function () { asked = false; });
+
+    // Something more has come for the page, or the visitor has clicked: neither waits for a row to
+    // go. (The client tells of a message once it has acted on it, so what went with that same
+    // message is let be.)
+    function hurry() {
+      var cut = going.filter(function (g) { return !g.fresh; }).map(function (g) { return g.el.parentElement; });
+      // Rows that were opening as those closed are opened now, so that the list keeps its height.
+      lit.forEach(function (l, el) {
+        if (l.what === "added" && cut.indexOf(el.parentElement) >= 0) { l.opened = true; opening(el).forEach(function (a) { a.finish(); }); }
+      });
+      going = going.filter(function (g) {
+        if (g.fresh) { return true; }
+        clearTimeout(g.timer); g.done();
+        return false;
+      });
+    }
+    this.hurry = hurry;
+    // The animations that open a row (and its cells): all but its colour, and any that never end.
+    function opening(row) {
+      return row.getAnimations({ subtree: true }).filter(function (a) {
+        var el = a.effect && a.effect.target;
+        return a.animationName !== "haplak-lit" && (el === row || row.hasAttribute(FOLD)) && a.effect.getComputedTiming().endTime < Infinity;
+      });
+    }
+    document.addEventListener("click", hurry, true);
+
+    // The rows that came, and those that went, unless a list has too many of them.
+    function start(come, go) {
+      come = come.filter(function (el) { return el.isConnected && !come.some(function (o) { return o !== el && o.contains(el); }); });
+      var all = come.map(function (el) { return { el: el, what: "added" }; }).concat(go), lists = new Map();
+      all.forEach(function (c) {
+        var list = c.el.parentElement;
+        lists.set(list, (lists.get(list) || 0) + 1);
+      });
+      lists.forEach(function (count, list) {
+        var most = parseInt(getComputedStyle(list).getPropertyValue("--haplak-animate-most"), 10);
+        lists.set(list, count <= (isNaN(most) ? 20 : most));
+      });
+      var still = calm();
+      mark(all.filter(function (c) {
+        var ok = lists.get(c.el.parentElement) && !(still && c.what === "removed") && alone(c.el);
+        if (!ok && c.done) { c.done(); }
+        return ok;
+      }));
+    }
+    // Whether the element is the only one with its id: if not, the client can't tell which is which.
+    function alone(el) {
+      if (!el.id || document.querySelectorAll("[id=\"" + CSS.escape(el.id) + "\"]").length < 2) { return true; }
+      if (!warned[el.id]) {
+        warned[el.id] = true;
+        console.warn("haplak: two elements have the id \"" + el.id + "\", so :animate can't tell them apart. Give each an id of its own.");
+      }
+      return false;
+    }
+
+    // Marks each element, and sees to the end of it. Everything is measured before anything is
+    // changed, so that the browser lays the page out once, not once for each row.
+    function mark(all) {
+      var still = calm();
+      all.forEach(function (c) {
+        clear(c.el);
+        if (c.what === "changed" || still) { return; }
+        var style = getComputedStyle(c.el), list = getComputedStyle(c.el.parentElement);
+        var name = "--haplak-" + c.what + "-effect", effect = style.getPropertyValue(name).trim();
+        var folds = !effect || effect === "haplak-open" || effect === "haplak-close";
+        c.given = {};
+        if (style.display === "table-row") {
+          if (folds) { c.given[name] = "none"; c.cells = !c.el.querySelector(DELICATE); c.fold = true; }
+        } else if (/px$/.test(style.height) && !/^table/.test(style.display)) {
+          c.given["--haplak-height"] = style.height;
+          var column = /grid/.test(list.display) || (/flex/.test(list.display) && /^column/.test(list.flexDirection));
+          // What it takes up beside its height: a margin of less than nothing makes up for it. (Browsers
+          // round borders to whole pixels, so one that shrank would make the list jump.)
+          var more = (column && parseFloat(list.rowGap) || 0) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+          if (more > 0) { c.given["--haplak-gap"] = "-" + more + "px"; }
+        } else if (folds) {
+          c.given[name] = c.what === "added" ? "haplak-fade" : "haplak-fade-out";
+        }
+      });
+      // A table's row is never shorter than what its cells hold, so that goes in boxes that are.
+      all.forEach(function (c) { if (c.cells) { c.boxes = fold(c.el); } });
+      all.forEach(function (c) { if (c.boxes) { c.heights = c.boxes.map(function (b) { return getComputedStyle(b).height; }); } });
+      all.forEach(function (c) {
+        for (var p in c.given) { c.el.style.setProperty(p, c.given[p]); }
+        (c.boxes || []).forEach(function (b, i) { b.style.setProperty("--haplak-height", c.heights[i]); });
+        if (c.fold) { c.el.setAttribute(FOLD, ""); }
+        if (c.what === "removed") { c.el.inert = true; }
+        c.el.setAttribute(NOW, c.what);
+      });
+      all.forEach(function (c) {
+        var parts = c.fold ? Array.from(c.el.children).concat(c.boxes || []) : [];
+        var folding = Math.max.apply(null, [0].concat(parts.map(lasts))), all = Math.max(folding, lasts(c.el));
+        if (c.what === "removed") {
+          c.fresh = true;
+          Promise.resolve().then(function () { c.fresh = false; });
+          c.timer = setTimeout(function () { going = going.filter(function (g) { return g !== c; }); c.done(); }, all);
+          going.push(c);
+          return;
+        }
+        var l = { what: c.what, at: performance.now(), timers: [] };
+        if (c.fold) { l.timers.push(setTimeout(function () { unfold(c.el); }, folding)); }
+        l.timers.push(setTimeout(function () { clear(c.el); }, all));
+        lit.set(c.el, l);
+      });
+    }
+    // How long the element's own animations last, but for any that never end.
+    function lasts(el) {
+      return el.getAnimations().reduce(function (ms, a) {
+        var t = a.effect ? Number(a.effect.getComputedTiming().endTime) : 0;
+        return t < Infinity ? Math.max(ms, Math.min(t, LONGEST_MS)) : ms;
+      }, 0);
+    }
+    function fold(row) {
+      return Array.from(row.children).map(function (cell) {
+        var box = document.createElement("div");
+        box.className = "haplak-fold";
+        while (cell.firstChild) { box.appendChild(cell.firstChild); }
+        cell.appendChild(box);
+        return box;
+      });
+    }
+    // Puts a row's cells back as the client knows them.
+    function unfold(row) {
+      if (!row.hasAttribute(FOLD)) { return; }
+      row.removeAttribute(FOLD);
+      var focused = document.activeElement;
+      Array.from(row.children).forEach(function (cell) {
+        var box = cell.firstChild;
+        if (box && box.className === "haplak-fold") { box.replaceWith.apply(box, Array.from(box.childNodes)); }
+      });
+      if (focused && row.contains(focused) && focused !== document.activeElement) { focused.focus({ preventScroll: true }); }
+    }
+    // Takes an element's marks away.
+    function clear(el) {
+      var l = lit.get(el);
+      if (!l) { return; }
+      l.timers.forEach(clearTimeout);
+      lit.delete(el);
+      unfold(el);
+      el.removeAttribute(NOW);
+      GIVEN.forEach(function (p) { el.style.removeProperty(p); });
+      if (!el.getAttribute("style")) { el.removeAttribute("style"); }
+      void el.offsetWidth; // so that the same mark, put back at once, starts again
+    }
+    // After a change: the browser starts an element's animations again if it was moved (as rows are
+    // by one that comes before them), so they're put back to where they were.
+    function settle() {
+      var now = performance.now();
+      lit.forEach(function (l, el) {
+        if (!el.isConnected) { l.timers.forEach(clearTimeout); lit.delete(el); return; }
+        el.getAnimations().forEach(function (a) {
+          var t = a.effect ? Number(a.effect.getComputedTiming().endTime) : Infinity;
+          if (t < Infinity && Number(a.currentTime) < now - l.at - 20) { a.currentTime = now - l.at; }
+        });
+        if (l.opened) { opening(el).forEach(function (a) { a.finish(); }); }
+      });
+    }
+  }
+
   window.HaplakMover = Mover;
-  // Last, once everything above is defined: connecting makes the first transport at once.
-  liveSocket.connect();
   window.liveSocket = liveSocket;
+  // Last, once everything above is defined, as connecting makes the first transport at once, and
+  // once the app's own scripts have run: they're deferred, as this is, so all have by then.
+  var connected = false;
+  function connect() {
+    if (!connected) { connected = true; liveSocket.connect(); }
+  }
+  if (document.readyState === "complete") { connect(); } else {
+    document.addEventListener("DOMContentLoaded", connect);
+    window.addEventListener("load", connect);
+  }
 })();

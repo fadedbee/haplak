@@ -1,0 +1,55 @@
+.haplak-reconnecting, .haplak-updated, .haplak-limited, .haplak-waiting {
+  display: none; position: fixed; z-index: 2147483647; inset-block-start: 0.75rem; inset-inline: 0;
+  margin-inline: auto; width: max-content; max-width: calc(100% - 2rem); box-sizing: border-box;
+  padding: 0.4rem 0.9rem; border-radius: 999px; box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+  font: 0.9rem/1.3 system-ui, sans-serif; color: #fff; background: #333;
+}
+.haplak-reconnecting, .haplak-waiting { inset-block: 0; margin-block: auto; height: max-content; pointer-events: none; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error + .haplak-reconnecting { display: block; animation: haplak-reconnecting 0.2s 2s both; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by { position: relative; visibility: hidden; }
+:root:not([data-haplak-leaving]) [data-phx-main].phx-client-error .haplak-served-by::after {
+  content: var(--haplak-reconnecting); visibility: visible; white-space: nowrap;
+  position: absolute; inset-block-start: 0; inset-inline-start: 0;
+}
+[data-phx-main]:not(.phx-client-error):has(.phx-click-loading, .phx-submit-loading) ~ .haplak-waiting { display: block; animation: haplak-reconnecting 0.2s 1s both; }
+@keyframes haplak-reconnecting { from { opacity: 0; } to { opacity: 1; } }
+.haplak-updated:not([hidden]), .haplak-limited:not([hidden]) { display: block; }
+.haplak-limited { pointer-events: none; }
+.haplak-updated:not([hidden]) + .haplak-limited { inset-block-start: 3.25rem; }
+.haplak-updated button {
+  margin-inline-start: 0.6rem; padding: 0.1rem 0.7rem; border: 0; border-radius: 999px;
+  font: inherit; color: #333; background: #fff; cursor: pointer;
+}
+[data-haplak-now="added"] {
+  --haplak-lit: var(--haplak-added, rgb(96 140 104 / 30%));
+  animation: haplak-lit var(--haplak-added-time, 1s) ease-in, var(--haplak-added-effect, haplak-open) var(--haplak-open-time, 250ms) ease-out;
+}
+[data-haplak-now="changed"] {
+  --haplak-lit: var(--haplak-changed, var(--haplak-added, rgb(96 140 104 / 30%)));
+  animation: haplak-lit var(--haplak-changed-time, 1s) ease-in;
+}
+[data-haplak-now="removed"] {
+  --haplak-lit: var(--haplak-removed, rgb(176 96 96 / 30%));
+  animation: haplak-stay-lit var(--haplak-removed-time, var(--haplak-open-time, 250ms)) both, var(--haplak-removed-effect, haplak-close) var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-out both;
+}
+.haplak-fold { display: flow-root; }
+[data-haplak-now="added"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-open-time, 250ms) ease-out; }
+[data-haplak-now="added"][data-haplak-fold] > * > .haplak-fold { animation: haplak-open var(--haplak-open-time, 250ms) ease-out; }
+[data-haplak-now="removed"][data-haplak-fold] > * { animation: haplak-pad var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-in reverse both; }
+[data-haplak-now="removed"][data-haplak-fold] > * > .haplak-fold { animation: haplak-close var(--haplak-removed-time, var(--haplak-open-time, 250ms)) ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  [data-haplak-now="added"] { animation: haplak-lit var(--haplak-added-time, 1s) ease-in; }
+}
+@keyframes haplak-lit { from { background-color: var(--haplak-lit); } }
+@keyframes haplak-stay-lit { from, to { background-color: var(--haplak-lit); } }
+@keyframes haplak-open {
+  from { height: 0; min-height: 0; padding-block: 0; margin-block: 0 var(--haplak-gap, 0px); overflow: visible clip; }
+  to { height: var(--haplak-height); overflow: visible clip; }
+}
+@keyframes haplak-close {
+  from { height: var(--haplak-height); overflow: visible clip; }
+  to { height: 0; min-height: 0; padding-block: 0; margin-block: 0 var(--haplak-gap, 0px); overflow: visible clip; }
+}
+@keyframes haplak-pad { from { padding-block: 0; border-block-width: 0; } }
+@keyframes haplak-fade { from { opacity: 0; } }
+@keyframes haplak-fade-out { to { opacity: 0; } }
