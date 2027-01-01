@@ -8,7 +8,7 @@ with the other crates released beside it, which have version numbers of their ow
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
 
-## 0.9.0 (unreleased)
+## 0.9.0 (2027-01-01)
 
 ### Upgrading
 
@@ -65,11 +65,24 @@ hold only highlights.
 
 ### Fixed
 
+- **`haplak-view`:** on a cluster on one machine, a page opened at `localhost:8080` moves to another node when its own
+  stops or is killed, as one at `127.0.0.1:8080` did. It stayed on "Reconnecting…".
 - **`haplak-view`:** a row with `:animate` and no colour keeps its own background as it folds away.
 - **`haplak`, `haplak-db`:** an open page could stop updating, until reloaded, after its node caught up from a
   snapshot, or after one transaction changed over 1,024 of the rows it watched. Pages with `ctx.watch` don't.
 - **`haplak-db`:** the first watch made on a node could miss a change that was being committed at that moment.
+- **`haplak-cli`:** new apps no longer have two comments in `src/lib.rs` (`// ANCHOR: root`) that were meant for the book.
 - **`haplak-mail`:** after a node caught up from a snapshot, each new email could wait a second before it was sent.
+
+| Crate | Version | Was |
+|---|---|---|
+| haplak, haplak-cli | 0.9.0 | 0.8.0 |
+| haplak-auth | 0.9.0 | 0.8.0 |
+| haplak-db | 0.9.0 | 0.8.0 |
+| haplak-export | 0.9.0 | 0.8.0 |
+| haplak-mail | 0.9.0 | 0.8.0 |
+| haplak-view | 0.8.0 | 0.7.0 |
+| haplak-view-macros | 0.5.0 | 0.4.0 |
 
 ## 0.8.0 (2026-12-30)
 

@@ -762,7 +762,8 @@ dead one:
   the `phoenix` protocol, as a browser that offered protocols requires.
 - **The checks:** a socket whose `Host` differs from its page's (its `Origin`) is let in only
   from the app's names (`names`, `hosts`, `nodes`) to a node's name, a fresh name or another of
-  them (`Rehome::admits`), never "anything in the zone", and only with a valid ticket. Its
+  them (`Rehome::admits`), never "anything in the zone", and only with a valid ticket. Where every
+  one of `hosts` is a loopback address, a page may also be at `localhost`, at any of their ports. Its
   `LiveContext::host` is the page's. A ticket for a different session from the page's (logged
   in or out since) makes the page reload, through its own name. An expired one is refused, and
   the page gets back through its own name, which needs none.

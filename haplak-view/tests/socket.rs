@@ -768,6 +768,40 @@ async fn a_socket_at_another_name_brings_its_session_in_a_ticket() {
     assert!(refused.contains("unauthorized"), "{refused}");
 }
 
+/// A cluster on one machine, which knows its nodes as `127.0.0.1:<port>`: a page opened at
+/// `localhost` moves too, with its session, but only from a node's port, and only to a node.
+#[tokio::test]
+async fn a_page_at_localhost_moves_with_its_session_on_one_machine() {
+    let live = Live::new(Arc::new(Demo::default()), SECRET).session_cookie(sessions()).live_session(
+        LiveSession::new("private")
+            .on_mount(async |ctx: &mut LiveContext<Demo>| if ctx.session().contains_key("user") { Ok(()) } else { Err(Refusal::Redirect("/where".into())) })
+            .live::<Private>("/private"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let here = addr.to_string();
+    let other = if addr.port() == 8081 { 8082 } else { 8081 }; // the node whose page moves: it needn't be up
+    live.pages().set_rehome(Rehome { hosts: vec![here.clone(), format!("127.0.0.1:{other}")], ..Rehome::default() });
+    tokio::spawn(async move { axum::serve(listener, live.router()).await });
+    let ann = logged_in("ann");
+    let page = http(addr, "GET", "/private", Some(&ann), &[]).await.unwrap().body;
+    let csrf = page.split("csrf-token\" content=\"").nth(1).unwrap().split('"').next().unwrap();
+    let ticket = page_ticket(&page).unwrap();
+    let question = serde_json::json!({"csrf": csrf, "ticket": ticket}).to_string();
+
+    let from = format!("localhost:{other}");
+    assert_eq!(ask(addr, &format!("http://{from}"), &here, &question).await, (200, r#"{"ready":"come"}"#.to_string(), true));
+    // No cookie: only the ticket says who it is.
+    let c = LiveClient::connect_moved(addr, "/private", Some(&ann), &from, &here, Some(&ticket)).await.unwrap();
+    assert!(c.html().contains("Hello, ann."), "{}", c.html());
+    let refused = LiveClient::connect_moved(addr, "/private", Some(&ann), &from, &here, None).await.err().unwrap();
+    assert!(refused.contains("403"), "without its ticket: {refused}");
+    // Another program's page on this machine isn't the app's.
+    assert_eq!(ask(addr, "http://localhost:1", &here, &question).await.0, 403);
+    let refused = LiveClient::connect_moved(addr, "/private", Some(&ann), "localhost:1", &here, Some(&ticket)).await.err().unwrap();
+    assert!(refused.contains("403"), "{refused}");
+}
+
 /// Asks as a page's script does, from a page at `origin`, whether to come to `host`: the status,
 /// the answer, and whether the page may read it.
 async fn ask(addr: SocketAddr, origin: &str, host: &str, question: &str) -> (u16, String, bool) {

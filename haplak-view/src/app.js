@@ -173,8 +173,11 @@
     // has made since: sent with each, for the node's figures (/metrics).
     this.why = null;
     this.tries = 0;
-    // On one machine, the nodes after the page's own come first.
-    this.turn = this.hosts.indexOf(page) + 1;
+    // On one machine, the nodes after the page's own come first. That's the one at the page's
+    // address or, for a page opened at localhost, at its port. (-1 if there's none.)
+    var port = parts && parts[1] === "localhost" ? this.port : "";
+    this.mine = this.hosts.findIndex(function (host) { return host === page || (port && host.slice(-port.length) === port); });
+    this.turn = this.mine + 1;
     // Set while the page waits to ask again: asks now.
     this.waiting = null;
     // When a socket last opened, and how many in a row have ended soon after (and without being
@@ -220,8 +223,8 @@
       return "t" + tenths + "." + this.live + this.port;
     }
     for (var i = 0; i < this.hosts.length; i++) {
-      var host = this.hosts[this.turn++ % this.hosts.length];
-      if (host !== this.page) { return host; }
+      var next = this.turn++ % this.hosts.length;
+      if (next !== this.mine) { return this.hosts[next]; }
     }
     return null;
   };

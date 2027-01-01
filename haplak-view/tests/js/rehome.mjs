@@ -239,6 +239,16 @@ const LAPTOP = { hosts: ["127.0.0.1:8080", "127.0.0.1:8081", "127.0.0.1:8082"], 
   assert.deepEqual([null, "tk"].map((_, i) => !!m.protocols(LAPTOP.hosts[i])), [true, false], "the ticket for those not the page's");
   m.leave("stopping", ["127.0.0.1:8082"]);
   assert.equal(m.straight(), "127.0.0.1:8082");
+  // Opened at localhost, it's at the same node, which it doesn't ask again by its address. The others,
+  // and not that node, get the ticket.
+  for (const [port, turns] of [[8080, [8081, 8082, 8081]], [8081, [8082, 8080, 8082]], [8082, [8080, 8081, 8080]]]) {
+    const l = new Mover(LAPTOP, `localhost:${port}`);
+    assert.deepEqual(turns.map(() => plain(l.round(0, 0).hosts)), turns.map((t) => [`localhost:${port}`, `127.0.0.1:${t}`]));
+    assert.equal(l.protocols(`localhost:${port}`), null);
+    assert.ok(l.protocols(`127.0.0.1:${turns[0]}`));
+  }
+  // At localhost, but not at a node's port: it knows no node as its own.
+  assert.deepEqual(plain(new Mover(LAPTOP, "localhost:9000").round(0, 0).hosts), ["localhost:9000", "127.0.0.1:8080"]);
   // One node: only its own.
   assert.deepEqual(plain(new Mover({ hosts: ["127.0.0.1:8080"] }, "127.0.0.1:8080").round(0, 0).hosts), ["127.0.0.1:8080"]);
 }

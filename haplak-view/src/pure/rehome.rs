@@ -19,6 +19,7 @@ use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 /// What a ticket is signed for, so that it passes as nothing else (a cookie, a CSRF token).
 pub const TICKET_PURPOSE: &str = "socket";
@@ -46,7 +47,8 @@ pub struct Rehome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<String>,
     /// Every node's address (`127.0.0.1:8081`), tried in turn when there's no DNS to ask: a
-    /// cluster on one machine.
+    /// cluster on one machine. If all are loopback addresses, a page may also be at `localhost`,
+    /// at any of their ports.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
     /// The app's own names (the zone, its aliases, the certificate's names): pages at these may
@@ -65,9 +67,19 @@ impl Rehome {
     /// app's names or nodes, and the socket at a node's name, a fresh name, or another of the
     /// app's names. Never "any name ending in the zone", which would let staging's pages in.
     pub fn admits(&self, origin: &str, host: &str) -> bool {
-        let page = matches(&self.names, origin) || matches(&self.hosts, origin) || matches(&self.nodes, origin);
+        let page = matches(&self.names, origin) || matches(&self.hosts, origin) || matches(&self.nodes, origin) || self.at_localhost(origin);
         let here = matches(&self.nodes, host) || matches(&self.hosts, host) || matches(&self.names, host) || self.is_fresh(host);
         page && here
+    }
+
+    /// Whether `origin` is a node of this machine's, opened as `localhost:8081` where
+    /// [`hosts`](Self::hosts) has `127.0.0.1:8081`. Never where any node has an address that other
+    /// machines can reach.
+    fn at_localhost(&self, origin: &str) -> bool {
+        let Some((name, port)) = origin.split_once(':') else { return false };
+        name.eq_ignore_ascii_case("localhost")
+            && self.hosts.iter().all(|h| is_loopback(host_part(h)))
+            && self.hosts.iter().any(|h| h.rsplit_once(':').is_some_and(|(_, p)| p == port))
     }
 
     /// Whether `host` is a fresh name: one label under [`live`](Self::live).
@@ -95,6 +107,12 @@ impl Rehome {
 /// the host, whatever its port. Letters' case doesn't matter.
 fn matches(names: &[String], hostport: &str) -> bool {
     names.iter().any(|n| if has_port(n) { n.eq_ignore_ascii_case(hostport) } else { n.eq_ignore_ascii_case(host_part(hostport)) })
+}
+
+/// Whether `host` is an address that only this machine reaches: `127.0.0.1`, `[::1]`. No name
+/// is, as names can come to mean something else.
+fn is_loopback(host: &str) -> bool {
+    host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 fn has_port(hostport: &str) -> bool {
@@ -177,8 +195,32 @@ mod tests {
         let laptop = Rehome { hosts: vec!["127.0.0.1:8080".into(), "127.0.0.1:8081".into()], ..Rehome::default() };
         assert!(laptop.admits("127.0.0.1:8080", "127.0.0.1:8081"));
         assert!(!laptop.admits("127.0.0.1:8080", "127.0.0.1:9999"));
-        assert!(!laptop.admits("localhost:8080", "127.0.0.1:8081"));
         assert!(!Rehome::default().admits("shop.example", "t1.live.shop.example"), "off");
+    }
+
+    #[test]
+    fn on_one_machine_a_page_may_be_at_localhost() {
+        let hosts = |h: &[&str]| Rehome { hosts: h.iter().map(|h| h.to_string()).collect(), ..Rehome::default() };
+        for r in [hosts(&["127.0.0.1:8080", "127.0.0.1:8081"]), hosts(&["[::1]:8080", "[::1]:8081"])] {
+            assert!(r.admits("localhost:8081", &r.hosts[0]));
+            assert!(r.admits("LocalHost:8080", &r.hosts[1]));
+            // Only at the nodes' ports, and only to the nodes' own addresses.
+            assert!(!r.admits("localhost:9999", &r.hosts[0]));
+            assert!(!r.admits("localhost", &r.hosts[0]));
+            assert!(!r.admits("localhost:8081", "localhost:9999"));
+            assert!(!r.admits("localhost:8081", "evil.example:8080"));
+            // Nor at a name that only looks like it.
+            for name in ["localhost.evil.example:8081", "evil.localhost:8081", "notlocalhost:8081", "localhost:8081:8081"] {
+                assert!(!r.admits(name, &r.hosts[0]), "{name}");
+            }
+        }
+        // Nodes on other machines, or only one of them: as before.
+        for r in [hosts(&["192.0.2.1:8080", "192.0.2.2:8081"]), hosts(&["127.0.0.1:8080", "192.0.2.2:8081"]), hosts(&["shop.example:8080", "127.0.0.1:8081"])] {
+            assert!(!r.admits("localhost:8080", &r.hosts[1]), "{:?}", r.hosts);
+            assert!(!r.admits("localhost:8081", &r.hosts[0]), "{:?}", r.hosts);
+        }
+        assert!(!shop().admits("localhost:8080", "node1.shop.example"), "a deployment, with its DNS");
+        assert!(!Rehome::default().admits("localhost:8080", "127.0.0.1:8081"), "off");
     }
 
     #[test]

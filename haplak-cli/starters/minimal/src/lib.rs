@@ -58,7 +58,6 @@ fn layout(ctx: &LiveContext<App>, inner: Rendered) -> Rendered {
     })
 }
 
-// ANCHOR: root
 /// The HTML page around everything, with the stylesheet.
 fn root(page: &Page) -> String {
     format!(
@@ -84,7 +83,6 @@ fn root(page: &Page) -> String {
         body = page.body,
     )
 }
-// ANCHOR_END: root
 
 /// The whole app: its pages, and the files in `assets/`.
 pub fn router(
