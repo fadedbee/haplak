@@ -19,6 +19,8 @@ serve)
     mkdir -p "$data/log/tls"
     [ -e "$data/cluster" ] || cp "$secret" "$data/cluster"
     [ -e "$data/log/tls/certificate" ] || echo "issued to $RELEASE" >"$data/log/tls/certificate"
+    url=$(sed -n 's/.*"directory": "\(.*\)".*/\1/p' "$HOST/etc/haplak/shop/config.json")
+    if [ -n "$url" ] && [ ! -e "$HOST/no-certificate" ]; then echo "$url" >"$data/log/tls/directory"; fi
     # Data from a release whose data it can't use, or secrets of another cluster.
     cmp -s "$data/cluster" "$secret" || exit 0
     if [ $CHECK = 20 ] && [ "$(cat "$data/release" 2>/dev/null || echo $RELEASE)" != $RELEASE ]; then exit 0; fi

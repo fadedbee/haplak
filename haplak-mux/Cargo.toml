@@ -1,6 +1,6 @@
 [package]
 name = "haplak-mux"
-version = "0.5.1"
+version = "0.5.2"
 edition.workspace = true
 description = "Many clustered Haplak apps on one host: owns ports 443, 80 and 53, and forwards each connection or query to the right app node by TLS SNI, HTTP Host or DNS name, decrypting nothing"
 license = "MIT OR Apache-2.0"

@@ -8,7 +8,7 @@
 #               installs the new package, keeping the old program to put back
 #   putback     puts the old program back, with its config and secrets
 #   migrated    whether a migration has finished (so no going back)
-#   wait        waits until the node serves
+#   wait        waits until the node serves, and has its certificate
 #   state       the node's state, and any old data left on this host
 #
 # and for `deploy.sh wipe`:
@@ -66,6 +66,30 @@ wait_up() {
         sleep 1
     done
     return 1
+}
+# Whether the node has its certificate (from the ACME server its config names),
+# if it's to have one.
+certified() {
+    local from=$DATA/log/tls/directory
+    grep -q '"tls"' "$ETC/config.json" || return 0
+    [ -s "$from" ] || return 1
+    ! grep -q '"directory"' "$ETC/config.json" ||
+        grep -qF "\"$(cat "$from")\"" "$ETC/config.json"
+}
+# Waits for it, for a while: a node's first takes a minute or so. The node
+# serves without it, so if none comes, this only says so.
+wait_certified() {
+    if certified; then return 0; fi
+    say "it serves, and is waiting for its certificate"
+    for _ in $(seq 90); do
+        if certified; then return 0; fi
+        sleep 1
+    done
+    not_certified
+}
+not_certified() {
+    say "it has no certificate yet, so HTTPS fails here. It goes on asking for" \
+        "one: see journalctl -u $P"
 }
 # Unpacks the new package, without installing it, and sets $new to its program.
 unpack() {
@@ -260,6 +284,7 @@ install)
         journalctl -u "$P" -n 20 --no-pager >&2 || true
         fail "it doesn't serve with the new program"
     fi
+    if [ $wait = 1 ]; then wait_certified; fi
     ;;
 putback)
     [ -e "$KEPT/whole" ] || fail "there is no earlier program here to put back"
@@ -274,10 +299,14 @@ migrated)
     "$BIN" check-upgrade --config "$ETC/config.json" >/dev/null 2>&1 || code=$?
     [ $code != 5 ] || exit 1
     ;;
-wait) wait_up || fail "it doesn't serve: see journalctl -u $P" ;;
+wait)
+    wait_up || fail "it doesn't serve: see journalctl -u $P"
+    wait_certified
+    ;;
 state)
     code=0
     "$BIN" status --config "$ETC/config.json" || code=$?
+    certified || not_certified
     left
     exit $code
     ;;

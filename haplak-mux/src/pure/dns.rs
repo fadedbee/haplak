@@ -1,5 +1,6 @@
-//! Just enough of DNS to route a query: its question's name, and a `REFUSED` answer for a
-//! name no app claims (as each app's own DNS answers a name outside its zone).
+//! Just enough of DNS to route a query: its question's name, a `REFUSED` answer for a name no
+//! app claims (as each app's own DNS answers a name outside its zone), and a `SERVFAIL` one for
+//! a name whose app doesn't answer.
 
 use crate::pure::sniff::normalise;
 
@@ -39,9 +40,20 @@ fn name(msg: &[u8], mut at: usize) -> Option<(String, usize)> {
     }
 }
 
-/// The `REFUSED` answer to `query`: its id, opcode, recursion-desired bit and first question,
-/// with no records. `None` if it isn't a query with a question.
+/// The `REFUSED` answer to `query`. `None` if it isn't a query with a question.
 pub fn refused(query: &[u8]) -> Option<Vec<u8>> {
+    empty(query, 5)
+}
+
+/// The `SERVFAIL` answer to `query`, on which a resolver asks another of the zone's servers at
+/// once. `None` if it isn't a query with a question.
+pub fn failed(query: &[u8]) -> Option<Vec<u8>> {
+    empty(query, 2)
+}
+
+/// An answer with no records, only the code `rcode`: `query`'s id, opcode, recursion-desired bit
+/// and first question.
+fn empty(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     let header = query.get(..HEADER)?;
     if u16::from_be_bytes([header[4], header[5]]) == 0 || header[2] & 0x80 != 0 {
         return None;
@@ -51,7 +63,7 @@ pub fn refused(query: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER + question.len());
     out.extend_from_slice(&header[..2]); // id
     out.push(0x80 | (header[2] & 0x79)); // a response; the opcode and RD kept
-    out.push(5); // RCODE REFUSED
+    out.push(rcode);
     out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
     out.extend_from_slice(question);
     Some(out)
@@ -99,6 +111,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_differs_only_in_its_code() {
+        let q = query(0xbeef, "shop.example.com");
+        let (mut f, r) = (failed(&q).unwrap(), refused(&q).unwrap());
+        assert_eq!(f[3] & 0x0f, 2);
+        f[3] = r[3];
+        assert_eq!(f, r);
+        assert_eq!(failed(&r), None, "an answer isn't answered");
+    }
+
+    #[test]
     fn never_panics() {
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut next = || {
@@ -114,7 +136,7 @@ pub(crate) mod tests {
                 bytes[i] = next() as u8;
             }
             bytes.truncate((next() as usize) % (bytes.len() + 1));
-            let _ = (question(&bytes), refused(&bytes));
+            let _ = (question(&bytes), refused(&bytes), failed(&bytes));
         }
     }
 }

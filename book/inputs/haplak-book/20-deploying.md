@@ -203,6 +203,7 @@ Debian package of it:
 ```console
 $ haplak package
 haplak: cargo zigbuild --release --target x86_64-unknown-linux-musl --bin shop
+--features haplak/tls
 ...
 x86_64-unknown-linux-musl ./target/haplak/shop_0.1.0_amd64.deb
 ```
@@ -214,7 +215,8 @@ as the starters do.) `haplak package` builds it with cargo-zigbuild, which uses 
 compiler for the parts of the shop's dependencies written in C, so it builds the same from
 macOS, Windows or Linux, for Intel or ARM hosts (`--target aarch64-unknown-linux-musl`, or
 `--host-target IP=TARGET` for a single host). If cargo-zigbuild isn't installed, it says how
-to install it; it never installs anything itself.
+to install it; it never installs anything itself. Since this deployment has certificates
+(below), it also turns on haplak's `tls` feature, in case `Cargo.toml` doesn't.
 
 The package holds only the program: the binary (`/usr/bin/shop`), its systemd unit, and
 the scripts that run as it's installed and removed. Nothing in it is secret, and it's the
@@ -430,6 +432,9 @@ $ deploy/production/deploy.sh check
 ```
 
 `check` shows each node's state, as `shop status` does on your laptop.
+
+A new node also needs its certificate, which takes a minute or so. The script waits for that
+too, but if none comes it only says so, and goes on.
 
 If a node doesn't serve within a minute of its upgrade, the script shows the end of its log,
 puts its old program, config and secrets back, and stops, leaving the others alone. The shop

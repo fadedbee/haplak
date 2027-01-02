@@ -35,15 +35,15 @@ impl World {
         for i in 0..nodes {
             std::fs::create_dir(world.host(i)).unwrap();
         }
-        world.init(direct);
+        world.init(direct, "none");
         std::fs::copy(world.dir.join("deploy/production/node-secret"), world.dir.join("first-cluster")).unwrap();
         world.release("1", "0", "yes", "no");
         world
     }
 
     /// `haplak deploy init`.
-    fn init(&self, direct: bool) {
-        let mut args: Vec<String> = ["deploy", "init", "--zone", "shop.example", "--acme", "none", "--dir", self.dir.to_str().unwrap()].map(String::from).into();
+    fn init(&self, direct: bool, acme: &str) {
+        let mut args: Vec<String> = ["deploy", "init", "--zone", "shop.example", "--agree-tos", "--acme", acme, "--dir", self.dir.to_str().unwrap()].map(String::from).into();
         for i in 0..self.nodes {
             args.extend(["--host".into(), format!("192.0.2.{i}")]);
         }
@@ -60,16 +60,24 @@ impl World {
         let world = World::of_form(name, nodes, true);
         world.ok(&["--firewall"]);
         world.clear();
-        let production = world.dir.join("deploy/production");
-        for f in ["deploy.json", "deploy.sh", "host.sh", "README.md", ".gitignore", "firewall.ufw"] {
-            std::fs::remove_file(production.join(f)).unwrap();
-        }
         for i in 0..nodes {
             assert!(world.read(i, "etc/haplak/shop/route.json").contains("direct"));
+        }
+        world.init_again("none");
+        world
+    }
+
+    /// The deployment written again, behind haplak-mux, with the same secrets.
+    fn init_again(&self, acme: &str) {
+        let production = self.dir.join("deploy/production");
+        for f in ["deploy.json", "deploy.sh", "host.sh", "README.md", ".gitignore"] {
+            std::fs::remove_file(production.join(f)).unwrap();
+        }
+        let _ = std::fs::remove_file(production.join("firewall.ufw"));
+        for i in 0..self.nodes {
             std::fs::remove_file(production.join(format!("n{i}/config.json"))).unwrap();
         }
-        world.init(false);
-        world
+        self.init(false, acme);
     }
 
     /// Whether haplak-mux has node `i`'s ports.
@@ -199,6 +207,26 @@ fn a_first_deploy_then_an_upgrade_one_node_at_a_time() {
     // `check`.
     let shown = world.ok(&["check"]);
     assert_eq!(shown.matches("serving, with 3").count(), 3, "{shown}");
+}
+
+#[test]
+fn a_node_without_its_certificate_is_waited_for() {
+    let world = World::new("certificate", 3);
+    world.init_again("staging");
+    let (waits, none) = ("is waiting for its certificate", "it has no certificate yet, so HTTPS fails here");
+    world.touch(2, "no-certificate");
+    let shown = world.ok(&[]);
+    assert_eq!((shown.matches(waits).count(), shown.matches(none).count()), (1, 1), "{shown}");
+    assert!(shown.contains("deploy.sh: done"), "it's no failure: {shown}");
+    assert_eq!(world.ok(&["check"]).matches(none).count(), 1);
+    std::fs::remove_file(world.host(2).join("no-certificate")).unwrap();
+    let shown = world.ok(&[]);
+    assert!(!shown.contains(waits) && !world.ok(&["check"]).contains(none), "{shown}");
+    // From another ACME server: the one it has won't do.
+    world.init_again("production");
+    world.touch(0, "no-certificate");
+    let shown = world.ok(&[]);
+    assert_eq!((shown.matches(waits).count(), shown.matches(none).count()), (1, 1), "{shown}");
 }
 
 #[test]

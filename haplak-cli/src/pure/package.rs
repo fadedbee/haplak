@@ -109,6 +109,19 @@ pub fn memory_bytes(size: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(unit)
 }
 
+/// The haplak-mux that's packaged for an app whose haplak is from crates.io, where each crate has
+/// a version of its own. Raise it with haplak-mux's (a test fails until it is).
+pub const MUX_VERSION: &str = "0.5.2";
+
+/// The feature that gives the app HTTPS, as cargo is told of it (`haplak/tls`), from the app's
+/// `cargo metadata`: by the name the app calls haplak. `None` if it doesn't depend on haplak
+/// itself (but on a crate that does, say), and so must turn `tls` on its own way.
+pub fn tls_feature(metadata: &serde_json::Value) -> Option<String> {
+    let app = metadata["packages"].as_array()?.iter().find(|p| p["id"] == metadata["resolve"]["root"])?;
+    let haplak = app["dependencies"].as_array()?.iter().find(|d| d["name"] == "haplak" && d["kind"].is_null())?;
+    Some(format!("{}/tls", haplak["rename"].as_str().unwrap_or("haplak")))
+}
+
 /// The version in a `Cargo.toml`'s `[package]`.
 pub fn cargo_version(cargo_toml: &str) -> Option<String> {
     let mut in_package = false;
@@ -176,6 +189,17 @@ mod tests {
 
     fn deploy() -> DeployConfig {
         DeployConfig { hosts: vec!["192.0.2.10".parse().unwrap()], zone: "shop.example".into(), agree_tos: true, ..DeployConfig::default() }
+    }
+
+    #[test]
+    fn https_by_the_apps_own_name_for_haplak() {
+        let app = |dependencies| serde_json::json!({"resolve": {"root": "app"}, "packages": [
+            {"id": "haplak", "name": "haplak", "dependencies": []}, {"id": "app", "name": "poll", "dependencies": dependencies}]});
+        let (dev, its) = (serde_json::json!({"name": "haplak", "kind": "dev", "rename": null}), |rename: Option<&str>| serde_json::json!({"name": "haplak", "kind": null, "rename": rename}));
+        assert_eq!(tls_feature(&app(serde_json::json!([dev, its(None)]))).as_deref(), Some("haplak/tls"));
+        assert_eq!(tls_feature(&app(serde_json::json!([its(Some("web"))]))).as_deref(), Some("web/tls"));
+        assert_eq!(tls_feature(&app(serde_json::json!([dev]))), None, "only its tests");
+        assert_eq!(tls_feature(&serde_json::json!({})), None);
     }
 
     #[test]

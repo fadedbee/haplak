@@ -27,6 +27,10 @@ pub struct MuxConfig {
     /// How long an app's DNS may take to answer a query over UDP.
     #[arg(long, value_name = "MS", default_value_t = 2000)]
     pub dns_timeout_ms: u64,
+    /// How long to go on trying an app that refuses a connection, as one does while it restarts
+    /// (for an upgrade, say). After that, the connection is closed.
+    #[arg(long, value_name = "MS", default_value_t = 1500)]
+    pub restart_wait_ms: u64,
     /// The most connections open at once. The next are closed. Each takes two open files, so
     /// the service's LimitNOFILE must be over twice this.
     #[arg(long, value_name = "N", default_value_t = 10_000)]

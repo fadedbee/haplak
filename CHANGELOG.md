@@ -8,6 +8,37 @@ with the other crates released beside it, which have version numbers of their ow
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
 
+## 0.9.1 (2027-01-02)
+
+### Upgrading
+
+- **Data:** data from 0.9.0 opens as it is. Upgrade one node at a time.
+- **`haplak-cli`:** a deployment you already have keeps its old `host.sh`. To have it wait for certificates (below),
+  delete `deploy.sh` and `host.sh` in `deploy/production/`, and run `haplak deploy init` again with the same options.
+
+### Added
+
+- **`haplak-mux`:** `restart_wait_ms` (`--restart-wait-ms`), how long it goes on trying an app that refuses a connection.
+  The default is 1.5 s.
+
+### Fixed
+
+- **`haplak-cli`:** `haplak package --mux` (and so `deploy.sh`) failed for an app whose haplak is from crates.io: it asked
+  for a haplak-mux with haplak's version number, which there isn't.
+- **`haplak-cli`:** a new app couldn't be deployed with HTTPS (``unknown field `https` ``) until `tls` was added to
+  haplak's features in its `Cargo.toml`. `haplak package` now turns it on if the deployment has certificates.
+- **`haplak-cli`:** `deploy.sh` said "done" before a new node had its certificate. It now waits for it, for a minute and a
+  half at most, and `deploy.sh check` says if a node has none.
+- **`haplak-mux`:** while an app restarted, as for an upgrade, its visitors' new connections were closed. They now wait
+  for it.
+- **`haplak-mux`:** DNS queries for an app that was stopped had no answer, so resolvers waited before they tried another
+  node. They're now told at once.
+
+| Crate | Version | Was |
+|---|---|---|
+| haplak, haplak-cli | 0.9.1 | 0.9.0 |
+| haplak-mux | 0.5.2 | 0.5.1 |
+
 ## 0.9.0 (2027-01-01)
 
 ### Upgrading

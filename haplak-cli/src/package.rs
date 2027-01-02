@@ -42,6 +42,11 @@ pub fn package(req: &Request) -> Result<Vec<(String, PathBuf)>, String> {
     for t in &targets {
         debian_arch(t)?;
     }
+    // With certificates, haplak needs its `tls` feature, which a new app's Cargo.toml doesn't
+    // turn on (so that building it to try on a laptop is quicker).
+    let tls = if deploy.acme == "none" || req.mux || req.binary.is_some() { None } else { package::tls_feature(&metadata(req.dir)?) };
+    let mut args = vec!["--bin", app.as_str()];
+    args.extend(tls.iter().flat_map(|t| ["--features", t.as_str()]));
     let out = req.dir.join("target").join("haplak");
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut written = Vec::new();
@@ -56,7 +61,7 @@ pub fn package(req: &Request) -> Result<Vec<(String, PathBuf)>, String> {
             let version = package::cargo_version(&cargo_toml).ok_or_else(|| format!("{}: no [package] version", manifest.display()))?;
             let binary = match &req.binary {
                 Some(b) => read(b)?,
-                None => read(&build(req.dir, target, &["--bin", &app])?)?,
+                None => read(&build(req.dir, target, &args)?)?,
             };
             package::app_deb(&app, &deploy, &version, target, binary)?
         };
@@ -110,41 +115,41 @@ fn build(dir: &Path, target: &str, args: &[&str]) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("cargo {how} built no binary"))
 }
 
-/// Where the app's haplak comes from (`cargo metadata`): its directory, if it's a path
-/// dependency, and its version.
-fn haplak_source(dir: &Path) -> Result<(Option<PathBuf>, String), String> {
+/// What `cargo metadata` says of the app.
+fn metadata(dir: &Path) -> Result<serde_json::Value, String> {
     let out = Command::new("cargo").current_dir(dir).args(["metadata", "--format-version", "1"]).output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+/// The directory of the app's haplak, if it's a path dependency (and not from crates.io).
+fn haplak_source(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let meta = metadata(dir)?;
     let haplak = meta["packages"].as_array().into_iter().flatten().find(|p| p["name"] == "haplak").ok_or("the app doesn't depend on haplak")?;
-    let version = haplak["version"].as_str().unwrap_or_default().to_string();
-    let path = if haplak["source"].is_null() { Path::new(haplak["manifest_path"].as_str().unwrap_or_default()).parent().map(Path::to_path_buf) } else { None };
-    Ok((path, version))
+    Ok(if haplak["source"].is_null() { Path::new(haplak["manifest_path"].as_str().unwrap_or_default()).parent().map(Path::to_path_buf) } else { None })
 }
 
 /// The version of haplak-mux that goes with the app's haplak.
 fn mux_version(dir: &Path) -> Result<String, String> {
-    let (path, version) = haplak_source(dir)?;
-    match path {
+    match haplak_source(dir)? {
         Some(p) => {
             let manifest = p.join("../haplak-mux/Cargo.toml");
             let text = std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
             package::cargo_version(&text).ok_or_else(|| format!("{}: no version", manifest.display()))
         }
-        None => Ok(version),
+        None => Ok(package::MUX_VERSION.to_string()),
     }
 }
 
 /// Builds haplak-mux for `target`, from the same place as the app's haplak (a checkout
-/// beside it, or the same version from crates.io), in a crate of its own under
+/// beside it, or crates.io), in a crate of its own under
 /// `target/haplak/`; the binary and its version.
 fn build_mux(dir: &Path, target: &str) -> Result<(Vec<u8>, String), String> {
-    let (path, version) = haplak_source(dir)?;
-    let dependency = match &path {
+    let dependency = match haplak_source(dir)? {
         Some(p) => format!("{{ path = {:?} }}", p.join("../haplak-mux").canonicalize().map_err(|e| format!("{}: {e}", p.join("../haplak-mux").display()))?),
-        None => format!("\"={version}\""),
+        None => format!("\"={}\"", package::MUX_VERSION),
     };
     let crate_dir = dir.join("target/haplak/mux-build");
     std::fs::create_dir_all(&crate_dir).map_err(|e| format!("{}: {e}", crate_dir.display()))?;
@@ -165,7 +170,15 @@ fn build_mux(dir: &Path, target: &str) -> Result<(Vec<u8>, String), String> {
 #[cfg(test)]
 mod tests {
     use crate::pure::deb::{self, Control, Entry};
-    use crate::pure::package::{MUX_POSTINST, MUX_POSTRM, MUX_PRERM, POSTINST, POSTRM, PRERM};
+    use crate::pure::package::{MUX_POSTINST, MUX_POSTRM, MUX_PRERM, MUX_VERSION, POSTINST, POSTRM, PRERM, cargo_version};
+
+    /// (From crates.io, there's no haplak-mux beside this.)
+    #[test]
+    fn the_mux_packaged_is_the_one_beside_this() {
+        if let Ok(manifest) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../haplak-mux/Cargo.toml")) {
+            assert_eq!(cargo_version(&manifest).as_deref(), Some(MUX_VERSION));
+        }
+    }
 
     #[test]
     fn scripts_are_shell() {

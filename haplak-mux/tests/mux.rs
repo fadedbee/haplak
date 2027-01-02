@@ -164,6 +164,7 @@ async fn eventually(secs: u64, what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 const NOERROR: u8 = 0;
+const SERVFAIL: u8 = 2;
 const REFUSED: u8 = 5;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -420,6 +421,41 @@ async fn a_connection_that_says_nothing_is_closed_in_the_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An app that's stopped: resolvers are told at once, and visitors wait for it to restart, but
+/// not for long.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_is_stopped() {
+    let dir = test_dir("stopped");
+    let base = free_block();
+    let blog = config(&dir, "blog", "blog.test", base, None);
+    install_route(&dir.join("routes"), &blog);
+    let mut config = mux_config(&dir);
+    (config.restart_wait_ms, config.dns_timeout_ms) = (1000, 5000);
+    let (listeners, at) = bind(&config);
+    tokio::spawn(haplak_mux::serve(Mux::new(config).unwrap(), listeners));
+
+    let started = Instant::now();
+    let asked = tokio::task::spawn_blocking(move || (ask_udp(at.dns_udp, "node0.blog.test"), ask_tcp(at.dns_tcp, "node0.blog.test")));
+    assert_eq!(asked.await.unwrap(), ((SERVFAIL, 0), (SERVFAIL, 0)));
+    assert!(started.elapsed() < Duration::from_millis(900), "at once: {:?}", started.elapsed());
+
+    // It never comes back: closed, with nothing said.
+    let started = Instant::now();
+    assert_eq!(exchange(at.http, &get_for("blog.test", "/")).await.0, "");
+    let after = started.elapsed();
+    assert!(after >= Duration::from_millis(1000) && after < Duration::from_secs(5), "{after:?}");
+
+    // It's back in time: the visitor gets its answer.
+    let visit = tokio::spawn(async move { exchange(at.http, &get_for("blog.test", "/")).await.0 });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let app = tokio::net::TcpListener::bind(("127.0.0.1", base + 1)).await.unwrap();
+    let (mut s, _) = app.accept().await.unwrap();
+    s.write_all(b"here again").await.unwrap();
+    drop(s);
+    assert_eq!(visit.await.unwrap(), "here again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dns_queries_past_the_limit_are_dropped() {
     let dir = test_dir("queries");
@@ -442,9 +478,14 @@ async fn dns_queries_past_the_limit_are_dropped() {
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.connect(at.dns_udp).await.unwrap();
+    // Whether the server answers it. (Those given up are answered too, by the mux.)
     let answered = async |message: &[u8]| {
         client.send(message).await.unwrap();
-        tokio::time::timeout(Duration::from_millis(400), client.recv(&mut [0; 5000])).await.is_ok()
+        let answer = async {
+            let mut buf = [0; 5000];
+            while client.recv(&mut buf).await.unwrap() != message.len() || &buf[..message.len()] != message {}
+        };
+        tokio::time::timeout(Duration::from_millis(400), answer).await.is_ok()
     };
     let (slow, quick) = (query("slow.example", 1), query("quick.example", 1));
     client.send(&slow).await.unwrap();

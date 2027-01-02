@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "haplak"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "axum",
  "clap",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "flate2",
@@ -1375,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-mux"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "haplak",

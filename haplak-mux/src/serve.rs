@@ -25,6 +25,9 @@ pub const REFUSED: &str = "refused";
 /// DNS answers with 1,232 bytes at most, and resolvers ask for no more than 4,096.
 const LARGEST_UDP: usize = 4096;
 
+/// How long after an app refuses a connection it's tried again.
+const AGAIN: Duration = Duration::from_millis(50);
+
 /// The running mux: its config and its current table.
 pub struct Mux {
     config: MuxConfig,
@@ -99,6 +102,23 @@ impl Mux {
 
     fn sniff_timeout(&self) -> Duration {
         Duration::from_millis(self.config.sniff_timeout_ms)
+    }
+
+    /// Connects to an app, or a fallback, at `to`.
+    async fn connect(&self, to: SocketAddr) -> std::io::Result<TcpStream> {
+        tokio::time::timeout(self.sniff_timeout(), TcpStream::connect(to)).await.map_err(|_| std::io::Error::other("timed out"))?
+    }
+
+    /// The same, for a visitor, who sees an error if it fails: an app that refuses may only be
+    /// restarting, so it's tried again for a while.
+    async fn connect_patiently(&self, to: SocketAddr) -> std::io::Result<TcpStream> {
+        let until = tokio::time::Instant::now() + Duration::from_millis(self.config.restart_wait_ms);
+        loop {
+            match self.connect(to).await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && tokio::time::Instant::now() < until => tokio::time::sleep(AGAIN).await,
+                tried => return tried,
+            }
+        }
     }
 }
 
@@ -252,7 +272,7 @@ async fn claimed(mux: &Mux, stream: TcpStream, client: SocketAddr, port: u16) ->
 /// Connects to `to`, sends the PROXY header (if `proxy`) and what was read, then copies both
 /// ways until both sides close, or neither says anything for a long time.
 async fn forward(mux: &Mux, mut stream: TcpStream, client: SocketAddr, read: Vec<u8>, to: SocketAddr, proxy: bool) -> std::io::Result<()> {
-    let mut upstream = tokio::time::timeout(mux.sniff_timeout(), TcpStream::connect(to)).await.map_err(|_| std::io::Error::other("timed out"))??;
+    let mut upstream = mux.connect_patiently(to).await?;
     upstream.set_nodelay(true)?;
     stream.set_nodelay(true)?;
     let mut first = if proxy { proxy::encode(canonical(client), canonical(stream.local_addr()?)) } else { Vec::new() };
@@ -263,7 +283,7 @@ async fn forward(mux: &Mux, mut stream: TcpStream, client: SocketAddr, read: Vec
 
 /// DNS over TCP: the first length-prefixed message is routed by its question, then the
 /// connection forwarded whole. No PROXY header: an app's DNS answers don't depend on the
-/// client.
+/// client. An app that can't be reached isn't waited for, as another node can answer.
 async fn dns_tcp(mux: &Mux, mut stream: TcpStream) -> std::io::Result<()> {
     let first = async {
         let len = stream.read_u16().await? as usize;
@@ -275,26 +295,28 @@ async fn dns_tcp(mux: &Mux, mut stream: TcpStream) -> std::io::Result<()> {
     let table = mux.table();
     let route = dns::question(&msg).and_then(|n| table.lookup(&n).cloned());
     let mut framed = (msg.len() as u16).to_be_bytes().to_vec();
-    match target(route.as_ref(), |r| r.dns, mux.config.fallback.dns, false) {
-        Some((to, _)) => {
-            framed.extend_from_slice(&msg);
-            let mut upstream = tokio::time::timeout(mux.sniff_timeout(), TcpStream::connect(to)).await.map_err(|_| std::io::Error::other("timed out"))??;
-            upstream.write_all(&framed).await?;
-            crate::idle::copy(&mut stream, &mut upstream, mux.idle_timeout()).await?;
-        }
-        None => {
-            if let Some(answer) = dns::refused(&msg) {
-                let mut out = (answer.len() as u16).to_be_bytes().to_vec();
-                out.extend_from_slice(&answer);
-                stream.write_all(&out).await?;
+    let answer = match target(route.as_ref(), |r| r.dns, mux.config.fallback.dns, false) {
+        Some((to, _)) => match mux.connect(to).await {
+            Ok(mut upstream) => {
+                framed.extend_from_slice(&msg);
+                upstream.write_all(&framed).await?;
+                return crate::idle::copy(&mut stream, &mut upstream, mux.idle_timeout()).await;
             }
-        }
+            Err(_) => dns::failed(&msg),
+        },
+        None => dns::refused(&msg),
+    };
+    if let Some(answer) = answer {
+        let mut out = (answer.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(&answer);
+        stream.write_all(&out).await?;
     }
     Ok(())
 }
 
 /// DNS over UDP: each query is routed by its question, sent to the app's DNS from a fresh
-/// socket, and the answer relayed back.
+/// socket, and the answer relayed back. If the app gives none (it's stopped, say), the answer is
+/// `SERVFAIL`: silence would leave whoever asked waiting before they try another node.
 async fn dns_udp(mux: Arc<Mux>, socket: Arc<UdpSocket>) {
     // One byte over, to tell a message too long from the longest.
     let mut buf = vec![0u8; LARGEST_UDP + 1];
@@ -314,7 +336,7 @@ async fn dns_udp(mux: Arc<Mux>, socket: Arc<UdpSocket>) {
             let table = mux.table();
             let route = dns::question(&query).and_then(|name| table.lookup(&name).cloned());
             let answer = match target(route.as_ref(), |r| r.dns, mux.config.fallback.dns, false) {
-                Some((to, _)) => ask(&query, to, Duration::from_millis(mux.config.dns_timeout_ms)).await,
+                Some((to, _)) => ask(&query, to, Duration::from_millis(mux.config.dns_timeout_ms)).await.or_else(|| dns::failed(&query)),
                 None => dns::refused(&query),
             };
             if let Some(answer) = answer {
