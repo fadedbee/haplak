@@ -152,10 +152,10 @@ fn groups_list_each_key_with_its_count_and_each_group_with_its_total() {
     let (groups, page, sums, spent) = db
         .read(Freshness::Local, |tx| {
             Ok((
-                tx.groups_by(day, .., 10)?,
-                tx.groups_by(day, 4..9, 2)?,
-                tx.sums_by(OrderSum::total_pence_by_day, 4.., 10)?,
-                tx.sums_by(OrderSum::spent, .., 10)?,
+                tx.count_each(day, .., 10)?,
+                tx.count_each(day, 4..9, 2)?,
+                tx.sum_each(OrderSum::total_pence_by_day, 4.., 10)?,
+                tx.sum_each(OrderSum::spent, .., 10)?,
             ))
         })
         .unwrap();
@@ -170,12 +170,12 @@ fn groups_list_each_key_with_its_count_and_each_group_with_its_total() {
             tx.delete::<Order, _>(&3)?;
             tx.insert(order(6, 4, &ann(), 30, None))?;
             tx.update(order(1, 3, &ann(), 400, None))?;
-            Ok((tx.groups_by(day, .., 3)?, tx.sums_by(OrderSum::total_pence_by_day, .., 3)?))
+            Ok((tx.count_each(day, .., 3)?, tx.sum_each(OrderSum::total_pence_by_day, .., 3)?))
         })
         .unwrap()
         .value;
     assert_eq!(seen, (vec![(3, 2), (4, 1), (8, 1)], vec![(3, 450), (4, 30), (8, 10)]));
-    assert_eq!(db.read(Freshness::Local, |tx| tx.sums_by(OrderSum::total_pence_by_day, .., 10)).unwrap(), vec![(3, 450), (4, 30), (8, 10), (9, 1)]);
+    assert_eq!(db.read(Freshness::Local, |tx| tx.sum_each(OrderSum::total_pence_by_day, .., 10)).unwrap(), vec![(3, 450), (4, 30), (8, 10), (9, 1)]);
     db.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }

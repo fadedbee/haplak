@@ -8,6 +8,38 @@ with the other crates released beside it, which have version numbers of their ow
 The sections for 0.5.0 and earlier were written afterwards, from the differences between the releases, and
 hold only highlights.
 
+## 0.10.0 (2027-01-02)
+
+### Upgrading
+
+- **Data:** data from 0.9.1 opens as it is. Upgrade one node at a time.
+- **Breaking, `haplak-db`:** three of a transaction's methods have new names, as their "s" looked like a verb's ending. Nothing
+  else about them has changed, and the compiler suggests the new name for an old one:
+
+  | Was | Now |
+  |---|---|
+  | `tx.groups_by(index, range, limit)` | `tx.count_each(index, range, limit)` |
+  | `tx.sums_by(sum, range, limit)` | `tx.sum_each(sum, range, limit)` |
+  | `tx.views::<View>(rows)` | `tx.view_each::<View>(rows)` |
+
+- **Breaking, `haplak-db`:** the database console's command `sums_by` is now `sum_each`.
+- **Breaking, `haplak-db`:** for tools, `Database::holds` is now `Database::inventory`, `console::file_holds` is
+  `console::file_inventory`, and `Holds` is `Inventory`.
+- **Breaking, `haplak`, `haplak-auth`, `haplak-export`, `haplak-mail`:** they need `haplak-db` 0.10.0, as an app that names it in its
+  own `Cargo.toml` then must too.
+
+No visible change: `haplak-db-macros` and `haplak-db-query` (their documentation and an error use the new names).
+
+| Crate | Version | Was |
+|---|---|---|
+| haplak, haplak-cli | 0.10.0 | 0.9.1 |
+| haplak-auth | 0.10.0 | 0.9.0 |
+| haplak-db | 0.10.0 | 0.9.0 |
+| haplak-db-macros | 0.5.1 | 0.5.0 |
+| haplak-db-query | 0.2.1 | 0.2.0 |
+| haplak-export | 0.10.0 | 0.9.0 |
+| haplak-mail | 0.10.0 | 0.9.0 |
+
 ## 0.9.1 (2027-01-02)
 
 ### Upgrading

@@ -294,7 +294,7 @@ checkout gives it the day it already reads from the cluster's clock to check the
 plain `#[sum]` keeps one total for the whole table, and a field can have both.
 
 Each sum gets a constant in `OrderSum`, named after its field and its index:
-`OrderSum::total_pence_by_placed_on`. `tx.sums_by` reads the totals for a range of days:
+`OrderSum::total_pence_by_placed_on`. `tx.sum_each` reads the totals for a range of days:
 
 ```{.rust include="ch11/src/pages/stock.rs" anchor="takings"}
 ```
@@ -338,7 +338,7 @@ page and each transaction reads:
 - **Anything that reads a whole table grows with it.** `all` and a full `range` are fine for
   the products, and a mistake on a table of orders that grows every day. Chapter 8's stock
   page reads every product, which is fine for hundreds; Chapter 14 gives it an index.
-- **So does adding up, with a sum.** `sum`, `sum_by` and `sums_by` read totals the database
+- **So does adding up, with a sum.** `sum`, `sum_by` and `sum_each` read totals the database
   keeps ("Adding Up: Each Day's Takings"), not the rows they add up.
 - **A transaction that scans a range conflicts with any write to its table.** A `range`, a
   `range_by` or `all` does, however small the range: in a transaction that writes, keep them

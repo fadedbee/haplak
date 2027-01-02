@@ -226,7 +226,7 @@ buy, so they read and watch the view, not the product:
 
 1. The products, read cheapest first through the price index, each made a view with its
    total. `tx.get::<Stock, _>(&id)` and `tx.range::<Stock>(..)` read views by key, as
-   they read products; `tx.views` makes them from rows read any other way.
+   they read products; `tx.view_each` makes them from rows read any other way.
 
 The catalogue's watch becomes `ctx.watch::<Stock>(..)?`, and the product page's
 `ctx.watch::<Stock>(id..=id)?`: a page refreshes when a product it shows changes, or when a

@@ -37,7 +37,7 @@ impl LiveView<App> for Search {
         let db = ctx.state().db.clone();
         let read = db.read_async(Freshness::Local, move |tx| {
             let products = crate::search::find(tx, &query)?;
-            tx.views::<Stock>(products)
+            tx.view_each::<Stock>(products)
         });
         match read.await.map_err(unavailable) {
             Ok(found) => self.found = found,

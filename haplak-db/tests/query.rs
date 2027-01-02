@@ -1074,12 +1074,12 @@ fn a_ref_field_compares_with_an_id_and_an_id_field_with_a_ref() {
 }
 
 #[test]
-fn a_grouped_query_reads_the_kept_counts_and_sums_as_groups_by_and_sums_by_do() {
+fn a_grouped_query_reads_the_kept_counts_and_sums_as_count_each_and_sum_each_do() {
     let (ann, bob) = (Ref::of(&ann()), Ref::of(&bob()));
     let merged = |tx: &mut Tx, limit: usize| -> Result<Vec<(Ref<Customer>, usize, i128)>, Error> {
-        let groups = tx.groups_by(OrderIndex::customer, .., limit)?;
+        let groups = tx.count_each(OrderIndex::customer, .., limit)?;
         let Some((last, _)) = groups.last() else { return Ok(Vec::new()) };
-        let sums = if limit == usize::MAX { tx.sums_by(OrderSum::total_pence_by_customer, .., usize::MAX)? } else { tx.sums_by(OrderSum::total_pence_by_customer, ..=*last, usize::MAX)? };
+        let sums = if limit == usize::MAX { tx.sum_each(OrderSum::total_pence_by_customer, .., usize::MAX)? } else { tx.sum_each(OrderSum::total_pence_by_customer, ..=*last, usize::MAX)? };
         Ok(groups.into_iter().map(|(c, n)| (c, n, sums.iter().find(|(s, _)| *s == c).map_or(0, |(_, t)| *t))).collect())
     };
     let got = same(|tx| tx.select(&query!(SELECT customer, COUNT(*), SUM(total_pence) FROM Order GROUP BY customer)), |tx| merged(tx, usize::MAX));
@@ -1090,18 +1090,18 @@ fn a_grouped_query_reads_the_kept_counts_and_sums_as_groups_by_and_sums_by_do() 
     // Items in any order; one item is the value itself.
     let got = same(|tx| tx.select(&query!(SELECT SUM(total_pence), customer FROM Order GROUP BY customer)), |tx| Ok(merged(tx, usize::MAX)?.into_iter().map(|(c, _, t)| (t, c)).collect()));
     assert_eq!(got, [(1700, ann), (1250, bob)]);
-    let counts = same(|tx| tx.select(&query!(SELECT COUNT(*) FROM Order GROUP BY customer)), |tx| Ok(tx.groups_by(OrderIndex::customer, .., usize::MAX)?.into_iter().map(|(_, n)| n).collect()));
+    let counts = same(|tx| tx.select(&query!(SELECT COUNT(*) FROM Order GROUP BY customer)), |tx| Ok(tx.count_each(OrderIndex::customer, .., usize::MAX)?.into_iter().map(|(_, n)| n).collect()));
     assert_eq!(counts, [3, 2]);
     // An `IN` reads one group of each key, in key order.
     let got = same(|tx| tx.select(&query!(SELECT stock, COUNT(*) FROM Product WHERE stock IN (5, 0, 7) GROUP BY stock)), |tx| {
-        let mut out = tx.groups_by(ProductIndex::stock, 0..=0, usize::MAX)?;
-        out.extend(tx.groups_by(ProductIndex::stock, 5..=5, usize::MAX)?);
-        out.extend(tx.groups_by(ProductIndex::stock, 7..=7, usize::MAX)?);
+        let mut out = tx.count_each(ProductIndex::stock, 0..=0, usize::MAX)?;
+        out.extend(tx.count_each(ProductIndex::stock, 5..=5, usize::MAX)?);
+        out.extend(tx.count_each(ProductIndex::stock, 7..=7, usize::MAX)?);
         Ok(out)
     });
     assert_eq!(got, [(0, 1), (5, 2)]);
     let low = 5;
-    same(|tx| tx.select(&query!(SELECT stock, COUNT(*) FROM Product WHERE stock < {low} GROUP BY stock)), |tx| tx.groups_by(ProductIndex::stock, ..5, usize::MAX));
+    same(|tx| tx.select(&query!(SELECT stock, COUNT(*) FROM Product WHERE stock < {low} GROUP BY stock)), |tx| tx.count_each(ProductIndex::stock, ..5, usize::MAX));
     // Two fields: an index on both; the `WHERE` fixes the first.
     let got = reading(|tx| tx.select(&query!(SELECT total_pence, COUNT(*) FROM Order WHERE day = 2 GROUP BY day, total_pence))).0;
     assert_eq!(got, [(300, 1), (900, 1)]);
@@ -1113,7 +1113,7 @@ fn sorted_groups_read_every_group_and_page_after_the_last() {
     #[allow(deprecated)]
     let fewest = query!(SELECT customer, COUNT(*) FROM Order GROUP BY customer ORDER BY COUNT(*) LIMIT 1);
     let got = same(|tx| tx.select(&fewest), |tx| {
-        let mut groups = tx.groups_by(OrderIndex::customer, .., usize::MAX)?;
+        let mut groups = tx.count_each(OrderIndex::customer, .., usize::MAX)?;
         groups.sort_by_key(|(_, n)| *n);
         groups.truncate(1);
         Ok(groups)
@@ -1126,8 +1126,8 @@ fn sorted_groups_read_every_group_and_page_after_the_last() {
     assert_eq!(first, [(ann, 1700)]);
     let next = by_key.clone().after(&first[0]);
     let got = same(|tx| tx.select(&next), |tx| {
-        let groups = tx.groups_by(OrderIndex::customer, (std::ops::Bound::Excluded(ann), std::ops::Bound::Unbounded), 1)?;
-        let sums = tx.sums_by(OrderSum::total_pence_by_customer, (std::ops::Bound::Excluded(ann), std::ops::Bound::Included(bob)), usize::MAX)?;
+        let groups = tx.count_each(OrderIndex::customer, (std::ops::Bound::Excluded(ann), std::ops::Bound::Unbounded), 1)?;
+        let sums = tx.sum_each(OrderSum::total_pence_by_customer, (std::ops::Bound::Excluded(ann), std::ops::Bound::Included(bob)), usize::MAX)?;
         Ok(groups.into_iter().map(|(c, _)| (c, sums[0].1)).collect::<Vec<_>>())
     });
     assert_eq!(got, [(bob, 1250)]);
@@ -1146,7 +1146,7 @@ fn one_value_reads_what_its_method_reads() {
     assert_eq!(same(|tx| tx.select_value(&query!(SELECT SUM(total_pence) FROM Order)), |tx| tx.sum(OrderSum::total_pence)), 2950);
     assert_eq!(same(|tx| tx.select_value(&query!(SELECT SUM(total_pence) FROM Order WHERE customer = {me})), |tx| tx.sum_by(OrderSum::total_pence_by_customer, &ann)), 1700);
     // A range of groups, added up.
-    let got = same(|tx| tx.select_value(&query!(SELECT SUM(total_pence) FROM Order WHERE customer >= {me})), |tx| Ok(tx.sums_by(OrderSum::total_pence_by_customer, ann.., usize::MAX)?.into_iter().map(|(_, t)| t).sum::<i128>()));
+    let got = same(|tx| tx.select_value(&query!(SELECT SUM(total_pence) FROM Order WHERE customer >= {me})), |tx| Ok(tx.sum_each(OrderSum::total_pence_by_customer, ann.., usize::MAX)?.into_iter().map(|(_, t)| t).sum::<i128>()));
     assert_eq!(got, 2950);
     assert_eq!(same(|tx| tx.select_value(&query!(SELECT COUNT(*) FROM Order WHERE customer = {me})), |tx| tx.count_by(OrderIndex::customer, &ann)), 3);
     assert_eq!(same(|tx| tx.select_value(&query!(SELECT COUNT(*) FROM Product)), |tx| tx.count::<Product>()), 6);
@@ -1173,13 +1173,13 @@ fn a_view_is_queried_by_its_models_keys_and_its_own_fields() {
     // A page reads its rows, and their totals: no more.
     let page = same(|tx| tx.select(&query!(FROM Stocked ORDER BY price_pence LIMIT 2)), |tx| {
         let rows = tx.first_n_by(ProductIndex::price_pence, .., 2)?;
-        tx.views::<Stocked>(rows)
+        tx.view_each::<Stocked>(rows)
     });
     assert_eq!(page.iter().map(|s| (s.id, s.available)).collect::<Vec<_>>(), [(6, 40), (2, 0)]);
     // The model's terms are tested first, so no total is read for a row they leave out.
     let out = same(|tx| tx.select(&query!(SELECT id FROM Stocked WHERE stock <= 5 AND NOT discontinued AND available = 0)), |tx| {
         let rows = tx.range_by(ProductIndex::stock, ..=5)?;
-        let views = tx.views::<Stocked>(rows.into_iter().filter(|p| !p.discontinued))?;
+        let views = tx.view_each::<Stocked>(rows.into_iter().filter(|p| !p.discontinued))?;
         Ok(views.into_iter().filter(|s| s.available == 0).map(|s| s.id).collect())
     });
     assert_eq!(out, [5, 4]);

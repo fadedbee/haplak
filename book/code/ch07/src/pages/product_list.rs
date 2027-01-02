@@ -48,7 +48,7 @@ async fn cheapest_first(
 ) -> Result<Vec<Stock>, haplak::db::Error> {
     db.read_async(Freshness::Local, |tx| {
         let products = tx.range_by(ProductIndex::price_pence, ..)?;
-        tx.views::<Stock>(products) // <1>
+        tx.view_each::<Stock>(products) // <1>
     })
     .await
 }

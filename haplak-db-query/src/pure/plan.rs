@@ -713,7 +713,7 @@ fn check_views(q: &Query, from: &ModelInfo, models: &[ModelInfo]) -> Result<(), 
     for j in &q.joins {
         for (m, at) in [(from, q.from.at()), (model(models, j.model.name(), j.model.at())?, j.model.at())] {
             if let Some(v) = &m.view {
-                return Err(QueryError::new(format!("{} is a view, and a view can't be joined: join {}, whose rows `tx.views::<{}>(..)` makes into views", m.name, v.of, m.name), at));
+                return Err(QueryError::new(format!("{} is a view, and a view can't be joined: join {}, whose rows `tx.view_each::<{}>(..)` makes into views", m.name, v.of, m.name), at));
             }
         }
     }
@@ -939,7 +939,7 @@ mod tests {
             assert!(refused(q).contains("not added up or grouped: use Product"), "{q}: {}", refused(q));
         }
         for q in ["FROM OrderLine JOIN Stocked", "FROM Stocked JOIN OrderLine"] {
-            assert!(refused(q).contains("join Product, whose rows `tx.views::<Stocked>(..)`"), "{q}: {}", refused(q));
+            assert!(refused(q).contains("join Product, whose rows `tx.view_each::<Stocked>(..)`"), "{q}: {}", refused(q));
         }
     }
 

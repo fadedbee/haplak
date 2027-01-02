@@ -482,13 +482,13 @@ fn queries(db: &Database) -> R<()> {
         assert_eq!(owed, unpaid.iter().map(|f| i128::from(f.pence)).sum::<i128>(), "the kept total is the rows'");
 
         // ANCHOR: q_group
-        let by_stars: Vec<(u8, usize)> = tx.groups_by(ReviewIndex::stars, .., 10)?; // at most 10 groups
+        let by_stars: Vec<(u8, usize)> = tx.count_each(ReviewIndex::stars, .., 10)?; // at most 10 groups
         let one_star = tx.count_by(ReviewIndex::stars, &1)?; // a group nothing is in counts 0
         // ANCHOR_END: q_group
         println!("Q group: {by_stars:?}, {one_star} of one star");
 
         // ANCHOR: q_sums
-        let booked = tx.sums_by(BookingSum::seats_by_talk, .., 10)?;
+        let booked = tx.sum_each(BookingSum::seats_by_talk, .., 10)?;
         // ANCHOR_END: q_sums
         println!("Q sums: {:?}", booked.iter().map(|(talk, seats)| (*talk.key(), *seats)).collect::<Vec<_>>());
 
@@ -500,7 +500,7 @@ fn queries(db: &Database) -> R<()> {
 
         // ANCHOR: q_views
         let soon: Vec<Talk> = tx.first_n_by(TalkIndex::starts_at, now.., 5)?; // the next five talks
-        let soon: Vec<TalkSeats> = tx.views(soon)?;
+        let soon: Vec<TalkSeats> = tx.view_each(soon)?;
         let account: Account = tx.view(cy.clone())?;
         // ANCHOR_END: q_views
         println!("Q views: {:?}; {} owes {}p", soon.iter().map(|t| (&t.title, t.free)).collect::<Vec<_>>(), account.name, account.owed);
@@ -851,9 +851,9 @@ fn looking(db: &Database, dump_to: &std::path::Path) -> R<()> {
     let file = std::fs::File::create(dump_to).map_err(|e| Error::Storage(e.to_string()))?;
     let dumped = db.dump(file)?; // every row, and a hash of the whole state
     let space = db.file_space()?; // whether compacting the file is worth it
-    let holds = db.holds()?; // formats, models, row counts: nothing from any row
+    let inventory = db.inventory()?; // formats, models, row counts: nothing from any row
     // ANCHOR_END: tools
-    println!("dump: {dumped:?}\nspace: {space:?}\nholds: {} models", holds.models.len());
+    println!("dump: {dumped:?}\nspace: {space:?}\ninventory: {} models", inventory.models.len());
 
     Ok(())
 }

@@ -849,7 +849,7 @@ pub fn rust(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], not
         let mt = if cut || limit.is_some() { "mut " } else { "" };
         if let Some(view) = &view {
             b.line(format!("let rows: Vec<{m}> = {all};"));
-            b.line(format!("let {mt}out = tx.views::<{view}>(rows)?;"));
+            b.line(format!("let {mt}out = tx.view_each::<{view}>(rows)?;"));
             return;
         }
         let m = mt;
@@ -861,7 +861,7 @@ pub fn rust(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], not
     let page = |call: String, b: &mut Body| match &view {
         Some(view) => {
             b.line(format!("let rows = {call};"));
-            b.line(format!("let out = tx.views::<{view}>(rows)?;"));
+            b.line(format!("let out = tx.view_each::<{view}>(rows)?;"));
         }
         None => b.line(format!("let out = {call};")),
     };
@@ -1096,7 +1096,7 @@ fn total_type(shape: &Shape) -> String {
     }
 }
 
-/// The function for a query that adds up: `groups_by` and `sums_by`, merged, for groups; or the
+/// The function for a query that adds up: `count_each` and `sum_each`, merged, for groups; or the
 /// one call (or rows, counted) for one value.
 fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], note: Option<&str>, krate: &str) -> Result<String, String> {
     let from = &models[0];
@@ -1148,7 +1148,7 @@ fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], no
         let types = g.key_types(&key)?;
         let n = types.len();
         let key_ty = if n == 1 { types[0].text.clone() } else { format!("({})", types.iter().map(|t| t.text.clone()).collect::<Vec<_>>().join(", ")) };
-        let unwritable = || format!("rust writes groups_by and sums_by over a range of index {index}'s whole key, which this `WHERE` doesn't give: query! reads it as `{}`", q::explain(plan));
+        let unwritable = || format!("rust writes count_each and sum_each over a range of index {index}'s whole key, which this `WHERE` doesn't give: query! reads it as `{}`", q::explain(plan));
         let r = match &plan.access {
             Access::Range { range, .. } if range.eq.len() == n => {
                 let eq = range.eq.iter().zip(&types).map(|(v, ty)| g.value(v, ty)).collect::<Result<Vec<_>, _>>()?;
@@ -1212,7 +1212,7 @@ fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], no
             match r {
                 Ranges::One(bounds, _) => {
                     let n = want.clone().unwrap_or("usize::MAX".into());
-                    b.line(format!("let groups = tx.groups_by({index_const}, {}, {n})?;", bounds.text()));
+                    b.line(format!("let groups = tx.count_each({index_const}, {}, {n})?;", bounds.text()));
                     if !sums.is_empty() {
                         // With a limit, the totals of only the groups counted.
                         let upto = if want.is_some() {
@@ -1225,7 +1225,7 @@ fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], no
                             bounds.clone()
                         };
                         for (j, s) in sums.iter().enumerate() {
-                            b.line(format!("let totals{j} = tx.sums_by({}, {}, usize::MAX)?;", sum_const(s), upto.text()));
+                            b.line(format!("let totals{j} = tx.sum_each({}, {}, usize::MAX)?;", sum_const(s), upto.text()));
                         }
                     }
                     merge(&mut b, "groups");
@@ -1244,14 +1244,14 @@ fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], no
                         }
                         None => "usize::MAX".into(),
                     };
-                    b.line(format!("let groups = tx.groups_by({index_const}, {}, {n})?;", only(sums.is_empty())));
+                    b.line(format!("let groups = tx.count_each({index_const}, {}, {n})?;", only(sums.is_empty())));
                     if !sums.is_empty() {
                         b.open("if groups.is_empty() {");
                         b.line("continue;");
                         b.close("}");
                     }
                     for (j, s) in sums.iter().enumerate() {
-                        b.line(format!("let totals{j} = tx.sums_by({}, {}, usize::MAX)?;", sum_const(s), only(j + 1 == sums.len())));
+                        b.line(format!("let totals{j} = tx.sum_each({}, {}, usize::MAX)?;", sum_const(s), only(j + 1 == sums.len())));
                     }
                     merge(&mut b, "groups");
                     b.close("}");
@@ -1317,12 +1317,12 @@ fn aggregate(text: &str, query: &q::Query, plan: &Plan, models: &[RustModel], no
                     };
                     match ranges(&mut g, &index)? {
                         (Ranges::One(_, Some(key)), _, _) => b.line(format!("tx.sum_by({c}, {key})")),
-                        (Ranges::One(bounds, None), _, _) => b.line(format!("Ok(tx.sums_by({c}, {}, usize::MAX)?.into_iter().map(|(_, t)| t).sum())", bounds.text())),
+                        (Ranges::One(bounds, None), _, _) => b.line(format!("Ok(tx.sum_each({c}, {}, usize::MAX)?.into_iter().map(|(_, t)| t).sum())", bounds.text())),
                         (Ranges::Each { keys, lists, ty, copied }, _, _) => {
                             keys_line(&mut b, &keys, &lists, &ty);
                             b.line(format!("let mut total: {ret} = 0;"));
                             b.open("for k in keys {");
-                            b.line(format!("total += tx.sums_by({c}, {}, usize::MAX)?.into_iter().map(|(_, t)| t).sum::<{ret}>();", if copied { "k..=k" } else { "k.clone()..=k" }));
+                            b.line(format!("total += tx.sum_each({c}, {}, usize::MAX)?.into_iter().map(|(_, t)| t).sum::<{ret}>();", if copied { "k..=k" } else { "k.clone()..=k" }));
                             b.close("}");
                             b.line("Ok(total)");
                         }

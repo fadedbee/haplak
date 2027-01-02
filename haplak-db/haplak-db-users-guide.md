@@ -862,11 +862,11 @@ let taken = tx.count_by(MemberIndex::email, &lower("BOB@example.com"))? > 0;
 
 Result: `true` (the address was stored as `Bob@Example.com`).
 
-**Q29. Group and count.** `groups_by` gives each key of an index with its kept count, in key
+**Q29. Group and count.** `count_each` gives each key of an index with its kept count, in key
 order. Like a page of rows, it takes a limit.
 
 ```rust
-let by_stars: Vec<(u8, usize)> = tx.groups_by(ReviewIndex::stars, .., 10)?; // at most 10 groups
+let by_stars: Vec<(u8, usize)> = tx.count_each(ReviewIndex::stars, .., 10)?; // at most 10 groups
 let one_star = tx.count_by(ReviewIndex::stars, &1)?; // a group nothing is in counts 0
 ```
 
@@ -884,10 +884,10 @@ let charged = tx.sum(FineSum::pence)?; // every fine there has been
 Result: Cy owes 80p, and 230p has been charged in all. As a count does, a total conflicts in a
 write only if the number changes.
 
-**Q31. A total for each group (`sums_by`).**
+**Q31. A total for each group (`sum_each`).**
 
 ```rust
-let booked = tx.sums_by(BookingSum::seats_by_talk, .., 10)?;
+let booked = tx.sum_each(BookingSum::seats_by_talk, .., 10)?;
 ```
 
 Result: 6 seats at talk 1, and 1 at talk 2.
@@ -904,11 +904,11 @@ let every_talk: Vec<TalkSeats> = tx.range(..)?;
 Result: "Middlemarch, read aloud" has 6 of 12 seats free, and the two talks have `[6, 7]`.
 
 **Q33. A view of rows read another way.** Read the rows through any index, then turn them into
-views with `views`, or one with `view`.
+views with `view_each`, or one with `view`.
 
 ```rust
 let soon: Vec<Talk> = tx.first_n_by(TalkIndex::starts_at, now.., 5)?; // the next five talks
-let soon: Vec<TalkSeats> = tx.views(soon)?;
+let soon: Vec<TalkSeats> = tx.view_each(soon)?;
 let account: Account = tx.view(cy.clone())?;
 ```
 
@@ -1004,7 +1004,7 @@ Results: Q35's `["Bleak House", "Silas Marner", "Middlemarch"]`, Q34's
 - A query that would read every row of its model to filter or sort it compiles with a
   warning naming the field to index; `#[allow(deprecated)]` allows it. `query.explain()`
   says how a query reads.
-- `GROUP BY` reads the counts `stars`' index keeps (`tx.groups_by`), not the reviews: only
+- `GROUP BY` reads the counts `stars`' index keeps (`tx.count_each`), not the reviews: only
   what the database keeps is added up, so grouping by a field with no index of its own, or
   a `SUM` of a field with no `#[sum]`, is a compile error naming what to add. Without `GROUP
   BY`, one `COUNT(*)`, `SUM`, `MIN` or `MAX` is read with `tx.select_value`.
@@ -1693,7 +1693,7 @@ tables. Nothing else needs `Models::view`: your code can read and watch any view
 let file = std::fs::File::create(dump_to).map_err(|e| Error::Storage(e.to_string()))?;
 let dumped = db.dump(file)?; // every row, and a hash of the whole state
 let space = db.file_space()?; // whether compacting the file is worth it
-let holds = db.holds()?; // formats, models, row counts: nothing from any row
+let inventory = db.inventory()?; // formats, models, row counts: nothing from any row
 ```
 
 | method | gives |
@@ -1704,7 +1704,7 @@ let holds = db.holds()?; // formats, models, row counts: nothing from any row
 | `db.stopped()` | why the applier stopped, if it has |
 | `db.snapshot()` | a raw snapshot, for the console and the raw layer |
 | `db.models()`, `db.schema()` | the models this code defined, and their schema |
-| `db.holds()` | what the file holds: formats, models and row counts |
+| `db.inventory()` | what the file holds: formats, models and row counts |
 | `db.dump(out)` | every row, with a header and a hash of the whole state |
 | `db.file_space()` | the file's size, and how much of it is used |
 | `db.node()` | the haplak-consensus node beneath |
@@ -1855,7 +1855,7 @@ so that `all_by(FineIndex::paid_at, &None)` works. Also document the computed-in
 
 ### 17.5 `DISTINCT` needs an index on the field alone
 
-Q37 reads every book to find four authors. `groups_by` (Q29) gives the distinct keys of an
+Q37 reads every book to find four authors. `count_each` (Q29) gives the distinct keys of an
 index with their counts, without reading a row, but `author` is indexed only together with
 `published`, so its groups are pairs.
 
@@ -1939,8 +1939,8 @@ guide [recommends it](#one-value-in-each-field).
 | count in a view | a sum of a function that returns 1 | `#[count(..)]` |
 | `OR` / `IN` | several ranges, merged by hand; `query!`'s `IN` sorts them in memory | `range_by_any` |
 | filter on an unindexed field | read and filter | keep-`None` optional indexes; documented filtered indexes |
-| `GROUP BY` | `tx.groups_by`, `tx.sums_by`, or `query!`'s `GROUP BY` | done |
-| `DISTINCT` | `tx.groups_by`, over an index on the field alone | `distinct_by` |
+| `GROUP BY` | `tx.count_each`, `tx.sum_each`, or `query!`'s `GROUP BY` | done |
+| `DISTINCT` | `tx.count_each`, over an index on the field alone | `distinct_by` |
 | projections | decode whole rows | `keys_by`, covering indexes |
 | large results | `Vec`, page by hand | iterators |
 | narrow conflicts | pages, and rows with one key; longer ranges conflict with any write | record short ranges as rows |

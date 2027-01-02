@@ -19,7 +19,7 @@ use crate::pure::key::{decode_key, Key};
 use crate::pure::schema::{ModelDef, Schema, SumDef};
 use crate::pure::store::{Row, Snapshot};
 use crate::model::{summed_field, ModelCodec, Models, ViewCodec};
-use crate::pure::upgrade::{Formats, Held, Holds};
+use crate::pure::upgrade::{Formats, Held, Inventory};
 use crate::store_redb::{RedbSnapshot, DB_FORMAT, FORMAT_KEY, LOG_FORMAT_KEY};
 use std::path::Path;
 
@@ -64,16 +64,17 @@ impl File {
 
 /// What a database holds, for other code to judge: its formats, and its models' definitions
 /// and numbers of rows.
-pub(crate) fn holds(snapshot: &RedbSnapshot, program: Option<&Schema>) -> Result<Holds, String> {
+pub(crate) fn inventory(snapshot: &RedbSnapshot, program: Option<&Schema>) -> Result<Inventory, String> {
     let known = |id: &TableId| program.and_then(|p| p.models.get(id)).map(|m| m.version);
     let models = snapshot.schema().models.into_iter().map(|(id, definition)| (id, Held { rows: snapshot.row_count(id), known: known(&id), definition })).collect();
-    snapshot.error().map_or(Ok(Holds { formats: Formats::OURS, models }), Err)
+    snapshot.error().map_or(Ok(Inventory { formats: Formats::OURS, models }), Err)
 }
 
-/// As [`crate::Database::holds`], of a stopped node's file, which any version may have
+/// As [`crate::Database::inventory`], of a stopped node's file, which any version may have
 /// written. (If its formats aren't this code's, they are all that can be read.) Its node must
 /// be stopped, as for [`File::open`].
-pub fn file_holds(path: &Path) -> Result<Holds, String> {
+#[doc(alias = "file_holds")]
+pub fn file_inventory(path: &Path) -> Result<Inventory, String> {
     let failed = |e: String| format!("{}: {e}", path.display());
     let db = redb::ReadOnlyDatabase::open(path).map_err(|e| failed(e.to_string()))?;
     let snapshot = RedbSnapshot::new(&db).map_err(failed)?;
@@ -83,9 +84,9 @@ pub fn file_holds(path: &Path) -> Result<Holds, String> {
     // format was recorded are of an older database format too, which is enough to say.
     let formats = Formats { database, log: if log == 0 { Formats::OURS.log } else { log }, ..Formats::OURS };
     if formats != Formats::OURS {
-        return Ok(Holds { formats, models: Default::default() });
+        return Ok(Inventory { formats, models: Default::default() });
     }
-    holds(&snapshot, None).map_err(failed)
+    inventory(&snapshot, None).map_err(failed)
 }
 
 /// Answers questions about the data in a snapshot.
@@ -411,13 +412,14 @@ impl<'a, S: Snapshot> Console<'a, S> {
                 Ok(self.snapshot.sum_groups(codec.id, sum, &range, usize::MAX).iter().map(|(_, t)| t).sum())
             }
             ((_, None), Some(_)) => Err(format!("{}'s sum {sum} isn't grouped: sum {} {sum}", codec.name, codec.name)),
-            ((_, Some(by)), None) => Err(format!("{}'s sum {sum} is grouped by {}: sum_by {} {sum} KEY, or sums_by {} {sum}", codec.name, by.name, codec.name, codec.name)),
+            ((_, Some(by)), None) => Err(format!("{}'s sum {sum} is grouped by {}: sum_by {} {sum} KEY, or sum_each {} {sum}", codec.name, by.name, codec.name, codec.name)),
         }
     }
 
     /// The first `limit` groups of grouped sum `sum` of `model` in `range`, their keys as they
     /// are typed, with their totals, and whether there are more.
-    pub fn sums_by(&self, model: &str, sum: &str, range: &str, limit: usize) -> Result<(Vec<(String, Amount)>, bool), String> {
+    #[doc(alias = "sums_by")]
+    pub fn sum_each(&self, model: &str, sum: &str, range: &str, limit: usize) -> Result<(Vec<(String, Amount)>, bool), String> {
         let codec = self.model(model)?;
         let (_, by) = self.sum_def(codec, sum)?;
         let by = by.ok_or_else(|| format!("{}'s sum {sum} isn't grouped: sum {} {sum}", codec.name, codec.name))?;
@@ -437,7 +439,7 @@ impl<'a, S: Snapshot> Console<'a, S> {
             match self.sum_def(codec, name) {
                 Err(why) => shown.withheld = Some(why),
                 Ok((_, None)) => shown.total = Some(self.sum(model, name, None)?),
-                Ok((_, Some(_))) => (shown.groups, shown.more) = self.sums_by(model, name, "..", limit)?,
+                Ok((_, Some(_))) => (shown.groups, shown.more) = self.sum_each(model, name, "..", limit)?,
             }
             out.push(shown);
         }
@@ -575,8 +577,8 @@ impl<'a, S: Snapshot> Console<'a, S> {
                 all.iter().map(|(index, rows)| format!("through {index}:\n\n{}", self.listed(rows))).collect::<Vec<_>>().join("\n\n")
             }
             Command::Sum { model, sum, key } => self.sum(model, sum, key.as_deref())?.to_string(),
-            Command::SumsBy { model, sum, range } => {
-                let (groups, _) = self.sums_by(model, sum, range, usize::MAX)?;
+            Command::SumEach { model, sum, range } => {
+                let (groups, _) = self.sum_each(model, sum, range, usize::MAX)?;
                 if groups.is_empty() {
                     return Ok("no groups".into());
                 }

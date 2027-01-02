@@ -59,7 +59,7 @@ impl LiveView<App> for ProductList {
         let read = ctx.state().db.read_async(Freshness::Local, move |tx| {
             let rest = ProductIndex::on_sale.after(&price, &id); // <1>
             let rows = tx.first_n_by(rest, .., PAGE + 1)?; // <2>
-            tx.views::<Stock>(rows)
+            tx.view_each::<Stock>(rows)
         });
         if let Ok(mut rows) = read.await.map_err(unavailable) {
             self.more = rows.len() > PAGE; // <3>

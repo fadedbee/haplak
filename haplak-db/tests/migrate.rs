@@ -298,8 +298,8 @@ fn a_log_of_the_format_before_is_read_and_carried_on() {
     assert_eq!(db.submit(&seven, "seven").unwrap().outcome, haplak_db::Outcome::Committed);
     db.shutdown().unwrap();
     set_log_format(&dir, 7);
-    let holds = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
-    assert_eq!(holds.formats.log, 7);
+    let inventory = haplak_db::console::file_inventory(&dir.join("db.redb")).unwrap();
+    assert_eq!(inventory.formats.log, 7);
 
     // Its database lost, too, so that the log is replayed from the start.
     for lost in [false, true] {
@@ -307,11 +307,11 @@ fn a_log_of_the_format_before_is_read_and_carried_on() {
             std::fs::remove_file(dir.join("db.redb")).unwrap();
         }
         let db = open::<v1::Person>(&dir, port).unwrap();
-        assert_eq!(db.holds().unwrap().formats.log, 8);
+        assert_eq!(db.inventory().unwrap().formats.log, 8);
         assert!(db.read(haplak_db::Freshness::Latest, |tx| tx.all::<v1::Person>()).unwrap().iter().all(|p| p.id != 1), "removed by the format 7 transaction");
         db.write(|tx| tx.put(v1::Person { id: 2, name: "bob".into() })).unwrap();
         db.shutdown().unwrap();
-        assert_eq!(haplak_db::console::file_holds(&dir.join("db.redb")).unwrap().formats.log, 8);
+        assert_eq!(haplak_db::console::file_inventory(&dir.join("db.redb")).unwrap().formats.log, 8);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -324,8 +324,8 @@ fn a_log_of_another_format_is_refused_before_anything_is_written_to_it() {
     // As code that writes an older log format, but the same database format, would have left it.
     let older = u64::from(haplak_db::pure::envelope::OLDEST_FORMAT) - 1;
     set_log_format(&dir, older);
-    let holds = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
-    assert_eq!((holds.formats.log, holds.models.len()), (older, 0));
+    let inventory = haplak_db::console::file_inventory(&dir.join("db.redb")).unwrap();
+    assert_eq!((inventory.formats.log, inventory.models.len()), (older, 0));
     let Err(e) = open::<v1::Person>(&dir, port) else { panic!("it would stop every older node") };
     assert_eq!(e, Error::LogFormat(older));
     assert!(e.to_string().contains("earlier version of haplak"), "{e}");
@@ -335,19 +335,19 @@ fn a_log_of_another_format_is_refused_before_anything_is_written_to_it() {
 #[test]
 fn a_node_says_what_it_holds_and_so_does_its_file() {
     use haplak_db::pure::upgrade::{judge, verdict, Verdict};
-    let dir = temp_dir("holds");
+    let dir = temp_dir("inventory");
     let port = free_port();
     let db = open::<v1::Person>(&dir, port).unwrap();
     db.write(|tx| (0..3).try_for_each(|i| tx.insert(v1::Person { id: i, name: "x".into() }))).unwrap();
-    let holds = db.holds().unwrap();
-    assert_eq!((holds.models[&1].rows, holds.models[&1].definition.version), (3, 1));
+    let inventory = db.inventory().unwrap();
+    assert_eq!((inventory.models[&1].rows, inventory.models[&1].definition.version), (3, 1));
     db.shutdown().unwrap();
     // Only a running node says which version its program has.
-    let mut file = haplak_db::console::file_holds(&dir.join("db.redb")).unwrap();
-    assert_eq!((holds.models[&1].known, file.models[&1].known), (Some(1), None));
+    let mut file = haplak_db::console::file_inventory(&dir.join("db.redb")).unwrap();
+    assert_eq!((inventory.models[&1].known, file.models[&1].known), (Some(1), None));
     file.models.get_mut(&1).unwrap().known = Some(1);
-    assert_eq!(file, holds);
-    let judged = |models: Models| verdict(&judge(&holds, models.code()));
+    assert_eq!(file, inventory);
+    let judged = |models: Models| verdict(&judge(&inventory, models.code()));
     assert_eq!(judged(Models::new().define::<v1::Person>().unwrap()), Verdict::Keep);
     assert_eq!(judged(Models::new().define::<v2::Person>().unwrap().reads_older::<v2::Person>()), Verdict::Migrate);
     assert_eq!(judged(Models::new().define::<v4::Person>().unwrap()), Verdict::Refuse);

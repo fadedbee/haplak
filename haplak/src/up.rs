@@ -4,7 +4,7 @@
 //! machine (a loopback address) also gets the figures, as JSON, for `shop status`; others
 //! get only the code.
 //!
-//! `/up/holds` says what the node's database holds ([`haplak_db::pure::upgrade::Holds`]: its
+//! `/up/holds` says what the node's database holds ([`haplak_db::pure::upgrade::Inventory`]: its
 //! formats and models, no rows), to this machine only: `shop check-upgrade` judges it.
 
 use crate::pure::health::Health;
@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 /// The path.
 pub const PATH: &str = "/up";
-/// Where the node says what its database holds.
+/// Where the node says what its database holds. Don't rename it: `check-upgrade` in a newer
+/// program asks this of an older one.
 pub const HOLDS: &str = "/up/holds";
 
 /// The route, for merging into an app's router (`haplak::App` does).
@@ -56,8 +57,8 @@ async fn holds(State(db): State<Arc<Database>>, request: Request) -> Response {
     if !is_local(&request) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match db.holds() {
-        Ok(holds) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(holds)).into_response(),
+    match db.inventory() {
+        Ok(inventory) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(inventory)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

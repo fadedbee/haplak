@@ -1,5 +1,5 @@
 //! What would happen to a database's data if other code opened it: kept, migrated, or
-//! refused. A node says what it holds ([`Holds`]), and code that hasn't opened it yet judges
+//! refused. A node says what it holds ([`Inventory`]), and code that hasn't opened it yet judges
 //! that against its own models ([`judge`]), so a deployment can find out before it replaces
 //! anything.
 //!
@@ -64,15 +64,16 @@ pub struct Held {
 
 /// What a node holds: enough to judge other code by, and nothing from any row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Holds {
+#[doc(alias = "Holds")]
+pub struct Inventory {
     pub formats: Formats,
     pub models: BTreeMap<TableId, Held>,
 }
 
-impl Holds {
+impl Inventory {
     /// Reads what a node of any version said, as JSON. If its formats aren't this code's,
     /// its models may be described in a way this code doesn't know, so they are left out.
-    pub fn parse(json: &str) -> Result<Holds, String> {
+    pub fn parse(json: &str) -> Result<Inventory, String> {
         #[derive(Deserialize)]
         struct Outer {
             formats: Formats,
@@ -80,7 +81,7 @@ impl Holds {
         }
         let outer: Outer = serde_json::from_str(json).map_err(|e| format!("not what a node says it holds: {e}"))?;
         let models = if outer.formats == Formats::OURS { serde_json::from_value(outer.models).map_err(|e| format!("the models it holds: {e}"))? } else { BTreeMap::new() };
-        Ok(Holds { formats: outer.formats, models })
+        Ok(Inventory { formats: outer.formats, models })
     }
 }
 
@@ -247,15 +248,15 @@ fn differences(held: &ModelDef, ours: &ModelDef) -> Vec<String> {
     out
 }
 
-/// What would happen if `code` opened a database that holds `holds`, the worst first.
-pub fn judge(holds: &Holds, code: Code) -> Vec<Finding> {
+/// What would happen if `code` opened a database that holds `inventory`, the worst first.
+pub fn judge(inventory: &Inventory, code: Code) -> Vec<Finding> {
     let ours = Formats::OURS.named();
-    let formats: Vec<Finding> = holds.formats.named().into_iter().zip(ours).filter(|(h, o)| h.1 != o.1).map(|(h, o)| Finding::Format { what: h.0, held: h.1, ours: o.1 }).collect();
+    let formats: Vec<Finding> = inventory.formats.named().into_iter().zip(ours).filter(|(h, o)| h.1 != o.1).map(|(h, o)| Finding::Format { what: h.0, held: h.1, ours: o.1 }).collect();
     if !formats.is_empty() {
         return formats;
     }
     let mut found = Vec::new();
-    for (id, held) in &holds.models {
+    for (id, held) in &inventory.models {
         let def = &held.definition;
         let name = def.name.clone();
         let Some(next) = code.schema.models.get(id) else {
@@ -296,7 +297,7 @@ pub fn judge(holds: &Holds, code: Code) -> Vec<Finding> {
         }
     }
     for (id, def) in &code.schema.models {
-        if !holds.models.contains_key(id) {
+        if !inventory.models.contains_key(id) {
             found.push(Finding::New { name: def.name.clone() });
         }
     }
@@ -316,15 +317,15 @@ mod tests {
 
     const ITEM: TableId = 1;
 
-    fn holds(schema: Schema, rows: u64) -> Holds {
-        Holds { formats: Formats::OURS, models: schema.models.into_iter().map(|(id, definition)| (id, Held { known: Some(definition.version), definition, rows })).collect() }
+    fn inventory(schema: Schema, rows: u64) -> Inventory {
+        Inventory { formats: Formats::OURS, models: schema.models.into_iter().map(|(id, definition)| (id, Held { known: Some(definition.version), definition, rows })).collect() }
     }
 
     fn item(version: u32, indexes: &[(&str, bool)]) -> Schema {
         Schema::new().model(ITEM, "Item", version, indexes)
     }
 
-    fn judged(h: &Holds, schema: &Schema, reads: Reads) -> Vec<Finding> {
+    fn judged(h: &Inventory, schema: &Schema, reads: Reads) -> Vec<Finding> {
         judge(h, Code { schema, reads: &BTreeMap::from([(ITEM, reads)]) })
     }
 
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn the_same_models_are_kept() {
-        let h = holds(item(1, &[("tag", false)]), 5);
+        let h = inventory(item(1, &[("tag", false)]), 5);
         assert_eq!(judged(&h, &item(1, &[("tag", false)]), Reads::default()), []);
         assert_eq!(verdict(&[]), Verdict::Keep);
         // New and removed models need nothing.
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_newer_version_migrates_if_the_code_can_read_the_older_rows() {
-        let h = holds(item(1, &[]), 5);
+        let h = inventory(item(1, &[]), 5);
         let next = item(2, &[("tag", false)]);
         let migrate = [Finding::Migrate { name: "Item".into(), from: 1, to: 2, rows: 5, checks: vec![] }];
         assert_eq!(judged(&h, &next, older()), migrate);
@@ -356,7 +357,7 @@ mod tests {
         assert_eq!(verdict(&refused), Verdict::Refuse);
         assert!(refused[0].to_string().contains(".migrate_from::<ItemV1, Item>(..)?"), "{}", refused[0]);
         // With no rows there is nothing to read, and byte-level code has nothing to say.
-        assert_eq!(judged(&holds(item(1, &[]), 0), &next, Reads::default()), [Finding::Raised { name: "Item".into(), from: 1, to: 2 }]);
+        assert_eq!(judged(&inventory(item(1, &[]), 0), &next, Reads::default()), [Finding::Raised { name: "Item".into(), from: 1, to: 2 }]);
         assert_eq!(verdict(&judge(&h, Code { schema: &next, reads: &BTreeMap::new() })), Verdict::Migrate);
     }
 
@@ -364,12 +365,12 @@ mod tests {
     fn an_unfinished_migration_still_needs_its_upgrade() {
         let mut schema = item(2, &[]);
         schema.models.get_mut(&ITEM).unwrap().rows_from = Some(1);
-        let h = holds(schema, 5);
+        let h = inventory(schema, 5);
         assert_eq!(judged(&h, &item(2, &[]), older()), [Finding::Migrating { name: "Item".into(), from: 1, to: 2 }]);
         assert_eq!(judged(&h, &item(2, &[]), Reads::default()), [Finding::NoUpgrade { name: "Item".into(), from: 1, to: 2 }]);
         // The older program was put back: the migration is still to come, and that program can
         // be replaced by another as old, until it has.
-        let put_back = |known| Holds { models: h.models.iter().map(|(id, m)| (*id, Held { known, ..m.clone() })).collect(), ..h.clone() };
+        let put_back = |known| Inventory { models: h.models.iter().map(|(id, m)| (*id, Held { known, ..m.clone() })).collect(), ..h.clone() };
         assert_eq!(judged(&put_back(Some(1)), &item(2, &[]), older()), [Finding::Migrate { name: "Item".into(), from: 1, to: 2, rows: 5, checks: vec![] }]);
         assert_eq!(judged(&put_back(None), &item(2, &[]), older()), [Finding::Migrate { name: "Item".into(), from: 1, to: 2, rows: 5, checks: vec![] }]);
         let waiting = judged(&put_back(Some(1)), &item(1, &[]), Reads::default());
@@ -383,7 +384,7 @@ mod tests {
 
     #[test]
     fn what_this_code_cannot_use_is_refused() {
-        let h = holds(item(2, &[("tag", false)]), 5);
+        let h = inventory(item(2, &[("tag", false)]), 5);
         let one = |schema: Schema| {
             let mut found = judged(&h, &schema, older());
             assert_eq!((found.len(), verdict(&found)), (1, Verdict::Refuse), "{found:?}");
@@ -392,7 +393,7 @@ mod tests {
         assert_eq!(one(item(1, &[("tag", false)])), Finding::Newer { name: "Item".into(), held: 2, ours: 1 });
         assert_eq!(one(item(2, &[("tag", true), ("size", false)])), Finding::Changed { name: "Item".into(), version: 2, how: vec!["index size is new".into(), "index tag".into()] });
         // Sums, and an upper bound on one.
-        let how = |held: Schema, ours: Schema| match judged(&holds(held, 5), &ours, Reads::default()).remove(0) {
+        let how = |held: Schema, ours: Schema| match judged(&inventory(held, 5), &ours, Reads::default()).remove(0) {
             Finding::Changed { how, .. } => how,
             other => panic!("{other:?}"),
         };
@@ -409,12 +410,12 @@ mod tests {
 
     #[test]
     fn another_format_is_refused_and_nothing_else_is_said() {
-        let mut h = holds(item(1, &[]), 5);
+        let mut h = inventory(item(1, &[]), 5);
         h.formats.log -= 1;
         let mut json = serde_json::to_value(&h).unwrap();
         // However that version describes its models.
         json["models"] = serde_json::json!([{"unheard": "of"}]);
-        let h = Holds::parse(&json.to_string()).unwrap();
+        let h = Inventory::parse(&json.to_string()).unwrap();
         let found = judged(&h, &item(1, &[]), Reads::default());
         let log = Formats::OURS.log;
         assert_eq!(found, [Finding::Format { what: "the log", held: log - 1, ours: log }]);
@@ -423,20 +424,20 @@ mod tests {
         assert!(found[0].to_string().contains("stop every node, install this on each"), "{}", found[0]);
         let older = Finding::Format { what: "the log", held: u64::from(OLDEST_FORMAT) - 1, ours: log };
         assert!(older.to_string().ends_with("can't read"), "{older}");
-        assert!(Holds::parse("{}").is_err());
+        assert!(Inventory::parse("{}").is_err());
     }
 
     #[test]
     fn what_a_node_says_reads_back() {
-        let h = holds(item(1, &[("tag", true)]), 5);
-        assert_eq!(Holds::parse(&serde_json::to_string(&h).unwrap()), Ok(h));
+        let h = inventory(item(1, &[("tag", true)]), 5);
+        assert_eq!(Inventory::parse(&serde_json::to_string(&h).unwrap()), Ok(h));
     }
 
     #[test]
     fn a_check_turned_on_is_mentioned() {
         let plain = item(1, &[("owner", false)]).model(2, "Owner", 1, &[]);
         let checked = item(2, &[("owner", false)]).model(2, "Owner", 1, &[]).reference(ITEM, "owner", 2, OnDelete::Restrict);
-        let found = judged(&holds(plain, 3), &checked, older());
+        let found = judged(&inventory(plain, 3), &checked, older());
         assert_eq!(found, [Finding::Migrate { name: "Item".into(), from: 1, to: 2, rows: 3, checks: vec!["owner".into()] }]);
         assert!(found[0].to_string().contains("each row's owner names a row"), "{}", found[0]);
     }

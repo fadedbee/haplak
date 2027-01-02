@@ -18,10 +18,10 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use haplak_config::DevConfig;
 use haplak_db::Models;
-use haplak_db::console::{Console, File, file_holds};
+use haplak_db::console::{Console, File, file_inventory};
 use haplak_db::pure::console::{Command as Ask, parse};
 use haplak_db::pure::store::Snapshot;
-use haplak_db::pure::upgrade::{Holds, Verdict, judge, verdict};
+use haplak_db::pure::upgrade::{Inventory, Verdict, judge, verdict};
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -436,12 +436,12 @@ const CANNOT_TELL: i32 = 30;
 /// `check-upgrade --contents`: how many rows the node holds of each model, and its exit code.
 fn contents(config: &Config) -> i32 {
     let id = config.node.id;
-    match node_holds(config) {
+    match node_inventory(config) {
         Ok(None) => println!("n{id}: it has no data yet"),
-        Ok(Some(holds)) if holds.models.is_empty() => println!("n{id}: its data is in another format, so its rows can't be counted"),
-        Ok(Some(holds)) => {
+        Ok(Some(inventory)) if inventory.models.is_empty() => println!("n{id}: its data is in another format, so its rows can't be counted"),
+        Ok(Some(inventory)) => {
             println!("n{id} holds:");
-            for m in holds.models.values().filter(|m| m.rows > 0) {
+            for m in inventory.models.values().filter(|m| m.rows > 0) {
                 println!("    {}: {} row{}", m.definition.name, m.rows, if m.rows == 1 { "" } else { "s" });
             }
         }
@@ -456,12 +456,12 @@ fn contents(config: &Config) -> i32 {
 /// `check-upgrade`: prints what would happen to the node's data, and the exit code that says so.
 fn check_upgrade(config: &Config, models: &Models, json: bool) -> i32 {
     let id = config.node.id;
-    let (verdict, found, code) = match models.check_references().map_err(|e| e.to_string()).map(|()| node_holds(config)) {
+    let (verdict, found, code) = match models.check_references().map_err(|e| e.to_string()).map(|()| node_inventory(config)) {
         Err(e) => ("refuse", vec![e], 20),
         Ok(Err(why)) => ("cannot-tell", vec![why], CANNOT_TELL),
         Ok(Ok(None)) => ("keep", vec!["it has no data yet".into()], 0),
-        Ok(Ok(Some(holds))) => {
-            let found = judge(&holds, models.code());
+        Ok(Ok(Some(inventory))) => {
+            let found = judge(&inventory, models.code());
             let (name, code) = match verdict(&found) {
                 Verdict::Keep => ("keep", 0),
                 Verdict::Migrating => ("migrating", 5),
@@ -491,12 +491,12 @@ fn check_upgrade(config: &Config, models: &Models, json: bool) -> i32 {
 
 /// What the node holds: as it says itself if it's running, else as its file has it (`None`: it
 /// has none).
-fn node_holds(config: &Config) -> Result<Option<Holds>, String> {
+fn node_inventory(config: &Config) -> Result<Option<Inventory>, String> {
     match get(local_addr(config), crate::up::HOLDS, config.proxy_protocol) {
-        Ok((200, body)) => Holds::parse(&body).map(Some),
+        Ok((200, body)) => Inventory::parse(&body).map(Some),
         Ok((code, _)) => Err(format!("the program running there is too old to say what it holds (it answered {code})")),
         // Not running, or not serving yet: then the file is in use, and can't be read.
-        Err(_) if config.db.path.exists() => file_holds(&config.db.path).map(Some),
+        Err(_) if config.db.path.exists() => file_inventory(&config.db.path).map(Some),
         Err(_) => Ok(None),
     }
 }

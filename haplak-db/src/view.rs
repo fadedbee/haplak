@@ -9,7 +9,7 @@
 //! let product = tx.get::<Stocked, _>(&id)?;           // by the product's key
 //! let all = tx.range::<Stocked>(..)?;                 // or a range of keys
 //! let rows = tx.range_by(ProductIndex::price_pence, ..)?;
-//! let cheapest = tx.views::<Stocked>(rows)?;          // rows read any other way
+//! let cheapest = tx.view_each::<Stocked>(rows)?;      // rows read any other way
 //! let gone = tx.select(&query!(FROM Stocked WHERE stock <= 5 AND available = 0))?;
 //! let watch = db.watch::<Stocked>(id..=id)?;          // its row, and its total
 //! ```

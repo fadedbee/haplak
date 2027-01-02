@@ -8,7 +8,7 @@ use crate::pure::key::Key;
 use crate::pure::schema::{ModelDef, OnDelete, Schema};
 use crate::pure::store::Snapshot;
 use crate::pure::time::{AgreedTime, ClusterTime};
-use crate::pure::upgrade::{rows_to_upgrade, Formats, Holds};
+use crate::pure::upgrade::{rows_to_upgrade, Formats, Inventory};
 use crate::model::Models;
 use crate::store_redb::{RedbSnapshot, RedbStore, ABORTED_FROM, DB_FORMAT, FORMAT_KEY, LAST_TIME, LOG_FORMAT_KEY, NEXT_INDEX, NEXT_SLOT};
 use crate::pure::key::ToKey;
@@ -541,8 +541,9 @@ impl Database {
 
     /// What this node holds, for other code to judge ([`crate::pure::upgrade`]): the formats,
     /// and each model's recorded definition and number of rows. Nothing from any row.
-    pub fn holds(&self) -> Result<Holds, Error> {
-        crate::console::holds(&self.snapshot()?, Some(&self.schema)).map_err(Error::Storage)
+    #[doc(alias = "holds")]
+    pub fn inventory(&self) -> Result<Inventory, Error> {
+        crate::console::inventory(&self.snapshot()?, Some(&self.schema)).map_err(Error::Storage)
     }
 
     /// The models this database was opened with.

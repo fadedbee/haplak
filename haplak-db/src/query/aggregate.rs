@@ -281,7 +281,7 @@ impl<M: Model, R: 'static, Out, P> GroupQuery<M, R, Out, P> {
 /// A query of one value of model `M`'s, a `T`: a `COUNT(*)`, `SUM`, `MIN` or `MAX` without
 /// `GROUP BY`. Made by `query!`, and run by [`Tx::select_value`]. It reads what the
 /// [`Tx`] method it stands for reads: [`Tx::count`] or [`Tx::count_by`] (or rows, counted, as
-/// [`Tx::select_count`] does), [`Tx::sum`], [`Tx::sum_by`], [`Tx::sums_by`] added up, or
+/// [`Tx::select_count`] does), [`Tx::sum`], [`Tx::sum_by`], [`Tx::sum_each`] added up, or
 /// [`Tx::min_by`] and [`Tx::max_by`].
 ///
 /// ```

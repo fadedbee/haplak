@@ -53,7 +53,7 @@ async fn cheapest_first(
     db.read_async(Freshness::Local, |tx| {
         let mut products = tx.range_by(ProductIndex::price_pence, ..)?;
         products.retain(|p| !p.discontinued);
-        tx.views::<Stock>(products) // <1>
+        tx.view_each::<Stock>(products) // <1>
     })
     .await
 }

@@ -481,8 +481,8 @@ pub mod spending {
     /// Reads: groups of index customer (all), counted, with sum total_pence_by_customer.
     pub fn query(tx: &mut Tx<'_>) -> Result<Vec<(Ref<Customer>, usize, i128)>, Error> {
         let mut out: Vec<(Ref<Customer>, usize, i128)> = Vec::new();
-        let groups = tx.groups_by(OrderIndex::customer, .., usize::MAX)?;
-        let totals0 = tx.sums_by(OrderSum::total_pence_by_customer, .., usize::MAX)?;
+        let groups = tx.count_each(OrderIndex::customer, .., usize::MAX)?;
+        let totals0 = tx.sum_each(OrderSum::total_pence_by_customer, .., usize::MAX)?;
         for (k, n) in groups {
             out.push((k, n, totals0.iter().find(|(g, _)| *g == k).map_or(0, |(_, t)| *t)));
         }
@@ -498,11 +498,11 @@ pub mod first_spender {
     /// Reads: groups of index customer (all), with sum total_pence_by_customer; limit {n}.
     pub fn query(tx: &mut Tx<'_>, n: usize) -> Result<Vec<(i128, Ref<Customer>)>, Error> {
         let mut out: Vec<(Ref<Customer>, usize, i128)> = Vec::new();
-        let groups = tx.groups_by(OrderIndex::customer, .., n)?;
+        let groups = tx.count_each(OrderIndex::customer, .., n)?;
         let Some((last, _)) = groups.last() else {
             return Ok(Vec::new());
         };
-        let totals0 = tx.sums_by(OrderSum::total_pence_by_customer, ..=*last, usize::MAX)?;
+        let totals0 = tx.sum_each(OrderSum::total_pence_by_customer, ..=*last, usize::MAX)?;
         for (k, n) in groups {
             out.push((k, n, totals0.iter().find(|(g, _)| *g == k).map_or(0, |(_, t)| *t)));
         }
@@ -519,8 +519,8 @@ pub mod biggest_spender {
     /// Reads: groups of index customer (all); sort by SUM(total_pence) DESC; limit 1.
     pub fn query(tx: &mut Tx<'_>) -> Result<Vec<Ref<Customer>>, Error> {
         let mut out: Vec<(Ref<Customer>, usize, i128)> = Vec::new();
-        let groups = tx.groups_by(OrderIndex::customer, .., usize::MAX)?;
-        let totals0 = tx.sums_by(OrderSum::total_pence_by_customer, .., usize::MAX)?;
+        let groups = tx.count_each(OrderIndex::customer, .., usize::MAX)?;
+        let totals0 = tx.sum_each(OrderSum::total_pence_by_customer, .., usize::MAX)?;
         for (k, n) in groups {
             out.push((k, n, totals0.iter().find(|(g, _)| *g == k).map_or(0, |(_, t)| *t)));
         }
@@ -542,7 +542,7 @@ pub mod stock_groups {
         keys.sort();
         keys.dedup();
         for k in keys {
-            let groups = tx.groups_by(ProductIndex::stock, k..=k, usize::MAX)?;
+            let groups = tx.count_each(ProductIndex::stock, k..=k, usize::MAX)?;
             for (k, n) in groups {
                 out.push((k, n));
             }
@@ -559,7 +559,7 @@ pub mod low_stock_groups {
     /// Reads: groups of index stock < {low}, counted.
     pub fn query(tx: &mut Tx<'_>, low: u32) -> Result<Vec<(usize, u32)>, Error> {
         let mut out: Vec<(u32, usize)> = Vec::new();
-        let groups = tx.groups_by(ProductIndex::stock, ..low, usize::MAX)?;
+        let groups = tx.count_each(ProductIndex::stock, ..low, usize::MAX)?;
         for (k, n) in groups {
             out.push((k, n));
         }
@@ -596,7 +596,7 @@ pub mod spent_from {
     /// SELECT SUM(total_pence) FROM Order WHERE customer >= {ann}
     /// Reads: sum total_pence_by_customer, over index customer >= {ann}.
     pub fn query(tx: &mut Tx<'_>, ann: &Ref<Customer>) -> Result<i128, Error> {
-        Ok(tx.sums_by(OrderSum::total_pence_by_customer, *ann.., usize::MAX)?.into_iter().map(|(_, t)| t).sum())
+        Ok(tx.sum_each(OrderSum::total_pence_by_customer, *ann.., usize::MAX)?.into_iter().map(|(_, t)| t).sum())
     }
 }
 
@@ -707,7 +707,7 @@ pub mod stocked {
     /// Reads: primary key = {id}.
     pub fn query(tx: &mut Tx<'_>, id: u64) -> Result<Vec<Stocked>, Error> {
         let rows: Vec<Product> = tx.get::<Product, _>(&id)?.into_iter().collect();
-        let out = tx.views::<Stocked>(rows)?;
+        let out = tx.view_each::<Stocked>(rows)?;
         Ok(out)
     }
 }
@@ -741,7 +741,7 @@ pub mod cheapest_stocked {
     /// Reads: index price_pence, in order; limit 2.
     pub fn query(tx: &mut Tx<'_>) -> Result<Vec<Stocked>, Error> {
         let rows = tx.first_n_by(ProductIndex::price_pence, .., 2)?;
-        let out = tx.views::<Stocked>(rows)?;
+        let out = tx.view_each::<Stocked>(rows)?;
         Ok(out)
     }
 }
@@ -788,7 +788,7 @@ pub mod most_held {
     /// Reads: index stock >= 1; sort by held DESC, id; limit 2.
     pub fn query(tx: &mut Tx<'_>) -> Result<Vec<(u64, u32)>, Error> {
         let rows: Vec<Product> = tx.range_by(ProductIndex::stock, 1u32..)?;
-        let mut out = tx.views::<Stocked>(rows)?;
+        let mut out = tx.view_each::<Stocked>(rows)?;
         out.sort_by(|a, b| b.held.cmp(&a.held).then_with(|| a.id.cmp(&b.id)));
         out.truncate(2);
         Ok(out.into_iter().map(|stocked| (stocked.product.id, stocked.held)).collect())

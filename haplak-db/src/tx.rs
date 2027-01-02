@@ -504,8 +504,9 @@ impl<'s> Tx<'s> {
     }
 
     /// The views of `rows`, in their order: for the rows of an index's range, read first
-    /// (`let rows = tx.range_by(ProductIndex::price_pence, ..)?;`), `tx.views::<Stocked>(rows)`.
-    pub fn views<V: View>(&mut self, rows: impl IntoIterator<Item = V::Of>) -> Result<Vec<V>, Error> {
+    /// (`let rows = tx.range_by(ProductIndex::price_pence, ..)?;`), `tx.view_each::<Stocked>(rows)`.
+    #[doc(alias = "views")]
+    pub fn view_each<V: View>(&mut self, rows: impl IntoIterator<Item = V::Of>) -> Result<Vec<V>, Error> {
         rows.into_iter().map(|row| V::of(self, row)).collect()
     }
 
@@ -669,17 +670,19 @@ impl<'s> Tx<'s> {
     /// them, a page, as [`Tx::first_n_by`] is a page of rows; the next page starts after the
     /// last key shown. The numbers are kept, so no row is read. In a `write`, it conflicts as a
     /// scan of the range does: it's meant for `read`.
-    pub fn groups_by<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>, limit: usize) -> Result<Vec<(K, usize)>, Error> {
+    #[doc(alias = "groups_by", alias = "group_by")]
+    pub fn count_each<M: Model, K: ToKey + DeserializeOwned>(&mut self, index: Index<M, K>, range: impl RangeBounds<K>, limit: usize) -> Result<Vec<(K, usize)>, Error> {
         self.ready(&index)?;
         let groups = self.txn.groups(M::TABLE_ID, index.name(), &key_range(&range), limit);
         groups.into_iter().map(|(k, n)| Ok((key_of::<M, K>(index.name(), &k)?, n as usize))).collect()
     }
 
     /// Each group of a grouped sum in a range, in key order, with its total (SQL's `SUM ..
-    /// GROUP BY`): each day's takings, `tx.sums_by(OrderSum::total_pence_by_placed_day, .., 31)`.
-    /// A group no row adds to isn't listed. As [`Tx::groups_by`], a page of at most `limit`,
+    /// GROUP BY`): each day's takings, `tx.sum_each(OrderSum::total_pence_by_placed_day, .., 31)`.
+    /// A group no row adds to isn't listed. As [`Tx::count_each`], a page of at most `limit`,
     /// read without reading rows, and conflicting in a `write` as a scan does.
-    pub fn sums_by<M: Model, G: ToKey + DeserializeOwned, T: TryFrom<Amount>>(&mut self, sum: Sum<M, G, T>, range: impl RangeBounds<G>, limit: usize) -> Result<Vec<(G, T)>, Error> {
+    #[doc(alias = "sums_by")]
+    pub fn sum_each<M: Model, G: ToKey + DeserializeOwned, T: TryFrom<Amount>>(&mut self, sum: Sum<M, G, T>, range: impl RangeBounds<G>, limit: usize) -> Result<Vec<(G, T)>, Error> {
         self.sum_ready(&sum)?;
         let by = sum.by().ok_or_else(|| Error::Invalid(format!("{}'s sum {} isn't grouped: use tx.sum", M::NAME, sum.name())))?;
         let groups = self.txn.sum_groups(M::TABLE_ID, sum.name(), by, &key_range(&range), limit);
@@ -761,7 +764,7 @@ impl<'s> Tx<'s> {
         Ok(())
     }
 
-    /// The groups of index `index` in `range` (of its keys' bytes), as [`Tx::groups_by`] reads
+    /// The groups of index `index` in `range` (of its keys' bytes), as [`Tx::count_each`] reads
     /// them: for a grouped query.
     pub(crate) fn group_counts<M: Model>(&mut self, index: &str, range: &KeyRange, limit: usize) -> Result<Vec<(Key, usize)>, Error> {
         self.known::<M>()?;
@@ -769,7 +772,7 @@ impl<'s> Tx<'s> {
         Ok(self.txn.groups(M::TABLE_ID, index, range, limit).into_iter().map(|(k, n)| (k, n as usize)).collect())
     }
 
-    /// The totals of sum `sum` (grouped by index `by`) in `range`, as [`Tx::sums_by`] reads
+    /// The totals of sum `sum` (grouped by index `by`) in `range`, as [`Tx::sum_each`] reads
     /// them: for a grouped query.
     pub(crate) fn group_totals<M: Model>(&mut self, sum: &str, by: &str, range: &KeyRange, limit: usize) -> Result<Vec<(Key, Amount)>, Error> {
         self.sum_named_ready::<M>(sum)?;

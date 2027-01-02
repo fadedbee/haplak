@@ -120,7 +120,7 @@ The catalogue is a live page, so its query runs with `ctx.select`, which also wa
 reads ("Queries That Pages Follow", below).
 
 `FROM` takes a view (`Stock`, Chapter 6) as it takes a model, and gives its rows, as
-`tx.views` does: a product's fields, and the view's own beside them. Those can be selected,
+`tx.view_each` does: a product's fields, and the view's own beside them. Those can be selected,
 filtered and sorted by (`WHERE available > 0`), but no index holds them, so a query still
 needs one of the product's to say what to read.
 

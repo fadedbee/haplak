@@ -240,9 +240,9 @@ fn found_path() -> proc_macro2::TokenStream {
 /// **Totals.** Only what the database keeps is added up, and no row is read to do it; anything
 /// else is a compile error naming the `#[index]` or `#[sum]` that would allow it. `GROUP BY a,
 /// b` needs an index whose key is `(a, b)`: its kept counts are the groups, in key order
-/// (`tx.groups_by`). The `SELECT` gives any of the grouped fields, `COUNT(*)` and `SUM(f)`, in
+/// (`tx.count_each`). The `SELECT` gives any of the grouped fields, `COUNT(*)` and `SUM(f)`, in
 /// any order, as a tuple (or one value); `SUM(f)` needs a sum of `f` kept by that index
-/// (`#[sum(by = a)]` on `f`, read as `tx.sums_by` does). The `WHERE` may only narrow the
+/// (`#[sum(by = a)]` on `f`, read as `tx.sum_each` does). The `WHERE` may only narrow the
 /// groups, with terms on the index's key. `ORDER BY` a total sorts the groups after reading
 /// them all (with a `LIMIT`, that warns, as for rows). Without `GROUP BY`, one item is the
 /// value: `COUNT(*)` as `tx.select_count` counts, `SUM(f)` from a kept sum (`tx.sum`, or
@@ -292,7 +292,7 @@ pub fn model(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// (`#[value(product.stock - held)]`, an expression over the fields before it, by name; the
 /// row's is a reference). It's read with `tx.get`, `tx.range` and `tx.first_n` by the model's
 /// keys, and by `query!` (`FROM Stocked WHERE available = 0`), made from rows read any other
-/// way with `tx.views`, and watched with `db.watch`. Nothing is stored for it. It derefs to
+/// way with `tx.view_each`, and watched with `db.watch`. Nothing is stored for it. It derefs to
 /// its row, so the row's fields and methods are its own (`stocked.name`). A total's field may
 /// be any type its sum's total converts to (`u32` for a sum of `u32`s, whose total is a
 /// `u64`): one that doesn't fit is an error.

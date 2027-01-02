@@ -396,9 +396,9 @@ fn a_view_reads_and_watches_like_its_model() {
         assert!(tx.get::<Stocked, _>(&9u64)?.is_none());
         let all: Vec<u32> = tx.range::<Stocked>(..)?.iter().map(|s| s.available).collect();
         assert_eq!(all, [2, 4]);
-        // Rows read any other way become views with `views`.
+        // Rows read any other way become views with `view_each`.
         let rows = tx.range::<Product>(2u64..)?;
-        assert_eq!(tx.views::<Stocked>(rows)?[0].held, 1);
+        assert_eq!(tx.view_each::<Stocked>(rows)?[0].held, 1);
         Ok(())
     })
     .unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "haplak-auth"
-version = "0.9.0"
+version = "0.10.0"
 edition.workspace = true
 description = "Users for apps on haplak-db and haplak-view: registering, logging in and out, and pages only a logged-in user may see"
 license = "MIT OR Apache-2.0"
@@ -15,8 +15,8 @@ totp = ["dep:qrcode"]
 [dependencies]
 argon2 = "0.6.0"
 axum = "0.8.9"
-haplak-db = { path = "../haplak-db", version = "0.9.0" }
-haplak-mail = { path = "../haplak-mail", version = "0.9.0" }
+haplak-db = { path = "../haplak-db", version = "0.10.0" }
+haplak-mail = { path = "../haplak-mail", version = "0.10.0" }
 getrandom = "0.3"
 ring = "0.17.14"
 haplak-view = { path = "../haplak-view", version = "0.8.0" }

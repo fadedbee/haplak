@@ -158,7 +158,7 @@ async fn last_week(db: &Arc<Database>) -> Result<Vec<(Date, u128)>, Error> {
     let from = (db.now() - six_days).date();
     db.read_async(Freshness::Local, move |tx| {
         let by_day = OrderSum::total_pence_by_placed_on; // <1>
-        tx.sums_by(by_day, from.., 7) // <2>
+        tx.sum_each(by_day, from.., 7) // <2>
     })
     .await
 }

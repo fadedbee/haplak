@@ -168,7 +168,7 @@ fn it_answers_about_a_stopped_nodes_file() {
     }
     // Sums: the whole table's, a customer's (or a range of customers'), and each customer's.
     assert_eq!((said("sum Order total_pence"), said("sum_by Order total_pence_by_customer 1"), said("sum_by Order total_pence_by_customer 1..=2")), ("8400".into(), "6600".into(), "8400".into()));
-    let each = said("sums_by Order total_pence_by_customer");
+    let each = said("sum_each Order total_pence_by_customer");
     assert!(each.lines().any(|l| l.split_whitespace().eq(["1", "6600"])) && each.ends_with("2 groups"), "{each}");
     assert!(refused("sum Order total_pence_by_customer").contains("sum_by Order total_pence_by_customer KEY"));
     assert!(refused("sum_by Order total_pence 1").contains("isn't grouped"));
@@ -184,7 +184,7 @@ fn it_answers_about_a_stopped_nodes_file() {
     }
     assert_eq!(ask("SELECT MIN(email) FROM User", true).unwrap(), "ann@example.com");
     let rust = said("rust SELECT customer, SUM(total_pence) FROM Order GROUP BY customer");
-    assert!(rust.contains("tx.sums_by(OrderSum::total_pence_by_customer, .., usize::MAX)?"), "{rust}");
+    assert!(rust.contains("tx.sum_each(OrderSum::total_pence_by_customer, .., usize::MAX)?"), "{rust}");
     assert!(refused("sum User balance_pence").contains("isn't shown"));
     assert!(ask("sum User balance_pence", true).is_err(), "a secret's sum, even with hidden fields shown");
     assert!(described.contains("total_pence_by_customer  total_pence  customer"), "{described}");

@@ -18,7 +18,7 @@
 //! belonging_to User 1 Order           the rows with a reference to one
 //! sum Order total_pence               a sum's total, over the whole table
 //! sum_by Order spent 1                a grouped sum's total, for one key (or a range)
-//! sums_by Order spent                 each group, with its total
+//! sum_each Order spent                each group, with its total
 //! log 2                               a slot of the node's log, its transactions decoded
 //! ```
 //!
@@ -52,7 +52,7 @@ pub enum Command {
     BelongingTo { model: String, key: String, other: String },
     /// `sum` (no key) and `sum_by`.
     Sum { model: String, sum: String, key: Option<String> },
-    SumsBy { model: String, sum: String, range: String },
+    SumEach { model: String, sum: String, range: String },
     /// A query's rows (`SELECT ..`, or `select FROM ..`), as `query!` would give them.
     Select { query: String },
     /// How a query reads.
@@ -100,7 +100,7 @@ follow MODEL KEY FIELD          the row a reference names
 belonging_to MODEL KEY OTHER    the rows of OTHER with a reference to one
 sum MODEL SUM                   a sum's total, over the whole table
 sum_by MODEL SUM KEY            a grouped sum's total for a key (or over a range)
-sums_by MODEL SUM [RANGE]       each group of a grouped sum, with its total
+sum_each MODEL SUM [RANGE]      each group of a grouped sum, with its total
 SELECT [FIELDS] FROM MODEL ..   the rows a query gives, as query! would (select FROM Order ..)
 explain QUERY                   how a query reads: the key or index, and what is filtered
 rust QUERY                      the Tx calls that do a query, to paste into an app
@@ -196,8 +196,8 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         ("belonging_to", [model, key, other]) => Command::BelongingTo { model: own(model), key: own(key), other: own(other) },
         ("sum", [model, sum]) => Command::Sum { model: own(model), sum: own(sum), key: None },
         ("sum_by", [model, sum, key]) => Command::Sum { model: own(model), sum: own(sum), key: Some(own(key)) },
-        ("sums_by", [model, sum]) => Command::SumsBy { model: own(model), sum: own(sum), range: "..".into() },
-        ("sums_by", [model, sum, range]) => Command::SumsBy { model: own(model), sum: own(sum), range: own(range) },
+        ("sum_each", [model, sum]) => Command::SumEach { model: own(model), sum: own(sum), range: "..".into() },
+        ("sum_each", [model, sum, range]) => Command::SumEach { model: own(model), sum: own(sum), range: own(range) },
         ("log", _) => log_ask(rest)?,
         (known, _) => match HELP.lines().find(|l| l.split(' ').next() == Some(known)) {
             Some(usage) => return Err(format!("usage: {}", usage.split("   ").next().unwrap_or(usage).trim())),
@@ -736,7 +736,7 @@ mod tests {
         assert_eq!(ok("belonging_to User 1 Order"), Command::BelongingTo { model: "User".into(), key: "1".into(), other: "Order".into() });
         assert_eq!(ok("sum Order total_pence"), Command::Sum { model: "Order".into(), sum: "total_pence".into(), key: None });
         assert_eq!(ok("sum_by Order spent 1..3"), Command::Sum { model: "Order".into(), sum: "spent".into(), key: Some("1..3".into()) });
-        assert_eq!(ok("sums_by Order spent"), Command::SumsBy { model: "Order".into(), sum: "spent".into(), range: "..".into() });
+        assert_eq!(ok("sum_each Order spent"), Command::SumEach { model: "Order".into(), sum: "spent".into(), range: "..".into() });
         assert!(parse("sum_by Order").unwrap_err().contains("usage: sum_by MODEL SUM KEY"));
         let e = |line: &str| parse(line).unwrap_err();
         assert!(e("last Order").contains("last 20 Order") && e("last x Order").contains("isn't a number"));

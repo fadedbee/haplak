@@ -88,7 +88,7 @@ async fn products(
     let read = app.db.read_async(Freshness::Local, move |tx| {
         let rest = ProductIndex::on_sale.after(&start.after, &start.id);
         let rows = tx.first_n_by(rest, .., PAGE + 1)?;
-        tx.views::<Stock>(rows)
+        tx.view_each::<Stock>(rows)
     });
     let Ok(mut rows) = read.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

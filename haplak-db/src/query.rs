@@ -630,7 +630,7 @@ pub mod hidden {
         crate::tx::total(&sum, total)
     }
 
-    /// Sum `sum`'s totals over the groups in `ranges`, added up: as [`crate::Tx::sums_by`]
+    /// Sum `sum`'s totals over the groups in `ranges`, added up: as [`crate::Tx::sum_each`]
     /// reads them.
     pub fn sum_over<M: Model, G: ?Sized, T: TryFrom<crate::Amount>>(tx: &mut crate::Tx<'_>, sum: crate::Sum<M, G, T>, ranges: Vec<KeyRange>) -> Result<T, crate::Error> {
         let by = sum.by().ok_or_else(|| crate::Error::Invalid(format!("{}'s sum {} isn't grouped", M::NAME, sum.name())))?;

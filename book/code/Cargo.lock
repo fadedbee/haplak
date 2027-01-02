@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "haplak"
-version = "0.9.1"
+version = "0.10.0"
 dependencies = [
  "axum",
  "clap",
@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-auth"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "argon2",
  "axum",
@@ -973,7 +973,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-db"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-db-macros"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "haplak-db-query",
  "proc-macro-crate",
@@ -1004,11 +1004,11 @@ dependencies = [
 
 [[package]]
 name = "haplak-db-query"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "haplak-export"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "haplak-mail"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
